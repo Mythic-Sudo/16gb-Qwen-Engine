@@ -68,6 +68,11 @@ public:
     const uint8_t* acquire(int layer, int expert, bool* hit);
     void release(int layer, int expert);
     void prefetch(int layer, int expert);  // start an async load if absent and a slot is free to take
+    // prefill: start every missing load first, then wait for all; pins each. Returns slot addresses
+    // in the order of `experts` and counts hits.
+    std::vector<const uint8_t*> acquire_many(int layer, const std::vector<int>& experts, uint64_t* hits);
+    // prefill: queue loads (not guesses) for experts the next layer will need, without waiting
+    void load_ahead(int layer, const std::vector<int>& experts);
     void step() { std::lock_guard<std::mutex> g(m_); pol_.tick(); }
     uint64_t slot_bytes() const { return slot_bytes_; }
     int nslots() const { return pol_.nslots(); }

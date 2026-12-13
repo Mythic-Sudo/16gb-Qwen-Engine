@@ -39,15 +39,28 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 3 run (one command, supersedes round 2)
+
+    ./run_round3.sh /path/to/model.gguf
+
+Everything round 2 did, plus the layer-major prefill: the same 2k prompt with the old
+token-by-token prefill and the new one (ids must match), and a cold prefill of a real ~15k-token
+prompt at chunk sizes 512, 1024, 2048 and 4096 with peak RSS. The server test now uses a ~15k-token
+prompt (cold, then warm). Packs `results/round3_<host>_<time>.tar.gz`. `QUICK=1` for a short run.
+
 ## Device (Metal) path
 
     build/qe run model.gguf -p "text" -n 64 --gpu [--expert-cache-gb auto|G] [--mem-budget-gb 10]
-        [--fake-past N] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--json out.json]
+        [--fake-past N] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--json out.json]
 
 - `--expert-cache-gb auto` (default with `--gpu`) sizes the expert cache from the memory budget
   and prints the plan. A number sets it directly.
 - `--fake-past N` starts at depth N with random KV contents, to time decode at long context
   without a long prefill. The generated text is meaningless with it.
+- `--prefill-chunk N` (default 1024): prompt tokens processed together, one layer at a time.
+  Larger chunks read each expert fewer times but use more memory (about 0.2 GB per 1024 tokens,
+  subtracted from the automatic cache size). `0` restores the token-by-token prefill. The same
+  flag works on `qe-server`.
 - `build/qe-shim run ... --gpu-shim` runs the same kernels on CPU threads (tests only, slow).
 
 ## Tools

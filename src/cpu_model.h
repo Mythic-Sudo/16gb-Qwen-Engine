@@ -53,6 +53,8 @@ public:
     // and the recurrent state left as is. Decode speed at depth n can then be measured without a
     // long prefill. Output is meaningless. Returns false where the backend has no support.
     virtual bool fake_past(int n, int32_t tok);
+    // device workspace the automatic expert cache size must leave room for (after cfg_ is known)
+    virtual double extra_workspace_bytes() const { return 0; }
     ForwardStats stats;
     // per-layer routing trace (expert ids chosen), appended when trace_routing is set
     bool trace_routing = false;
@@ -75,6 +77,9 @@ protected:
     };
 
     virtual void forward(int32_t tok, int pos, bool want_logits);
+    // prompt tokens whose logits are not needed (all but the last): the device path runs them
+    // layer-major in chunks; the default runs them one by one
+    virtual void forward_batch(const int32_t* toks, int n, int pos0);
     virtual void reset_state();  // zero the recurrent state (no reusable prefix)
     void attn_full(int il, const float* a, int pos, float* out);
     void delta_net(int il, const float* a, float* out);

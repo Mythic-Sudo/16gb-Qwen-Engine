@@ -79,11 +79,12 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
             else st += ((double)(cfg_.ssm_conv - 1) * conv_dim + (double)cfg_.ssm_nv * cfg_.ssm_dk * cfg_.ssm_dv) * 4;
         }
         const double work = 0.6e9 + (double)cfg_.n_vocab * 4 * 2;  // activations, logits, staging, process (estimate)
-        const double left = o.mem_budget_gb * 1e9 - resident * 1.02 - kv - st - work;
+        const double pw = extra_workspace_bytes();
+        const double left = o.mem_budget_gb * 1e9 - resident * 1.02 - kv - st - work - pw;
         opt_.expert_cache_gb = std::max(0.5, left / 1e9);
         std::fprintf(stderr, "memory plan (budget %.1f GB): resident %.2f GB, KV at %d tokens %.2f GB, recurrent state %.2f GB, "
                              "workspace %.2f GB -> expert cache %.2f GB\n", o.mem_budget_gb, resident / 1e9, o.n_ctx, kv / 1e9,
-                     st / 1e9, work / 1e9, opt_.expert_cache_gb);
+                     st / 1e9, (work + pw) / 1e9, opt_.expert_cache_gb);
     }
     if (opt_.expert_cache_gb > 0) {
         // slot cache: parts per (layer, expert) in the order gate, up, (gate_up), down
@@ -677,15 +678,23 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     // drop snapshots that no longer describe a prefix of the new token list
     snaps_.erase(std::remove_if(snaps_.begin(), snaps_.end(), [&](const Snapshot& s) { return (size_t)s.pos > lcp; }), snaps_.end());
     ps.reused_tokens = (int)cur_.size();
-    for (size_t i = cur_.size(); i < tokens.size(); ++i) {
-        // checkpoint the recurrent state just before the last prompt token: a repeated prompt and
-        // the next chat turn (which diverges at or after the end of this prompt) both resume here
-        if (i + 1 == tokens.size()) take_snapshot();
-        forward(tokens[i], (int)i, i + 1 == tokens.size());
-        cur_.push_back(tokens[i]);
+    const size_t last = tokens.size() - 1;
+    if (cur_.size() < last) {
+        const size_t i0 = cur_.size();
+        forward_batch(tokens.data() + i0, (int)(last - i0), (int)i0);
+        cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + last);
     }
+    // checkpoint the recurrent state just before the last prompt token: a repeated prompt and
+    // the next chat turn (which diverges at or after the end of this prompt) both resume here
+    take_snapshot();
+    forward(tokens[last], (int)last, true);
+    cur_.push_back(tokens[last]);
     ps.seconds = now_sec() - t0;
     return ps;
+}
+
+void CpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
+    for (int i = 0; i < n; ++i) forward(toks[i], pos0 + i, false);
 }
 
 bool CpuModel::fake_past(int, int32_t) { return false; }  // the CPU reference grows its KV per token

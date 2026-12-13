@@ -1,7 +1,7 @@
 # HANDOFF
 
-State after round 2 (2026-12-13, iterations 0 to 32). Work paused on the user's request to save
-their plan limits; round 2 is packaged and waits for a run on the Mac. Read this first when picking the work up.
+State after round 3 (2026-12-13, iterations 0 to 37). Round 3 is packaged and waits for a run on
+the Mac (`./run_round3.sh model.gguf`, supersedes round 2). Read this first when picking the work up.
 
 ## Where things are
 
@@ -38,16 +38,22 @@ their plan limits; round 2 is packaged and waits for a run on the Mac. Read this
 
 ## What does not exist yet (in priority order)
 
-1. Layer-major batched prefill on the device. Prefill today is token by token (decode path), far
-   from 600 t/s. Plan: process a chunk of the prompt (for example 512 tokens) through one layer
-   before the next, so each layer's experts are read once per chunk; batched GEMM with simdgroup
-   matrices; group tokens by expert; chunked delta-rule scan for delta-net layers; attention with
-   query tiles over the 8-bit KV. Check it against `qe run --gpu` logits on toy models.
+1. Faster prefill compute. Round 3 added the layer-major structure (`GpuModel::prefill_chunk`,
+   `moe_batch`, `gemm_grp` kernel): experts read once per chunk, next layer's experts loaded
+   during compute. Still missing: simdgroup-matrix GEMM tiles (the GEMM reuses the GEMV loop per
+   token), a chunked delta-rule scan (delta-net runs token by token), and attention with query
+   tiles. Round 3 results say which of these dominates.
 2. Fewer syncs per token: keep a slot table on the device and only sync on a miss; encode the
    next layers ahead. Move HC/PLE glue onto the device once the real forms are known.
 3. Token embedding rows by pread instead of mmap (smaller RSS).
 4. Shim adapter for the fast IQ4_XS GEMV, so the toy tests cover it (Metal covers it in `qe-gpu test`).
 5. Repack tool: one read per expert (simulated +2.5%).
+
+## Round 3 (`./run_round3.sh model.gguf`)
+
+Round 2 plus the layer-major prefill: old vs new prefill on 2k tokens (generated ids must match,
+`prefill_same_ids.txt`), cold prefill of ~15k tokens at chunk sizes 512 to 4096, server TTFT at
+~15k tokens.
 
 ## Round 2 (`./run_round2.sh model.gguf`)
 

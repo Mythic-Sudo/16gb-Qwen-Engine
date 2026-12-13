@@ -94,6 +94,25 @@ Failures this round:
 - Changing the `qe run` progress line broke a test that parsed it; the test now reads only the
   follow-up lines.
 
+## Round 3 (layer-major prefill, still no Mac numbers)
+
+| # | change | measured on | result | kept |
+|---|---|---|---|---|
+| 33 | `gemm_<type>` kernels: one weight matrix (or one expert per group) times a list of token rows, for all 22 formats | toy models via the shim | builds; same per-row math as the GEMV | yes |
+| 34 | expert cache `acquire_many` (start every missing load, then wait) and `load_ahead` (queue the next MoE layer's experts while this layer computes) | toy models via the shim | tests pass | yes |
+| 35 | layer-major prefill: a chunk of prompt tokens goes through one layer before the next; dense projections as one GEMM; MoE pairs grouped by expert so each expert is read once per chunk; attention and delta-net steps reuse the decode kernels per token | toy models via the shim | same logits error as decode (1.30e-4 flat, 1.68e-4 qkvz), 0 greedy mismatches, prefix reuse unchanged, also with chunk 5 and a 1-slot cache (batches of experts); 40-token toy prompt: expert loads 336 to 225, shim prefill 8.8 to 13.5 t/s at chunk 5 | yes, default chunk 1024 |
+| 36 | memory plan subtracts the prefill workspace (estimate: about 0.22 GB at chunk 1024 for the assumed layout) | toy model | prints the plan | yes |
+| 37 | `run_round3.sh`: round 2 plus old vs new prefill on 2k tokens, cold 15k prefill at chunks 512 to 4096, server cold and warm TTFT at 15k | dry run on Linux | see HANDOFF | yes |
+
+Not measured yet: prefill speed on Metal. The GEMM still uses the GEMV inner loop per token (no
+simdgroup matrices), so prefill is expected to be limited by compute well below 600 t/s; round 3
+measures by how much. Estimate, not measured.
+
+Failures this round:
+- A helper struct named `V` clashed with the kernel-argument helper `V()`; renamed to `View`.
+- A build check grepped for "error" and missed a Python AssertionError; the edit had applied,
+  but the check is now done by listing the functions.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

@@ -63,6 +63,20 @@ static std::map<std::string, Fn>& table() {
     GEMV(IQ2_XST, "iq2_xs") GEMV(IQ2_ST, "iq2_s") GEMV(IQ3_XXST, "iq3_xxs") GEMV(IQ3_ST, "iq3_s")
     GEMV(IQ4_XST, "iq4_xs") GEMV(IQ1_ST, "iq1_s") GEMV(IQ1_MT, "iq1_m")
 #undef GEMV
+#define GEMM(T, name)                                                                                              \
+    t["gemm_" name] = [](const Launch& l) {                                                                        \
+        const uint sgs = l.tg[0] / 32;                                                                             \
+        run(l, [&](uint3 g, uint, uint lane, uint sg, uint3) {                                                     \
+            gemm_grp<T, 4>(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GemvArgs>(l, 3), P<ulong>(l, 4),    \
+                           P<uint2>(l, 5), P<uint>(l, 6), P<uint>(l, 7), g, sg, lane, sgs);                        \
+        });                                                                                                        \
+    };
+    GEMM(F32T, "f32") GEMM(F16T, "f16") GEMM(BF16T, "bf16") GEMM(Q4_0T, "q4_0") GEMM(Q4_1T, "q4_1")
+    GEMM(Q5_0T, "q5_0") GEMM(Q5_1T, "q5_1") GEMM(Q8_0T, "q8_0") GEMM(IQ4_NLT, "iq4_nl") GEMM(Q2_KT, "q2_k")
+    GEMM(Q3_KT, "q3_k") GEMM(Q4_KT, "q4_k") GEMM(Q5_KT, "q5_k") GEMM(Q6_KT, "q6_k") GEMM(IQ2_XXST, "iq2_xxs")
+    GEMM(IQ2_XST, "iq2_xs") GEMM(IQ2_ST, "iq2_s") GEMM(IQ3_XXST, "iq3_xxs") GEMM(IQ3_ST, "iq3_s")
+    GEMM(IQ4_XST, "iq4_xs") GEMM(IQ1_ST, "iq1_s") GEMM(IQ1_MT, "iq1_m")
+#undef GEMM
     t["swiglu"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) { swiglu(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), g.x); }, true);
     };

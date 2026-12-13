@@ -59,9 +59,9 @@ GpuModel::W GpuModel::add_weight(const GTensor* t, bool as_vec) {
 }
 
 bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuOptions& g, Device* dev, std::string* err) {
+    gopt_ = g;  // before load: the automatic cache size subtracts the prefill workspace
     if (!load(path, o, err)) return false;
     dev_ = dev;
-    gopt_ = g;
     const ArchConfig& c = cfg_;
     if (c.hc_n > 1 || ple_on())
         std::fprintf(stderr, "gpu: hyper-connection / per-layer-embedding math runs on the CPU between device steps "
@@ -204,6 +204,29 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     eoffs_ = dev_->alloc((size_t)c.n_layer * 3 * topk * 8);
     hg_ = dev_->alloc((size_t)topk * 2 * max_ff * 4); hu_ = dev_->alloc((size_t)topk * max_ff * 4);
     hs_ = dev_->alloc((size_t)topk * max_ff * 4); ys_ = dev_->alloc((size_t)(topk + 1) * d * 4); sgl_ = dev_->alloc(16);
+    // prefill workspace: rows for one prompt chunk (pages are committed when first touched)
+    pchunk_ = std::max(0, std::min(g.prefill_chunk, nctx));
+    if (pchunk_ > 1) {
+        const size_t P = (size_t)pchunk_, PK = P * topk;
+        int64_t qrow = 1;
+        for (const LayerDesc& L : c.layers) if (L.kind == LayerKind::FULL_ATTN) qrow = std::max<int64_t>(qrow, lw_[L.il].wq.rows);
+        PX_ = dev_->alloc(P * d * 4); PA_ = dev_->alloc(P * d * 4); PB_ = dev_->alloc(P * d * 4); PT_ = dev_->alloc(P * d * 4);
+        PQ_ = dev_->alloc(P * qrow * 4); PK_ = dev_->alloc(P * nkv * hd * 4 + 4); PV_ = dev_->alloc(P * nkv * hdv * 4 + 4);
+        PO_ = dev_->alloc(P * nh * hdv * 4 + 4); PCS_ = dev_->alloc(P * std::max(1, c.rope_dims) * 4);
+        PPROJ_ = dev_->alloc(P * max_proj * 4); PZ_ = dev_->alloc(P * nv * dv * 4 + 4); PBA_ = dev_->alloc(P * 2 * nv * 4 + 4);
+        PO2_ = dev_->alloc(P * nv * dv * 4 + 4); PRL_ = dev_->alloc(P * E * 4); PIDS_ = dev_->alloc(PK * 4);
+        PWTS_ = dev_->alloc(PK * 4); PSG_ = dev_->alloc(P * 4);
+        PHG_ = dev_->alloc(PK * 2 * max_ff * 4); PHU_ = dev_->alloc(PK * max_ff * 4); PHS_ = dev_->alloc(PK * max_ff * 4);
+        PYS_ = dev_->alloc((PK + P) * d * 4);
+        IDN_ = dev_->alloc(PK * 4); GD_ = dev_->alloc(16); XT_ = dev_->alloc(PK * 4); XP_ = dev_->alloc(PK * 4);
+        GRP_ = dev_->alloc((size_t)E * 8 + 8); GOFF_ = dev_->alloc((size_t)3 * E * 8 + 8);
+        for (size_t i = 0; i < PK; ++i) IDN_.as<uint32_t>()[i] = (uint32_t)i;
+        double ws = 0;
+        for (const DBuf* b : {&PX_, &PA_, &PB_, &PT_, &PQ_, &PK_, &PV_, &PO_, &PCS_, &PPROJ_, &PZ_, &PBA_, &PO2_, &PRL_, &PIDS_, &PWTS_,
+                              &PSG_, &PHG_, &PHU_, &PHS_, &PYS_, &IDN_, &XT_, &XP_})
+            ws += (double)b->bytes;
+        std::fprintf(stderr, "gpu: layer-major prefill in chunks of %d tokens, workspace %.2f GB at most\n", pchunk_, ws / 1e9);
+    }
     std::fprintf(stderr, "gpu: %s, resident weights %.2f GB, state at n_ctx %d: %.2f GB\n", dev_->name().c_str(), arena_bytes_ / 1e9,
                  nctx, state_bytes_ / 1e9);
     return true;
@@ -228,6 +251,29 @@ void GpuModel::gemv_raw(uint32_t type, const DBuf& wbuf, const DBuf& offs, uint6
 
 void GpuModel::gemv(const W& w, const DBuf& x, uint64_t xoff, const DBuf& y, uint64_t yoff) {
     gemv_raw(w.type, arena_, offs_tab_, (uint64_t)w.slot * 8, 1, (uint32_t)w.rows, (uint32_t)w.cols, w.row_bytes, 0, 0, x, xoff, y, yoff);
+}
+
+// y row yi[t] = W x row xi[t] for every row of every group (see gemm_grp in kernels.metal)
+void GpuModel::gemm_raw(uint32_t type, const DBuf& wbuf, View offs, View grp, View xi, View yi, int ngroups, uint32_t nrows,
+                        uint32_t ncols, uint64_t row_bytes, uint32_t xs, uint32_t ys, View x, View y) {
+    Launch l;
+    l.fn = "gemm_";
+    for (const char* p = qname(type); *p; ++p) l.fn += (char)std::tolower((unsigned char)*p);
+    const uint32_t NR = 4, SG = (uint32_t)std::max(1, gopt_.gemv_sg);
+    GemvArgsH ga{nrows, ncols, row_bytes, 0, xs, ys};
+    l.args = {B(wbuf), B(*x.b, x.off), B(*y.b, y.off), V(ga), B(*offs.b, offs.off), B(*grp.b, grp.off), B(*xi.b, xi.off),
+              B(*yi.b, yi.off)};
+    l.grid[0] = (nrows + NR * SG - 1) / (NR * SG);
+    l.grid[2] = (uint32_t)ngroups;
+    l.tg[0] = 32 * SG;
+    dev_->launch(l);
+}
+
+// dense weight over the first nt rows of x (row stride xs floats) into y (row stride ys floats)
+void GpuModel::gemm(const W& w, const DBuf& x, uint32_t xs, const DBuf& y, uint64_t yoff, uint32_t ys, int nt) {
+    (void)nt;  // the dense group in GD_ holds the row count of the current chunk
+    gemm_raw(w.type, arena_, {&offs_tab_, (uint64_t)w.slot * 8}, {&GD_, 0}, {&IDN_, 0}, {&IDN_, 0}, 1, (uint32_t)w.rows,
+             (uint32_t)w.cols, w.row_bytes, xs, ys, {&x, 0}, {&y, yoff});
 }
 
 void GpuModel::norm_rows(const DBuf& x, uint64_t xoff, const W& w, const DBuf& y, uint64_t yoff, int n, int nrows, int stride,
@@ -261,6 +307,15 @@ void GpuModel::flush() {
 // ---------------------------------------------------------------- layers
 void GpuModel::attn_layer(int il, int pos) {
     const LayerW& w = lw_[il];
+    gemv(w.wq, a_, 0, qf_, 0);
+    gemv(w.wk, a_, 0, k_, 0);
+    gemv(w.wv, a_, 0, v_, 0);
+    attn_mid(il, pos, {&qf_, 0}, {&k_, 0}, {&v_, 0}, {&o_, 0}, {&cs_, 0});
+    gemv(w.wo, o_, 0, t_, 0);
+}
+
+void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs) {
+    const LayerW& w = lw_[il];
     const ArchConfig& c = cfg_;
     const int nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v;
     const int rd = std::min(c.rope_dims, hd);
@@ -269,17 +324,14 @@ void GpuModel::attn_layer(int il, int pos) {
     bool has_gate = false;
     if (c.q_gate == ArchConfig::QG_PER_HEAD) { qstride = 2 * hd; gate_off = (uint64_t)hd * 4; has_gate = true; }
     else if (c.q_gate == ArchConfig::QG_SPLIT) { gate_off = (uint64_t)nh * hd * 4; has_gate = true; }
-    gemv(w.wq, a_, 0, qf_, 0);
-    gemv(w.wk, a_, 0, k_, 0);
-    gemv(w.wv, a_, 0, v_, 0);
-    norm_rows(qf_, 0, w.q_norm, qf_, 0, hd, nh, (int)qstride, c.norm_plus_one);
-    norm_rows(k_, 0, w.k_norm, k_, 0, hd, nkv, hd, c.norm_plus_one);
+    norm_rows(*q.b, q.off, w.q_norm, *q.b, q.off, hd, nh, (int)qstride, c.norm_plus_one);
+    norm_rows(*k.b, k.off, w.k_norm, *k.b, k.off, hd, nkv, hd, c.norm_plus_one);
     if (rd >= 2) {
         for (int which = 0; which < 2; ++which) {
             Launch l;
             l.fn = "rope";
             RopeArgsH ra{(uint32_t)(which ? nkv : nh), (uint32_t)hd, (uint32_t)rd, c.rope_neox ? 1u : 0u, which ? (uint32_t)hd : qstride};
-            l.args = {B(which ? k_ : qf_), B(cs_), V(ra)};
+            l.args = {which ? B(*k.b, k.off) : B(*q.b, q.off), B(*cs.b, cs.off), V(ra)};
             l.grid[0] = (uint32_t)(rd / 2);
             l.grid[1] = ra.nheads;
             l.tg[0] = (uint32_t)std::min(rd / 2, 64);
@@ -291,7 +343,7 @@ void GpuModel::attn_layer(int il, int pos) {
         Launch l;
         l.fn = "kv_store_q8";
         KvArgsH ka{(uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, (uint32_t)pos};
-        l.args = {B(k_), B(v_), B(kc_[il]), B(vc_[il]), B(ks_[il]), B(vs_[il]), V(ka)};
+        l.args = {B(*k.b, k.off), B(*v.b, v.off), B(kc_[il]), B(vc_[il]), B(ks_[il]), B(vs_[il]), V(ka)};
         l.grid[0] = (uint32_t)nkv;
         l.grid[1] = 2;
         dev_->launch(l);
@@ -302,7 +354,7 @@ void GpuModel::attn_layer(int il, int pos) {
         Launch l;
         l.fn = "attn_decode_partial";
         AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T, chunk, 1.0f / std::sqrt((float)hd), qstride};
-        l.args = {B(qf_), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(po_), B(pml_), V(aa)};
+        l.args = {B(*q.b, q.off), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(po_), B(pml_), V(aa)};
         l.grid[0] = (uint32_t)nkv;
         l.grid[1] = nch;
         const uint32_t G = (uint32_t)(nh / nkv);
@@ -313,55 +365,67 @@ void GpuModel::attn_layer(int il, int pos) {
         Launch l;
         l.fn = "attn_combine";
         CombArgsH ca{(uint32_t)nh, (uint32_t)hdv, nch, has_gate ? 1u : 0u, qstride};
-        l.args = {B(po_), B(pml_), B(qf_, gate_off), B(o_), V(ca)};
+        l.args = {B(po_), B(pml_), B(*q.b, q.off + gate_off), B(*o.b, o.off), V(ca)};
         l.grid[0] = (uint32_t)hdv;
         l.grid[1] = (uint32_t)nh;
         l.tg[0] = (uint32_t)std::min(hdv, 128);
         l.by_threads = true;
         dev_->launch(l);
     }
-    gemv(w.wo, o_, 0, t_, 0);
 }
 
 void GpuModel::delta_layer(int il) {
+    const LayerW& w = lw_[il];
+    const ArchConfig& c = cfg_;
+    const int nv = c.ssm_nv;
+    if (w.qkvz) gemv(w.qkvz, a_, 0, dproj_, 0);
+    else {
+        gemv(w.qkv, a_, 0, dproj_, 0);
+        gemv(w.z, a_, 0, dz_, 0);
+    }
+    if (w.ba) gemv(w.ba, a_, 0, dba_, 0);
+    else {
+        gemv(w.beta, a_, 0, dba_, 0);
+        gemv(w.alpha, a_, 0, dba_, (uint64_t)nv * 4);
+    }
+    delta_mid(il, {&dproj_, 0}, {&dz_, 0}, {&dba_, 0}, {&do2_, 0});
+    gemv(w.ssm_out, do2_, 0, t_, 0);
+}
+
+// proj: qkvz or qkv projection of one token; z: its gate (unused with qkvz, which carries z);
+// ba: beta then alpha; out: gated, normed output (input of ssm_out)
+void GpuModel::delta_mid(int il, View proj, View z, View ba, View out) {
     const LayerW& w = lw_[il];
     const ArchConfig& c = cfg_;
     const int nk = c.ssm_nk, nv = c.ssm_nv, dk = c.ssm_dk, dv = c.ssm_dv, K = c.ssm_conv;
     const int conv_dim = 2 * nk * dk + nv * dv;
     DnArgsH da{(uint32_t)nk, (uint32_t)dk, (uint32_t)nv, (uint32_t)dv, (uint32_t)K, 0, c.ba_grouped ? 1u : 0u,
                c.vhead_interleave ? 1u : 0u, c.ssm_a_is_log ? 1u : 0u, w.conv_b ? 1u : 0u};
-    const DBuf* xsrc = &dproj_;
+    if (!w.ba) da.ba_grouped = 0;
+    View xsrc = proj, zsrc = z;
     auto unpack = [&](uint32_t layout, uint32_t n) {
         Launch l;
         l.fn = "dn_unpack";
         DnArgsH u = da;
         u.layout = layout;
-        l.args = {B(dproj_), B(dx_), B(dz_), V(u)};
+        l.args = {B(*proj.b, proj.off), B(dx_), B(dz_), V(u)};
         l.grid[0] = n;
         l.tg[0] = 256;
         l.by_threads = true;
         dev_->launch(l);
-        xsrc = &dx_;
+        xsrc = {&dx_, 0};
     };
     if (w.qkvz) {
-        gemv(w.qkvz, a_, 0, dproj_, 0);
         unpack(2, (uint32_t)(conv_dim + nv * dv));
-    } else {
-        gemv(w.qkv, a_, 0, dproj_, 0);
-        if (c.qkv_grouped) unpack(1, (uint32_t)conv_dim);
-        gemv(w.z, a_, 0, dz_, 0);
-    }
-    if (w.ba) {
-        gemv(w.ba, a_, 0, dba_, 0);
-    } else {
-        gemv(w.beta, a_, 0, dba_, 0);
-        gemv(w.alpha, a_, 0, dba_, (uint64_t)nv * 4);
-        da.ba_grouped = 0;
+        zsrc = {&dz_, 0};
+    } else if (c.qkv_grouped) {
+        unpack(1, (uint32_t)conv_dim);
     }
     {
         Launch l;
         l.fn = "dn_conv";
-        l.args = {B(*xsrc), B(conv_[il]), B(arena_, w.conv.off), w.conv_b ? B(arena_, w.conv_b.off) : B(arena_, w.conv.off), B(dy_), V(da)};
+        l.args = {B(*xsrc.b, xsrc.off), B(conv_[il]), B(arena_, w.conv.off), w.conv_b ? B(arena_, w.conv_b.off) : B(arena_, w.conv.off),
+                  B(dy_), V(da)};
         l.grid[0] = (uint32_t)conv_dim;
         l.tg[0] = 256;
         l.by_threads = true;
@@ -377,7 +441,7 @@ void GpuModel::delta_layer(int il) {
     {
         Launch l;
         l.fn = "dn_step";
-        l.args = {B(dy_), B(dba_), B(arena_, w.a.off), B(arena_, w.dt.off), B(S_[il]), B(do_), V(da)};
+        l.args = {B(dy_), B(*ba.b, ba.off), B(arena_, w.a.off), B(arena_, w.dt.off), B(S_[il]), B(do_), V(da)};
         l.grid[0] = (uint32_t)dv;
         l.grid[1] = (uint32_t)nv;
         l.tg[0] = (uint32_t)std::min(dv, 128);
@@ -388,11 +452,10 @@ void GpuModel::delta_layer(int il) {
         Launch l;
         l.fn = "rms_norm_gate";
         NormArgsH na{(uint32_t)dv, (uint32_t)nv, c.rms_eps, 0.0f, 1u, (uint32_t)dv};
-        l.args = {B(do_), B(arena_, w.ssm_norm.off), B(dz_), B(do2_), V(na)};
+        l.args = {B(do_), B(arena_, w.ssm_norm.off), B(*zsrc.b, zsrc.off), B(*out.b, out.off), V(na)};
         l.grid[0] = (uint32_t)nv;
         dev_->launch(l);
     }
-    gemv(w.ssm_out, do2_, 0, t_, 0);
 }
 
 void GpuModel::ffn_layer(int il) {
@@ -604,7 +667,242 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
     }
 }
 
+// ---------------------------------------------------------------- prefill (layer-major)
+void GpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
+    // token by token where the glue runs on the host per token, or for routing traces (per-token order)
+    if (pchunk_ < 2 || n < 2 || cfg_.hc_n > 1 || ple_on() || trace_routing) {
+        CpuModel::forward_batch(toks, n, pos0);
+        return;
+    }
+    for (int i = 0; i < n; i += pchunk_) prefill_chunk(toks + i, std::min(pchunk_, n - i), pos0 + i);
+}
+
+void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0) {
+    const ArchConfig& c = cfg_;
+    const int d = c.n_embd;
+    // the device is idle here (every chunk and token ends with a flush): host writes are safe
+    {
+        const GTensor* te = c.gt("tok_embd");
+        const uint64_t rb = qrow_bytes(te->type, te->ne[0]);
+        for (int t = 0; t < nt; ++t)
+            dequant_row(te->type, file_.tensor_data(*te) + (uint64_t)toks[t] * rb, PX_.as<float>() + (size_t)t * d, d);
+    }
+    const int rd = std::min(c.rope_dims, c.hd_k);
+    if (rd >= 2)
+        for (int t = 0; t < nt; ++t) {
+            float* cs = PCS_.as<float>() + (size_t)t * rd;
+            for (int i = 0; i < rd / 2; ++i) {
+                double th = (pos0 + t) * std::pow((double)c.rope_base, -2.0 * i / rd);
+                cs[i] = (float)std::cos(th);
+                cs[rd / 2 + i] = (float)std::sin(th);
+            }
+        }
+    GD_.as<uint32_t>()[0] = 0;
+    GD_.as<uint32_t>()[1] = (uint32_t)nt;
+    const int nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v, nv = c.ssm_nv, dv = c.ssm_dv;
+    for (int il = 0; il < c.n_layer; ++il) {
+        const LayerDesc& L = c.layers[il];
+        const LayerW& w = lw_[il];
+        norm_rows(PX_, 0, w.attn_norm, PA_, 0, d, nt, d, c.norm_plus_one);
+        if (L.kind == LayerKind::FULL_ATTN) {
+            const uint32_t qrow = (uint32_t)w.wq.rows;
+            gemm(w.wq, PA_, d, PQ_, 0, qrow, nt);
+            gemm(w.wk, PA_, d, PK_, 0, nkv * hd, nt);
+            gemm(w.wv, PA_, d, PV_, 0, nkv * hdv, nt);
+            for (int t = 0; t < nt; ++t)
+                attn_mid(il, pos0 + t, {&PQ_, (uint64_t)t * qrow * 4}, {&PK_, (uint64_t)t * nkv * hd * 4},
+                         {&PV_, (uint64_t)t * nkv * hdv * 4}, {&PO_, (uint64_t)t * nh * hdv * 4}, {&PCS_, (uint64_t)t * std::max(rd, 1) * 4});
+            gemm(w.wo, PO_, nh * hdv, PT_, 0, d, nt);
+        } else {
+            const uint32_t prow = (uint32_t)(w.qkvz ? w.qkvz.rows : w.qkv.rows);
+            if (w.qkvz) gemm(w.qkvz, PA_, d, PPROJ_, 0, prow, nt);
+            else {
+                gemm(w.qkv, PA_, d, PPROJ_, 0, prow, nt);
+                gemm(w.z, PA_, d, PZ_, 0, nv * dv, nt);
+            }
+            if (w.ba) gemm(w.ba, PA_, d, PBA_, 0, 2 * nv, nt);
+            else {
+                gemm(w.beta, PA_, d, PBA_, 0, 2 * nv, nt);
+                gemm(w.alpha, PA_, d, PBA_, (uint64_t)nv * 4, 2 * nv, nt);
+            }
+            for (int t = 0; t < nt; ++t)
+                delta_mid(il, {&PPROJ_, (uint64_t)t * prow * 4}, {&PZ_, (uint64_t)t * nv * dv * 4}, {&PBA_, (uint64_t)t * 2 * nv * 4},
+                          {&PO2_, (uint64_t)t * nv * dv * 4});
+            gemm(w.ssm_out, PO2_, nv * dv, PT_, 0, d, nt);
+        }
+        add(PX_, PT_, nt * d);
+        norm_rows(PX_, 0, w.ffn_norm, PB_, 0, d, nt, d, c.norm_plus_one);
+        moe_batch(il, nt);
+        add(PX_, PT_, nt * d);
+    }
+    flush();
+    stats.tokens += (uint64_t)nt;
+}
+
+// feed-forward of a prompt chunk: PB_ (normed input rows) -> PT_
+void GpuModel::moe_batch(int il, int nt) {
+    const LayerW& w = lw_[il];
+    const LayerDesc& L = cfg_.layers[il];
+    const ArchConfig& c = cfg_;
+    const int d = c.n_embd;
+    auto swiglu = [&](const DBuf& g, uint64_t goff, const DBuf& u, uint64_t uoff, uint32_t ff, uint32_t gstride, uint32_t nmat) {
+        Launch l;
+        l.fn = "swiglu_s";
+        SwArgsH sa{ff, gstride, ff * nmat};
+        l.args = {B(g, goff), B(u, uoff), B(PHS_), V(sa)};
+        l.grid[0] = ff * nmat;
+        l.tg[0] = 256;
+        l.by_threads = true;
+        dev_->launch(l);
+    };
+    if (L.moe()) {
+        const int E = c.n_expert, topk = c.n_expert_used;
+        const uint32_t mode = c.router == "sigmoid_norm" ? 2u : c.router == "softmax" ? 1u : 0u;
+        gemm(w.router, PB_, d, PRL_, 0, E, nt);
+        for (int t = 0; t < nt; ++t) {
+            Launch l;
+            l.fn = "router_topk";
+            TopkArgsH ta{(uint32_t)E, (uint32_t)topk, mode};
+            l.args = {B(PRL_, (uint64_t)t * E * 4), B(PIDS_, (uint64_t)t * topk * 4), B(PWTS_, (uint64_t)t * topk * 4), V(ta)};
+            dev_->launch(l);
+        }
+        flush();
+        // group the chunk's (token, expert) pairs by expert
+        const int* ids = PIDS_.as<int>();
+        std::vector<std::vector<uint32_t>> by_e((size_t)E);
+        for (int p = 0; p < nt * topk; ++p) {
+            QE_CHECK(ids[p] >= 0 && ids[p] < E, "router returned expert %d", ids[p]);
+            by_e[(size_t)ids[p]].push_back((uint32_t)p);
+        }
+        std::vector<int> used;
+        for (int e = 0; e < E; ++e) if (!by_e[(size_t)e].empty()) used.push_back(e);
+        // the next MoE layer will need most of its experts too: start reading them now, so the SSD
+        // works while the device computes this layer (only when the chunk is large enough)
+        int nl = -1;
+        for (int j = il + 1; j < c.n_layer; ++j) if (c.layers[j].moe()) { nl = j; break; }
+        const DBuf& wb = ecache_ ? ecache_buf_ : arena_;
+        const GTensor* tin = L.get(w.fused_gu ? "exp_gate_up" : "exp_gate");
+        const uint32_t ff = (uint32_t)(w.fused_gu ? tin->ne[1] / 2 : tin->ne[1]);
+        // experts in batches the cache can pin at once
+        const size_t batch = ecache_ ? (size_t)std::max(1, ecache_->nslots() / 2) : used.size();
+        uint32_t* xt = XT_.as<uint32_t>();
+        uint32_t* xp = XP_.as<uint32_t>();
+        uint32_t* grp = GRP_.as<uint32_t>();
+        uint64_t* go = GOFF_.as<uint64_t>();
+        for (size_t b0 = 0; b0 < used.size(); b0 += batch) {
+            const size_t b1 = std::min(used.size(), b0 + batch), G = b1 - b0;
+            std::vector<int> es(used.begin() + (long)b0, used.begin() + (long)b1);
+            std::vector<const uint8_t*> slots;
+            if (ecache_) {
+                uint64_t hits = 0;
+                slots = ecache_->acquire_many(il, es, &hits);
+                stats.expert_hits += hits;
+                stats.expert_misses += G - hits;
+                for (int e : es) held_.push_back({il, e});
+                if (b0 == 0 && nl >= 0 && opt_.prefetch && (int64_t)nt * topk >= 4 * E) {
+                    std::vector<int> all((size_t)E);
+                    std::iota(all.begin(), all.end(), 0);
+                    ecache_->load_ahead(nl, all);
+                }
+            }
+            uint32_t at = 0;
+            for (size_t g = 0; g < G; ++g) {
+                const int e = es[g];
+                grp[2 * g] = at;
+                grp[2 * g + 1] = (uint32_t)by_e[(size_t)e].size();
+                for (uint32_t p : by_e[(size_t)e]) { xt[at] = p / (uint32_t)topk; xp[at] = p; ++at; }
+                if (ecache_) {
+                    const auto& po = ecache_->part_offsets(il);
+                    const uint64_t base = (uint64_t)(slots[g] - ecache_mem_);
+                    if (w.fused_gu) { go[g] = base + po[0]; go[2 * G + g] = base + po[1]; }
+                    else { go[g] = base + po[0]; go[G + g] = base + po[1]; go[2 * G + g] = base + po[2]; }
+                } else {
+                    if (w.fused_gu) go[g] = w.exp_arena_off[2] + (uint64_t)e * w.exp_stride[2];
+                    else {
+                        go[g] = w.exp_arena_off[0] + (uint64_t)e * w.exp_stride[0];
+                        go[G + g] = w.exp_arena_off[1] + (uint64_t)e * w.exp_stride[1];
+                    }
+                    go[2 * G + g] = w.exp_arena_off[3] + (uint64_t)e * w.exp_stride[3];
+                }
+            }
+            if (w.fused_gu) {
+                gemm_raw(w.eg_type, wb, {&GOFF_, 0}, {&GRP_, 0}, {&XT_, 0}, {&XP_, 0}, (int)G, 2 * ff, (uint32_t)d, w.eg_rb, d, 2 * ff,
+                         {&PB_, 0}, {&PHG_, 0});
+            } else {
+                gemm_raw(w.eg_type, wb, {&GOFF_, 0}, {&GRP_, 0}, {&XT_, 0}, {&XP_, 0}, (int)G, ff, (uint32_t)d, w.eg_rb, d, ff,
+                         {&PB_, 0}, {&PHG_, 0});
+                gemm_raw(w.eu_type, wb, {&GOFF_, G * 8}, {&GRP_, 0}, {&XT_, 0}, {&XP_, 0}, (int)G, ff, (uint32_t)d, w.eg_rb, d, ff,
+                         {&PB_, 0}, {&PHU_, 0});
+            }
+            // the down projection reads and writes pair rows
+            if (w.fused_gu) swiglu(PHG_, 0, PHG_, (uint64_t)ff * 4, ff, 2 * ff, (uint32_t)(nt * topk));
+            else swiglu(PHG_, 0, PHU_, 0, ff, ff, (uint32_t)(nt * topk));
+            gemm_raw(w.ed_type, wb, {&GOFF_, 2 * G * 8}, {&GRP_, 0}, {&XP_, 0}, {&XP_, 0}, (int)G, (uint32_t)d, ff, w.ed_rb, ff, d,
+                     {&PHS_, 0}, {&PYS_, 0});
+            if (b1 < used.size()) flush();  // the next batch rewrites the group tables
+        }
+        for (int t = 0; t < nt; ++t) {
+            Launch l;
+            l.fn = "moe_combine";
+            MixArgsH ma{(uint32_t)d, (uint32_t)topk, 0};
+            l.args = {B(PYS_, (uint64_t)t * topk * d * 4), B(PWTS_, (uint64_t)t * topk * 4), B(PT_, (uint64_t)t * d * 4), V(ma)};
+            l.grid[0] = (uint32_t)d;
+            l.tg[0] = 256;
+            l.by_threads = true;
+            dev_->launch(l);
+        }
+        if (ecache_) ecache_->step();
+        if (w.sh_gate) {
+            const uint32_t sff = (uint32_t)w.sh_gate.rows;
+            const uint64_t yo = (uint64_t)nt * topk * d * 4;  // shared-expert rows after the pair rows
+            gemm(w.sh_gate, PB_, d, PHG_, 0, sff, nt);
+            gemm(w.sh_up, PB_, d, PHU_, 0, sff, nt);
+            swiglu(PHG_, 0, PHU_, 0, sff, sff, (uint32_t)nt);
+            gemm(w.sh_down, PHS_, sff, PYS_, yo, d, nt);
+            if (w.sh_gate_inp) {
+                gemm_raw(T_F32, arena_, {&offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8}, {&GD_, 0}, {&IDN_, 0}, {&IDN_, 0}, 1, 1,
+                         (uint32_t)d, (uint64_t)d * 4, d, 1, {&PB_, 0}, {&PSG_, 0});
+                for (int t = 0; t < nt; ++t) {
+                    Launch l;
+                    l.fn = "add_sig";
+                    l.args = {B(PT_, (uint64_t)t * d * 4), B(PYS_, yo + (uint64_t)t * d * 4), B(PSG_, (uint64_t)t * 4)};
+                    l.grid[0] = (uint32_t)d;
+                    l.tg[0] = 256;
+                    l.by_threads = true;
+                    dev_->launch(l);
+                }
+            } else {
+                Launch l;
+                l.fn = "add_scaled";
+                l.args = {B(PT_), B(PYS_, yo), V(1.0f)};
+                l.grid[0] = (uint32_t)(nt * d);
+                l.tg[0] = 256;
+                l.by_threads = true;
+                dev_->launch(l);
+            }
+        }
+    } else if (w.ffn_gate) {
+        const uint32_t ff = (uint32_t)w.ffn_gate.rows;
+        gemm(w.ffn_gate, PB_, d, PHG_, 0, ff, nt);
+        gemm(w.ffn_up, PB_, d, PHU_, 0, ff, nt);
+        swiglu(PHG_, 0, PHU_, 0, ff, ff, (uint32_t)nt);
+        gemm(w.ffn_down, PHS_, ff, PT_, 0, d, nt);
+    } else {
+        flush();
+        std::memset(PT_.host, 0, (size_t)nt * d * 4);
+    }
+}
+
 // ---------------------------------------------------------------- state
+// prefill workspace for one chunk (estimate used by the memory plan; matches the allocation in load_gpu
+// up to the attention and delta-net rows, which are small next to the expert rows)
+double GpuModel::extra_workspace_bytes() const {
+    const ArchConfig& c = cfg_;
+    const double P = std::max(0, gopt_.prefill_chunk), K = std::max(1, c.n_expert_used);
+    const double ff = std::max({c.expert_ff, c.shared_ff, 1});
+    return P < 2 ? 0 : P * 4 * (K * (4 * ff + c.n_embd) + 20.0 * c.n_embd + c.n_expert + 4 * K);
+}
+
 bool GpuModel::fake_past(int n, int32_t tok) {
     if (n <= 0 || n >= opt_.n_ctx) return false;
     std::mt19937 r(7);

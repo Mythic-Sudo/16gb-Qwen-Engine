@@ -12,6 +12,7 @@ struct GpuOptions {
     int attn_chunk = 64;      // keys per threadgroup in split-K decode attention
     bool fast_iq4xs = true;   // use the IQ4_XS-specific GEMV where shapes allow
     int gemv_sg = 4;          // simdgroups per GEMV threadgroup
+    int prefill_chunk = 1024; // prompt tokens per layer-major prefill chunk (0: token by token)
 };
 
 class GpuModel : public CpuModel {
@@ -23,10 +24,12 @@ public:
     uint64_t resident_bytes() const { return arena_bytes_; }
     uint64_t state_bytes() const { return state_bytes_; }
     bool fake_past(int n, int32_t tok) override;
+    double extra_workspace_bytes() const override;
     uint64_t syncs = 0;  // device round trips (flushes) so far
 
 protected:
     void forward(int32_t tok, int pos, bool want_logits) override;
+    void forward_batch(const int32_t* toks, int n, int pos0) override;
     void reset_state() override;
     void restore(const Snapshot& s) override;
     void take_snapshot() override;
@@ -62,6 +65,16 @@ private:
     void flush();
     void attn_layer(int il, int pos);
     void delta_layer(int il);
+    struct View { const DBuf* b; uint64_t off; };  // a buffer view (bytes)
+    // per-token middle of a layer (everything between the input and output projections)
+    void attn_mid(int il, int pos, View q, View k, View v, View o, View cs);
+    void delta_mid(int il, View proj, View z, View ba, View out);
+    // prefill: one prompt chunk through every layer, each layer over all tokens of the chunk
+    void prefill_chunk(const int32_t* toks, int nt, int pos0);
+    void gemm(const W& w, const DBuf& x, uint32_t xs, const DBuf& y, uint64_t yoff, uint32_t ys, int nt);
+    void gemm_raw(uint32_t type, const DBuf& wbuf, View offs, View grp, View xi, View yi, int ngroups, uint32_t nrows, uint32_t ncols,
+                  uint64_t row_bytes, uint32_t xs, uint32_t ys, View x, View y);
+    void moe_batch(int il, int nt);
     void ffn_layer(int il);
     std::string gemv_name(uint32_t type, uint32_t ncols) const;
 
@@ -82,7 +95,11 @@ private:
     DBuf logits_buf_, rids_, rwts_, pred_logits_, eoffs_, hg_, hu_, hs_, ys_, sgl_;
     uint64_t state_bytes_ = 0;
     int max_chunks_ = 0;
-    std::vector<std::pair<int, int>> held_;  // experts pinned until the device has used them
+    std::vector<std::pair<int, int>> held_;
+    // prefill workspace (rows of the prompt chunk)
+    int pchunk_ = 0;
+    DBuf PX_, PA_, PB_, PT_, PQ_, PK_, PV_, PO_, PCS_, PPROJ_, PZ_, PBA_, PO2_, PRL_, PIDS_, PWTS_, PSG_;
+    DBuf PHG_, PHU_, PHS_, PYS_, IDN_, GD_, XT_, XP_, GRP_, GOFF_;  // experts pinned until the device has used them
 };
 
 }  // namespace qe

@@ -269,7 +269,11 @@ def main():
                                     (True, ["--expert-cache-gb", "0.0001"], True),
                                     (True, ["--gpu-shim"], False),
                                     (True, ["--gpu-shim", "--expert-cache-gb", "0.0001"], True),
+                                    (True, ["--gpu-shim", "--prefill-chunk", "0"], False),
+                                    (True, ["--gpu-shim", "--prefill-chunk", "5"], False),
+                                    (True, ["--gpu-shim", "--prefill-chunk", "5", "--expert-cache-gb", "0.0001"], False),
                                     (True, ["--gpu"], False),
+                                    (True, ["--gpu", "--prefill-chunk", "5", "--expert-cache-gb", "0.0001"], False),
                                     (True, ["--gpu", "--expert-cache-gb", "0.0001"], True)):
             if "--gpu-shim" in extra and not os.path.exists(QE_SHIM):
                 print("test_cpu_model: gpu-shim configurations SKIP (no build/qe-shim)"); continue

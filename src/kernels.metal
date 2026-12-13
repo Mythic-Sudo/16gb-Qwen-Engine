@@ -328,6 +328,72 @@ QE_GEMV(IQ4_XST, "iq4_xs")
 QE_GEMV(IQ1_ST, "iq1_s")
 QE_GEMV(IQ1_MT, "iq1_m")
 
+// ---------------------------------------------------------------- grouped multi-token GEMM (prefill)
+// Group g = one weight matrix (byte offset offs[g]) applied to grp[g].y input rows. Row t of the
+// group reads x row xi[grp[g].x + t] and writes y row yi[grp[g].x + t] (x_stride / y_stride floats
+// per row). Each simdgroup owns NR weight rows and walks the group's tokens, so the weight bytes
+// come from device memory once per threadgroup and from cache for the other tokens. Dense layers
+// use one group over the whole prompt chunk; MoE layers use one group per expert in the chunk.
+template <typename T, int NR>
+kernel void gemm_grp(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
+                     device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
+                     device const ulong* offs [[buffer(4)]], device const uint2* grp [[buffer(5)]],
+                     device const uint* xi [[buffer(6)]], device const uint* yi [[buffer(7)]],
+                     uint3 tg [[threadgroup_position_in_grid]], uint sg_id [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint g = tg.z;
+    const uint row0 = (tg.x * sgs + sg_id) * NR;
+    if (row0 >= a.nrows) return;
+    device const uchar* wz = w + offs[g];
+    const uint nsub = a.ncols / 32;
+    const uint2 gr = grp[g];
+    for (uint t = 0; t < gr.y; ++t) {
+        device const float* xz = x + ulong(xi[gr.x + t]) * a.x_stride;
+        float acc[NR];
+        for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
+        for (uint s = lane; s < nsub * NR; s += 32) {
+            uint r = s / nsub, sb = s - r * nsub;
+            if (row0 + r >= a.nrows) continue;
+            device const uchar* rowp = wz + ulong(row0 + r) * a.row_bytes;
+            uint blk = sb / T::SUBS, ib = sb - blk * T::SUBS;
+            acc[r] += T::dot(rowp + ulong(blk) * T::BYTES, int(ib), xz + sb * 32);
+        }
+        device float* yz = y + ulong(yi[gr.x + t]) * a.y_stride;
+        for (int r = 0; r < NR; ++r) {
+            float v = simd_sum(acc[r]);
+            if (lane == 0 && row0 + r < a.nrows) yz[row0 + r] = v;
+        }
+    }
+}
+
+#define QE_GEMM(T, name) \
+    template [[host_name("gemm_" name)]] kernel void gemm_grp<T, 4>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        device const uint2*, device const uint*, device const uint*, uint3, uint, uint, uint);
+
+QE_GEMM(F32T, "f32")
+QE_GEMM(F16T, "f16")
+QE_GEMM(BF16T, "bf16")
+QE_GEMM(Q4_0T, "q4_0")
+QE_GEMM(Q4_1T, "q4_1")
+QE_GEMM(Q5_0T, "q5_0")
+QE_GEMM(Q5_1T, "q5_1")
+QE_GEMM(Q8_0T, "q8_0")
+QE_GEMM(IQ4_NLT, "iq4_nl")
+QE_GEMM(Q2_KT, "q2_k")
+QE_GEMM(Q3_KT, "q3_k")
+QE_GEMM(Q4_KT, "q4_k")
+QE_GEMM(Q5_KT, "q5_k")
+QE_GEMM(Q6_KT, "q6_k")
+QE_GEMM(IQ2_XXST, "iq2_xxs")
+QE_GEMM(IQ2_XST, "iq2_xs")
+QE_GEMM(IQ2_ST, "iq2_s")
+QE_GEMM(IQ3_XXST, "iq3_xxs")
+QE_GEMM(IQ3_ST, "iq3_s")
+QE_GEMM(IQ4_XST, "iq4_xs")
+QE_GEMM(IQ1_ST, "iq1_s")
+QE_GEMM(IQ1_MT, "iq1_m")
+
 // ---------------------------------------------------------------- IQ4_XS fast GEMV (decode path)
 // Differences from the generic gemv: each lane loads its 32-float input sub-block once into
 // registers and reuses it for every row it owns; the 16 weight bytes come in as two 8-byte loads;

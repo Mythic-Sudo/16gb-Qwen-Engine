@@ -192,4 +192,35 @@ void ExpertCache::prefetch(int layer, int expert) {
     if (start_load(k, true) >= 0) ++prefetches_issued;
 }
 
+std::vector<const uint8_t*> ExpertCache::acquire_many(int layer, const std::vector<int>& experts, uint64_t* hits) {
+    std::vector<int> slot(experts.size(), -1);
+    std::unique_lock<std::mutex> lk(m_);
+    for (size_t i = 0; i < experts.size(); ++i) {
+        uint64_t k = CachePolicy::key(layer, experts[i]);
+        int s = pol_.find(k);
+        if (s >= 0) ++*hits;
+        else
+            while ((s = start_load(k, false)) < 0) cv_.wait(lk);  // all pinned: wait for a slot
+        pol_.touch(s);
+        pol_.pin(s);
+        slot[i] = s;
+    }
+    std::vector<const uint8_t*> out(experts.size());
+    for (size_t i = 0; i < experts.size(); ++i) {
+        const int s = slot[i];
+        cv_.wait(lk, [&] { return st_[s] == READY; });
+        out[i] = base_ + (uint64_t)s * slot_bytes_;
+    }
+    return out;
+}
+
+void ExpertCache::load_ahead(int layer, const std::vector<int>& experts) {
+    std::lock_guard<std::mutex> g(m_);
+    for (int e : experts) {
+        uint64_t k = CachePolicy::key(layer, e);
+        if (pol_.find(k) >= 0) continue;
+        if (start_load(k, false) < 0) break;  // nothing evictable left: stop, the demand path will load the rest
+    }
+}
+
 }  // namespace qe

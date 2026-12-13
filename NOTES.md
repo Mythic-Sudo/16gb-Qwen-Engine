@@ -40,6 +40,8 @@ library. Python is used for tooling and tests only.
   prompt lookup decoding literature; the n-gram table ships with the model's second shard.
 - Layer-major prefill (each layer's experts loaded once for the whole prompt): common practice in
   offloading engines.
+- Group a chunk's (token, expert) pairs by expert and run one grouped matrix product per expert:
+  MoE grouped-GEMM practice (for example MegaBlocks).
 - Checkpoint the linear-attention recurrent state at the end of a shared prefix for warm reuse:
   standard prefix caching applied to recurrent state.
 - One simdgroup per few rows with simd_sum reductions for quantized GEMV: general Metal practice.
