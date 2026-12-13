@@ -14,7 +14,7 @@ else
 endif
 LDFLAGS += -lpthread
 
-CORE = src/gguf.cpp src/quant.cpp src/model_info.cpp src/io_pool.cpp src/tokenizer.cpp
+CORE = src/gguf.cpp src/quant.cpp src/model_info.cpp src/io_pool.cpp src/tokenizer.cpp src/arch.cpp src/expert_cache.cpp src/cpu_model.cpp
 CORE_OBJ = $(CORE:src/%.cpp=build/%.o)
 SERVER_SRC = src/json.cpp src/http.cpp src/chat.cpp
 SERVER_OBJ = $(SERVER_SRC:src/%.cpp=build/%.o)
@@ -56,6 +56,11 @@ build/qe-gpu: src/gpu_test.mm src/metal_ctx.mm src/metal_kernels.inc src/*.h $(C
 	$(CXX) $(OBJCXXFLAGS) -Isrc src/gpu_test.mm src/metal_ctx.mm $(CORE_OBJ) -o $@ $(FRAMEWORKS) $(LDFLAGS)
 
 # Metal shader source is embedded as a string and compiled at runtime (no Metal toolchain needed)
+src/tensor_map_def.inc: src/tensor_map.def
+	python3 -c "import sys;d=open('src/tensor_map.def').read();sys.stdout.write('static const char* QE_TENSOR_MAP_DEF = R\"QEMAP('+d+')QEMAP\";\n')" > $@
+
+build/arch.o: src/tensor_map_def.inc
+
 src/metal_kernels.inc: src/kernels.metal tools/embed.py
 	python3 tools/embed.py src/kernels.metal QE_METAL_SRC > $@
 
@@ -68,6 +73,7 @@ check: all build/test_msl_logic
 	./build/test_msl_logic
 	$(PYTHON) tests/test_gguf.py
 	$(PYTHON) tests/test_tokenizer.py
+	$(PYTHON) tests/test_cpu_model.py
 	bash tests/test_server.sh
 
 clean:

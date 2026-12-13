@@ -1,0 +1,85 @@
+// Routed-expert cache: fixed-size slots in one buffer, frequency+recency replacement, async loads
+// from the model file with page-cache bypass, prefetch hints. The policy part is separate so the
+// offline simulator (tools/cache_sim) runs exactly the same replacement code. Original code.
+#pragma once
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace qe {
+
+// Pure bookkeeping: which (layer, expert) sits in which slot, and who to evict.
+class CachePolicy {
+public:
+    enum Kind { LRU, LFU, LRFU };
+    void init(int nslots, Kind k, double lambda);
+    static uint64_t key(int layer, int expert) { return ((uint64_t)(uint32_t)layer << 32) | (uint32_t)expert; }
+    int find(uint64_t k) const {
+        auto it = map_.find(k);
+        return it == map_.end() ? -1 : it->second;
+    }
+    void touch(int slot, double weight = 1.0);   // an access at the current time
+    // slot to hold key k (k must be absent): a free slot or the lowest-score unpinned one; -1 if none
+    int place(uint64_t k);
+    void tick() { ++now_; }                       // advance time (one unit per layer step)
+    void pin(int slot) { ++slots_[slot].pins; }
+    void unpin(int slot) { --slots_[slot].pins; }
+    uint64_t slot_key(int slot) const { return slots_[slot].key; }
+    int nslots() const { return (int)slots_.size(); }
+    double score(int slot) const;
+    // protect slots for the current layer from eviction by prefetches of later layers
+    struct Slot { uint64_t key = ~0ull; double score = 0; uint64_t last = 0; int pins = 0; };
+private:
+    std::vector<Slot> slots_;
+    std::unordered_map<uint64_t, int> map_;
+    std::vector<int> free_;
+    Kind kind_ = LRFU;
+    double lambda_ = 0.01;
+    uint64_t now_ = 1;
+};
+
+struct ExpertPart { uint64_t file_off; uint64_t bytes; };  // one tensor's slice of one expert
+
+class ExpertCache {
+public:
+    // parts[layer][expert] = the slices to load (gate, up, down...) laid back to back in a slot.
+    // base: nslots * slot_bytes of caller-owned memory (a Metal buffer on the GPU path).
+    ExpertCache(int fd, std::vector<std::vector<std::vector<ExpertPart>>> parts, uint8_t* base, int nslots,
+                uint64_t slot_bytes, int io_threads, CachePolicy::Kind kind, double lambda);
+    ~ExpertCache();
+    // Blocks until (layer, expert) is resident; pins it. hit: was it already there (or loading)?
+    const uint8_t* acquire(int layer, int expert, bool* hit);
+    void release(int layer, int expert);
+    void prefetch(int layer, int expert);  // start an async load if absent and a slot is free to take
+    void step() { std::lock_guard<std::mutex> g(m_); pol_.tick(); }
+    uint64_t slot_bytes() const { return slot_bytes_; }
+    int nslots() const { return pol_.nslots(); }
+    // offsets of each part inside a slot
+    const std::vector<uint64_t>& part_offsets(int layer) const { return part_off_[layer]; }
+    uint64_t loads = 0, prefetches_issued = 0, prefetch_hits = 0, bytes_read = 0;
+
+private:
+    enum St : uint8_t { EMPTY, LOADING, READY };
+    void io_loop();
+    int start_load(uint64_t k, bool is_prefetch);  // m_ held; returns slot or -1
+    int fd_;
+    std::vector<std::vector<std::vector<ExpertPart>>> parts_;
+    std::vector<std::vector<uint64_t>> part_off_;
+    uint8_t* base_;
+    uint64_t slot_bytes_;
+    CachePolicy pol_;
+    std::vector<St> st_;
+    std::vector<uint8_t> was_prefetch_;
+    std::mutex m_;
+    std::condition_variable cv_, io_cv_;
+    std::deque<std::pair<int, uint64_t>> q_;  // (slot, key)
+    std::vector<std::thread> io_;
+    bool stop_ = false;
+};
+
+}  // namespace qe

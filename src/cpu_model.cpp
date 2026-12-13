@@ -1,0 +1,669 @@
+// CPU reference forward pass. Original code. Math per layer kind is described in comments; the
+// forms of hyper-connections and per-layer embeddings are assumptions until the real GGUF is seen
+// (the loader refuses to run if their tensors have shapes these forms do not expect).
+#include "cpu_model.h"
+#include "io_pool.h"
+#include "quant.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+
+namespace qe {
+
+static inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
+static inline float sigm(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+static inline float softplus(float x) { return x > 20.f ? x : std::log1p(std::exp(x)); }
+static inline float gelu_tanh(float x) { return 0.5f * x * (1.0f + std::tanh(0.7978845608f * (x + 0.044715f * x * x * x))); }
+
+CpuModel::~CpuModel() = default;
+
+bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* err) {
+    opt_ = o;
+    if (!file_.open(path, err)) return false;
+    TensorMap m;
+    if (!load_tensor_map(o.map_path, &m, err)) return false;
+    if (!cfg_.load(file_, m, err)) return false;
+    if (!tok_.load(file_, err)) return false;
+    std::fprintf(stderr, "%s", cfg_.summary().c_str());
+    if (!cfg_.unmapped.empty() && !o.allow_unmapped) {
+        *err = std::to_string(cfg_.unmapped.size()) +
+               " tensors are not used by any role in the tensor map (listed above). The math for them is not implemented or "
+               "the map needs their names; refusing to run (override with --allow-unmapped).";
+        return false;
+    }
+    for (auto& L : cfg_.layers)
+        if (L.kind == LayerKind::NONE) { *err = "layer " + std::to_string(L.il) + " has neither attention nor delta-net tensors"; return false; }
+    if (!cfg_.gt("tok_embd") || !cfg_.gt("output") || !cfg_.gt("out_norm")) { *err = "missing token_embd / output / output_norm roles"; return false; }
+    if (cfg_.hc_n > 1) {
+        // Implemented form (Hyper-Connections, static + dynamic tanh): see forward(). Anything else
+        // is refused rather than guessed.
+        for (auto& L : cfg_.layers)
+            for (const char* r : {"hc_attn_static", "hc_ffn_static"}) {
+                const GTensor* t = L.get(r);
+                if (!t || t->nelements() != (int64_t)(cfg_.hc_n + 1) * (cfg_.hc_n + 1)) {
+                    *err = "hyper-connection tensors do not match the implemented form (blk." + std::to_string(L.il) + " " + r +
+                           "); round 2 implements the real form from the dump";
+                    return false;
+                }
+            }
+    }
+    int nt = o.threads > 0 ? o.threads : (int)std::max(1u, std::thread::hardware_concurrency());
+    pool_.reset(new ThreadPool(nt));
+    int64_t maxcols = cfg_.n_embd;
+    for (auto& t : file_.tensors) maxcols = std::max<int64_t>(maxcols, t.ne[0]);
+    scratch_.assign(nt, std::vector<float>((size_t)maxcols));
+    kv_.resize(cfg_.n_layer);
+    ds_.resize(cfg_.n_layer);
+    const int conv_dim = 2 * cfg_.ssm_nk * cfg_.ssm_dk + cfg_.ssm_nv * cfg_.ssm_dv;
+    for (auto& L : cfg_.layers)
+        if (L.kind == LayerKind::DELTA_NET) {
+            ds_[L.il].conv.assign((size_t)(cfg_.ssm_conv - 1) * conv_dim, 0.f);
+            ds_[L.il].S.assign((size_t)cfg_.ssm_nv * cfg_.ssm_dk * cfg_.ssm_dv, 0.f);
+        }
+    if (o.expert_cache_gb > 0) {
+        // slot cache: parts per (layer, expert) in the order gate, up, (gate_up), down
+        std::vector<std::vector<std::vector<ExpertPart>>> parts(cfg_.n_layer);
+        uint64_t slot = 0;
+        for (auto& L : cfg_.layers) {
+            if (!L.moe()) continue;
+            parts[L.il].resize(cfg_.n_expert);
+            uint64_t sz = 0;
+            for (const char* r : {"exp_gate", "exp_up", "exp_gate_up", "exp_down"}) {
+                const GTensor* t = L.get(r);
+                if (!t) continue;
+                uint64_t sl = t->nbytes / cfg_.n_expert;
+                for (int e = 0; e < cfg_.n_expert; ++e) parts[L.il][e].push_back({t->file_offset + e * sl, sl});
+                sz += (sl + 63) & ~63ull;
+            }
+            slot = std::max(slot, sz);
+        }
+        int nslots = (int)(o.expert_cache_gb * 1e9 / (double)slot);
+        QE_CHECK(nslots >= 2 * cfg_.n_expert_used, "expert cache too small");
+        static std::vector<uint8_t> mem;  // one engine per process
+        mem.assign((size_t)nslots * slot, 0);
+        int fd = open_for_streaming(path, true);
+        ecache_.reset(new ExpertCache(fd, parts, mem.data(), nslots, slot, 8, CachePolicy::LRFU, 0.02));
+        std::fprintf(stderr, "expert cache: %d slots of %.2f MB (%.2f GB)\n", nslots, slot / 1e6, nslots * slot / 1e9);
+    }
+    return true;
+}
+
+const std::vector<float>& CpuModel::vec(const GTensor* t) {
+    auto it = vec_cache_.find(t);
+    if (it != vec_cache_.end()) return it->second;
+    std::vector<float> v((size_t)t->nelements());
+    dequant_row(t->type, file_.tensor_data(*t), v.data(), t->nelements());
+    return vec_cache_[t] = std::move(v);
+}
+
+void CpuModel::rmsnorm(const float* x, const GTensor* w, float* y, int n, bool plus_one) {
+    double ss = 0;
+    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+    float sc = 1.0f / std::sqrt((float)(ss / n) + cfg_.rms_eps);
+    if (!w) { for (int i = 0; i < n; ++i) y[i] = x[i] * sc; return; }
+    const std::vector<float>& wv = vec(w);
+    const float add = plus_one ? 1.0f : 0.0f;
+    for (int i = 0; i < n; ++i) y[i] = x[i] * sc * (wv[(size_t)i % wv.size()] + add);
+}
+
+void CpuModel::matvec_ptr(uint32_t type, const uint8_t* base, uint64_t row_bytes, int64_t rows, int64_t cols,
+                          const float* x, float* y) {
+    pool_->parallel_for(rows, [&](int64_t b, int64_t e, int ti) {
+        float* buf = scratch_[ti].data();
+        for (int64_t r = b; r < e; ++r) {
+            dequant_row(type, base + (uint64_t)r * row_bytes, buf, cols);
+            float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            int64_t i = 0;
+            for (; i + 4 <= cols; i += 4) { s0 += buf[i] * x[i]; s1 += buf[i + 1] * x[i + 1]; s2 += buf[i + 2] * x[i + 2]; s3 += buf[i + 3] * x[i + 3]; }
+            for (; i < cols; ++i) s0 += buf[i] * x[i];
+            y[r] = (s0 + s1) + (s2 + s3);
+        }
+    });
+}
+
+void CpuModel::matvec(const GTensor* t, uint64_t byte_off, int64_t rows, const float* x, float* y) {
+    matvec_ptr(t->type, file_.tensor_data(*t) + byte_off, qrow_bytes(t->type, t->ne[0]), rows, t->ne[0], x, y);
+}
+
+// ---------------------------------------------------------------- full attention
+// q (optionally packed with an output gate), k, v projections; per-head RMS norm of q and k;
+// rotary embedding on the first rope_dims of each head; causal softmax attention over the KV
+// cache (8-bit per token-head with an absmax scale, or f32); output gate sigmoid; output proj.
+void CpuModel::attn_full(int il, const float* a, int pos, float* out) {
+    const LayerDesc& L = cfg_.layers[il];
+    const int nh = cfg_.n_head, nkv = cfg_.n_head_kv, hd = cfg_.hd_k, hdv = cfg_.hd_v;
+    const GTensor* wq = L.get("wq");
+    std::vector<float> qf((size_t)wq->ne[1]), q((size_t)nh * hd), gate, k((size_t)nkv * hd), v((size_t)nkv * hdv);
+    matvec(wq, 0, wq->ne[1], a, qf.data());
+    if (cfg_.q_gate == ArchConfig::QG_PER_HEAD) {
+        gate.resize((size_t)nh * hd);
+        for (int h = 0; h < nh; ++h) {
+            std::memcpy(&q[(size_t)h * hd], &qf[(size_t)h * 2 * hd], hd * 4);
+            std::memcpy(&gate[(size_t)h * hd], &qf[(size_t)h * 2 * hd + hd], hd * 4);
+        }
+    } else if (cfg_.q_gate == ArchConfig::QG_SPLIT) {
+        std::memcpy(q.data(), qf.data(), q.size() * 4);
+        gate.assign(qf.begin() + (long)q.size(), qf.begin() + (long)(2 * q.size()));
+    } else {
+        q = qf;
+    }
+    matvec(L.get("wk"), 0, (int64_t)nkv * hd, a, k.data());
+    matvec(L.get("wv"), 0, (int64_t)nkv * hdv, a, v.data());
+    for (int h = 0; h < nh; ++h) rmsnorm(&q[(size_t)h * hd], L.get("q_norm"), &q[(size_t)h * hd], hd, cfg_.norm_plus_one);
+    for (int h = 0; h < nkv; ++h) rmsnorm(&k[(size_t)h * hd], L.get("k_norm"), &k[(size_t)h * hd], hd, cfg_.norm_plus_one);
+    const int rd = std::min(cfg_.rope_dims, hd);
+    auto rope = [&](float* x) {
+        for (int i = 0; i < rd / 2; ++i) {
+            double th = pos * std::pow((double)cfg_.rope_base, -2.0 * i / rd);
+            float c = (float)std::cos(th), s = (float)std::sin(th);
+            int i0 = cfg_.rope_neox ? i : 2 * i, i1 = cfg_.rope_neox ? i + rd / 2 : 2 * i + 1;
+            float x0 = x[i0], x1 = x[i1];
+            x[i0] = x0 * c - x1 * s;
+            x[i1] = x0 * s + x1 * c;
+        }
+    };
+    for (int h = 0; h < nh; ++h) rope(&q[(size_t)h * hd]);
+    for (int h = 0; h < nkv; ++h) rope(&k[(size_t)h * hd]);
+    // append to cache
+    KVLayer& c = kv_[il];
+    if (opt_.kv_q8) {
+        auto put = [&](const float* src, int d, std::vector<int8_t>& dst, std::vector<float>& sc) {
+            for (int h = 0; h < nkv; ++h) {
+                const float* x = src + (size_t)h * d;
+                float mx = 0;
+                for (int i = 0; i < d; ++i) mx = std::max(mx, std::fabs(x[i]));
+                float s = mx / 127.0f, inv = s > 0 ? 1.0f / s : 0.0f;
+                size_t at = ((size_t)pos * nkv + h) * d;
+                if (dst.size() < at + d) dst.resize(at + d);
+                if (sc.size() < (size_t)pos * nkv + h + 1) sc.resize((size_t)pos * nkv + h + 1);
+                for (int i = 0; i < d; ++i) dst[at + i] = (int8_t)std::lrint(x[i] * inv);
+                sc[(size_t)pos * nkv + h] = s;
+            }
+        };
+        put(k.data(), hd, c.k8, c.ks);
+        put(v.data(), hdv, c.v8, c.vs);
+    } else {
+        c.kf.resize((size_t)(pos + 1) * nkv * hd);
+        c.vf.resize((size_t)(pos + 1) * nkv * hdv);
+        std::memcpy(&c.kf[(size_t)pos * nkv * hd], k.data(), k.size() * 4);
+        std::memcpy(&c.vf[(size_t)pos * nkv * hdv], v.data(), v.size() * 4);
+    }
+    std::vector<float> o((size_t)nh * hdv, 0.f);
+    const int T = pos + 1;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    pool_->parallel_for(nh, [&](int64_t hb, int64_t he, int) {
+        std::vector<float> sc((size_t)T);
+        for (int64_t h = hb; h < he; ++h) {
+            const int kh = (int)(h / (nh / nkv));
+            const float* qh = &q[(size_t)h * hd];
+            float mx = -1e30f;
+            for (int t = 0; t < T; ++t) {
+                float s = 0;
+                if (opt_.kv_q8) {
+                    const int8_t* kr = &c.k8[((size_t)t * nkv + kh) * hd];
+                    for (int i = 0; i < hd; ++i) s += qh[i] * (float)kr[i];
+                    s *= c.ks[(size_t)t * nkv + kh];
+                } else {
+                    const float* kr = &c.kf[((size_t)t * nkv + kh) * hd];
+                    for (int i = 0; i < hd; ++i) s += qh[i] * kr[i];
+                }
+                sc[t] = s * scale;
+                mx = std::max(mx, sc[t]);
+            }
+            double sum = 0;
+            for (int t = 0; t < T; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+            float* oh = &o[(size_t)h * hdv];
+            for (int t = 0; t < T; ++t) {
+                float p = (float)(sc[t] / sum);
+                if (opt_.kv_q8) {
+                    const int8_t* vr = &c.v8[((size_t)t * nkv + kh) * hdv];
+                    float pv = p * c.vs[(size_t)t * nkv + kh];
+                    for (int i = 0; i < hdv; ++i) oh[i] += pv * (float)vr[i];
+                } else {
+                    const float* vr = &c.vf[((size_t)t * nkv + kh) * hdv];
+                    for (int i = 0; i < hdv; ++i) oh[i] += p * vr[i];
+                }
+            }
+        }
+    });
+    if (!gate.empty())
+        for (size_t i = 0; i < o.size(); ++i) o[i] *= sigm(gate[i]);
+    const GTensor* wo = L.get("wo");
+    matvec(wo, 0, wo->ne[1], o.data(), out);
+}
+
+// ---------------------------------------------------------------- gated delta net
+// Projections give conv channels [q | k | v] (nk*dk, nk*dk, nv*dv), the output gate z (nv*dv),
+// and per v-head beta/alpha. Causal depthwise conv (kernel ssm_conv) + SiLU over the channels;
+// q, k L2-normalized per k head, q scaled by 1/sqrt(dk). Per v head h with k head kh:
+//   g = A * softplus(alpha + dt_bias), beta = sigmoid(beta_raw)
+//   S = exp(g) * S;  delta = beta * (v - S^T k);  S += k delta^T;  o = S^T q
+// then o = RMSNorm(o) * w_norm * SiLU(z) per head, and the output projection.
+void CpuModel::delta_net(int il, const float* a, float* out) {
+    const LayerDesc& L = cfg_.layers[il];
+    const int nk = cfg_.ssm_nk, nv = cfg_.ssm_nv, dk = cfg_.ssm_dk, dv = cfg_.ssm_dv, K = cfg_.ssm_conv;
+    const int ratio = nv / nk;
+    const int qk_dim = nk * dk, v_dim = nv * dv, conv_dim = 2 * qk_dim + v_dim;
+    std::vector<float> x((size_t)conv_dim), z((size_t)v_dim), b((size_t)nv), al((size_t)nv);
+    if (const GTensor* w = L.get("ssm_qkvz")) {
+        // combined projection, grouped per k head: [q dk | k dk | v ratio*dv | z ratio*dv]
+        std::vector<float> t((size_t)w->ne[1]);
+        matvec(w, 0, w->ne[1], a, t.data());
+        const int grp = 2 * dk + 2 * ratio * dv;
+        for (int g = 0; g < nk; ++g) {
+            const float* s = &t[(size_t)g * grp];
+            std::memcpy(&x[(size_t)g * dk], s, dk * 4);
+            std::memcpy(&x[(size_t)qk_dim + g * dk], s + dk, dk * 4);
+            std::memcpy(&x[(size_t)2 * qk_dim + (size_t)g * ratio * dv], s + 2 * dk, (size_t)ratio * dv * 4);
+            std::memcpy(&z[(size_t)g * ratio * dv], s + 2 * dk + ratio * dv, (size_t)ratio * dv * 4);
+        }
+    } else {
+        const GTensor* wqkv = L.get("ssm_qkv");
+        std::vector<float> t((size_t)conv_dim);
+        matvec(wqkv, 0, conv_dim, a, t.data());
+        if (cfg_.qkv_grouped) {
+            const int grp = 2 * dk + ratio * dv;
+            for (int g = 0; g < nk; ++g) {
+                const float* s = &t[(size_t)g * grp];
+                std::memcpy(&x[(size_t)g * dk], s, dk * 4);
+                std::memcpy(&x[(size_t)qk_dim + g * dk], s + dk, dk * 4);
+                std::memcpy(&x[(size_t)2 * qk_dim + (size_t)g * ratio * dv], s + 2 * dk, (size_t)ratio * dv * 4);
+            }
+        } else {
+            x = t;
+        }
+        matvec(L.get("ssm_z"), 0, v_dim, a, z.data());
+    }
+    if (const GTensor* w = L.get("ssm_ba")) {
+        std::vector<float> t((size_t)2 * nv);
+        matvec(w, 0, 2 * nv, a, t.data());
+        if (cfg_.ba_grouped) {
+            for (int g = 0; g < nk; ++g)
+                for (int r = 0; r < ratio; ++r) {
+                    b[(size_t)g * ratio + r] = t[(size_t)g * 2 * ratio + r];
+                    al[(size_t)g * ratio + r] = t[(size_t)g * 2 * ratio + ratio + r];
+                }
+        } else {
+            std::memcpy(b.data(), t.data(), nv * 4);
+            std::memcpy(al.data(), t.data() + nv, nv * 4);
+        }
+    } else {
+        matvec(L.get("ssm_beta"), 0, nv, a, b.data());
+        matvec(L.get("ssm_alpha"), 0, nv, a, al.data());
+    }
+    // causal conv over the channels, state holds the previous K-1 inputs
+    DeltaState& st = ds_[il];
+    const std::vector<float>& cw = vec(L.get("ssm_conv"));
+    const std::vector<float>* cb = L.has("ssm_conv_b") ? &vec(L.get("ssm_conv_b")) : nullptr;
+    std::vector<float> y((size_t)conv_dim);
+    for (int ch = 0; ch < conv_dim; ++ch) {
+        float s = cb ? (*cb)[ch] : 0.f;
+        for (int j = 0; j < K - 1; ++j) s += cw[(size_t)ch * K + j] * st.conv[(size_t)j * conv_dim + ch];
+        s += cw[(size_t)ch * K + K - 1] * x[ch];
+        y[ch] = silu(s);
+    }
+    if (K > 1) {
+        std::memmove(st.conv.data(), st.conv.data() + conv_dim, (size_t)(K - 2) * conv_dim * 4);
+        std::memcpy(st.conv.data() + (size_t)(K - 2) * conv_dim, x.data(), (size_t)conv_dim * 4);
+    }
+    float* q = y.data();
+    float* k = y.data() + qk_dim;
+    float* v = y.data() + 2 * qk_dim;
+    for (int g = 0; g < nk; ++g) {
+        for (float* p : {q + (size_t)g * dk, k + (size_t)g * dk}) {
+            double ss = 0;
+            for (int i = 0; i < dk; ++i) ss += (double)p[i] * p[i];
+            float inv = 1.0f / std::sqrt((float)ss + 1e-6f);
+            for (int i = 0; i < dk; ++i) p[i] *= inv;
+        }
+        const float qs = 1.0f / std::sqrt((float)dk);
+        for (int i = 0; i < dk; ++i) q[(size_t)g * dk + i] *= qs;
+    }
+    const std::vector<float>& A = vec(L.get("ssm_a"));
+    const std::vector<float>& dt = vec(L.get("ssm_dt"));
+    std::vector<float> o((size_t)v_dim);
+    pool_->parallel_for(nv, [&](int64_t hb, int64_t he, int) {
+        std::vector<float> kv((size_t)dv);
+        for (int64_t h = hb; h < he; ++h) {
+            const int kh = cfg_.vhead_interleave ? (int)(h / ratio) : (int)(h % nk);
+            const float Ah = cfg_.ssm_a_is_log ? -std::exp(A[h]) : A[h];
+            const float g = Ah * softplus(al[h] + dt[h]);
+            const float eg = std::exp(g), beta = sigm(b[h]);
+            float* S = &st.S[(size_t)h * dk * dv];
+            const float* kk = k + (size_t)kh * dk;
+            const float* qq = q + (size_t)kh * dk;
+            const float* vv = v + (size_t)h * dv;
+            std::fill(kv.begin(), kv.end(), 0.f);
+            for (int i = 0; i < dk; ++i) {
+                float* row = S + (size_t)i * dv;
+                for (int j = 0; j < dv; ++j) { row[j] *= eg; kv[j] += row[j] * kk[i]; }
+            }
+            for (int j = 0; j < dv; ++j) kv[j] = beta * (vv[j] - kv[j]);  // delta
+            float* oh = &o[(size_t)h * dv];
+            std::fill(oh, oh + dv, 0.f);
+            for (int i = 0; i < dk; ++i) {
+                float* row = S + (size_t)i * dv;
+                for (int j = 0; j < dv; ++j) { row[j] += kk[i] * kv[j]; oh[j] += row[j] * qq[i]; }
+            }
+        }
+    });
+    for (int h = 0; h < nv; ++h) {
+        float* oh = &o[(size_t)h * dv];
+        rmsnorm(oh, L.get("ssm_norm"), oh, dv, false);
+        for (int j = 0; j < dv; ++j) oh[j] *= silu(z[(size_t)h * dv + j]);
+    }
+    const GTensor* wo = L.get("ssm_out");
+    matvec(wo, 0, wo->ne[1], o.data(), out);
+}
+
+// ---------------------------------------------------------------- feed-forward / MoE
+// Router: softmax over all experts, top-k (ties to the lower index), renormalized. Each expert
+// is SwiGLU: down(SiLU(gate x) * up x). Shared expert scaled by sigmoid(w . x).
+void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
+    const LayerDesc& L = cfg_.layers[il];
+    const int d = cfg_.n_embd;
+    std::fill(out, out + d, 0.f);
+    auto swiglu = [&](uint32_t tg, const uint8_t* g, const uint8_t* u, const uint8_t* gu, uint32_t td, const uint8_t* dn,
+                      int ff, float w, uint64_t rb_in, uint64_t rb_dn) {
+        std::vector<float> hg((size_t)ff), hu((size_t)ff), y((size_t)d);
+        if (gu) {
+            std::vector<float> t((size_t)2 * ff);
+            matvec_ptr(tg, gu, rb_in, 2 * ff, d, bx, t.data());
+            std::memcpy(hg.data(), t.data(), ff * 4);
+            std::memcpy(hu.data(), t.data() + ff, ff * 4);
+        } else {
+            matvec_ptr(tg, g, rb_in, ff, d, bx, hg.data());
+            matvec_ptr(tg, u, rb_in, ff, d, bx, hu.data());
+        }
+        for (int i = 0; i < ff; ++i) hg[i] = silu(hg[i]) * hu[i];
+        matvec_ptr(td, dn, rb_dn, d, ff, hg.data(), y.data());
+        for (int i = 0; i < d; ++i) out[i] += w * y[i];
+    };
+    if (L.moe()) {
+        const int E = cfg_.n_expert, topk = cfg_.n_expert_used;
+        std::vector<float> r((size_t)E);
+        matvec(L.get("router"), 0, E, bx, r.data());
+        std::vector<int> idx((size_t)E);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::vector<float> p((size_t)E);
+        if (cfg_.router == "sigmoid_norm") {
+            for (int e = 0; e < E; ++e) p[e] = sigm(r[e]);
+        } else {
+            float mx = *std::max_element(r.begin(), r.end());
+            double s = 0;
+            for (int e = 0; e < E; ++e) { p[e] = std::exp(r[e] - mx); s += p[e]; }
+            for (int e = 0; e < E; ++e) p[e] = (float)(p[e] / s);
+        }
+        std::partial_sort(idx.begin(), idx.begin() + topk, idx.end(),
+                          [&](int x, int y) { return p[x] > p[y] || (p[x] == p[y] && x < y); });
+        double ws = 0;
+        for (int j = 0; j < topk; ++j) ws += p[idx[j]];
+        const bool renorm = cfg_.router != "softmax";
+        if (trace_routing) routing_trace.emplace_back(idx.begin(), idx.begin() + topk);
+        // prefetch: guess the next MoE layer's experts by applying its router to this input
+        if (ecache_ && opt_.prefetch && next_in) {
+            for (int nl = il + 1; nl < cfg_.n_layer; ++nl) {
+                const LayerDesc& N = cfg_.layers[nl];
+                if (!N.moe()) continue;
+                std::vector<float> rn((size_t)E);
+                matvec(N.get("router"), 0, E, next_in, rn.data());
+                std::vector<int> ni((size_t)E);
+                std::iota(ni.begin(), ni.end(), 0);
+                std::partial_sort(ni.begin(), ni.begin() + topk, ni.end(), [&](int x, int y) { return rn[x] > rn[y]; });
+                for (int j = 0; j < topk; ++j) ecache_->prefetch(nl, ni[j]);
+                break;
+            }
+        }
+        const GTensor* tg = L.get("exp_gate");
+        const GTensor* tu = L.get("exp_up");
+        const GTensor* tgu = L.get("exp_gate_up");
+        const GTensor* td = L.get("exp_down");
+        const GTensor* tin = tgu ? tgu : tg;
+        const int ff = (int)(tgu ? tgu->ne[1] / 2 : tg->ne[1]);
+        const uint64_t rb_in = qrow_bytes(tin->type, tin->ne[0]), rb_dn = qrow_bytes(td->type, td->ne[0]);
+        for (int j = 0; j < topk; ++j) {
+            const int e = idx[j];
+            const float w = renorm ? (float)(p[e] / ws) : p[e];
+            if (ecache_) {
+                bool hit = false;
+                const uint8_t* s = ecache_->acquire(il, e, &hit);
+                (hit ? stats.expert_hits : stats.expert_misses)++;
+                const auto& po = ecache_->part_offsets(il);
+                if (tgu) swiglu(tin->type, nullptr, nullptr, s + po[0], td->type, s + po[1], ff, w, rb_in, rb_dn);
+                else swiglu(tin->type, s + po[0], s + po[1], nullptr, td->type, s + po[2], ff, w, rb_in, rb_dn);
+                ecache_->release(il, e);
+            } else {
+                auto sl = [&](const GTensor* t) { return file_.tensor_data(*t) + (uint64_t)e * (t->nbytes / E); };
+                if (tgu) swiglu(tin->type, nullptr, nullptr, sl(tgu), td->type, sl(td), ff, w, rb_in, rb_dn);
+                else swiglu(tin->type, sl(tg), sl(tu), nullptr, td->type, sl(td), ff, w, rb_in, rb_dn);
+            }
+        }
+        if (ecache_) ecache_->step();
+        if (const GTensor* sg = L.get("sh_gate")) {
+            const GTensor* su = L.get("sh_up");
+            const GTensor* sd = L.get("sh_down");
+            float w = 1.0f;
+            if (const GTensor* gi = L.get("sh_gate_inp")) {
+                const std::vector<float>& gv = vec(gi);
+                float s = 0;
+                for (int i = 0; i < d; ++i) s += gv[i] * bx[i];
+                w = sigm(s);
+            }
+            swiglu(sg->type, file_.tensor_data(*sg), file_.tensor_data(*su), nullptr, sd->type, file_.tensor_data(*sd),
+                   (int)sg->ne[1], w, qrow_bytes(sg->type, sg->ne[0]), qrow_bytes(sd->type, sd->ne[0]));
+        }
+    } else if (const GTensor* g = L.get("ffn_gate")) {
+        const GTensor* u = L.get("ffn_up");
+        const GTensor* dn = L.get("ffn_down");
+        swiglu(g->type, file_.tensor_data(*g), file_.tensor_data(*u), nullptr, dn->type, file_.tensor_data(*dn), (int)g->ne[1],
+               1.0f, qrow_bytes(g->type, g->ne[0]), qrow_bytes(dn->type, dn->ne[0]));
+    }
+}
+
+// ---------------------------------------------------------------- one token through the model
+void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
+    const int d = cfg_.n_embd;
+    const GTensor* te = cfg_.gt("tok_embd");
+    std::vector<float> x((size_t)d), a((size_t)d), t((size_t)d), bvec((size_t)d);
+    dequant_row(te->type, file_.tensor_data(*te) + (uint64_t)tok * qrow_bytes(te->type, te->ne[0]), x.data(), d);
+
+    // per-layer embeddings, gemma3n-style (assumption): inputs_l = (norm_l(P x0 / sqrt(d)) + E[tok]_l * sqrt(p)) / sqrt(2)
+    const int pd = cfg_.ple_dim;
+    const bool ple = pd > 0 && cfg_.gt("ple_embd");
+    if (ple) {
+        const int nl = cfg_.n_layer;
+        ple_inputs_.assign((size_t)nl * pd, 0.f);
+        const GTensor* pe = cfg_.gt("ple_embd");
+        std::vector<float> e((size_t)nl * pd), pr((size_t)nl * pd);
+        dequant_row(pe->type, file_.tensor_data(*pe) + (uint64_t)tok * qrow_bytes(pe->type, pe->ne[0]), e.data(), (int64_t)nl * pd);
+        if (const GTensor* pm = cfg_.gt("ple_model_proj")) matvec(pm, 0, (int64_t)nl * pd, x.data(), pr.data());
+        const float s1 = 1.0f / std::sqrt((float)d), s2 = std::sqrt((float)pd), s3 = 1.0f / std::sqrt(2.0f);
+        for (int l = 0; l < nl; ++l) {
+            float* p = &pr[(size_t)l * pd];
+            for (int i = 0; i < pd; ++i) p[i] *= s1;
+            rmsnorm(p, cfg_.gt("ple_proj_norm"), p, pd, cfg_.norm_plus_one);
+            for (int i = 0; i < pd; ++i) ple_inputs_[(size_t)l * pd + i] = (p[i] + e[(size_t)l * pd + i] * s2) * s3;
+        }
+    }
+
+    // hyper-connections (assumed form, see load()): residual kept as n copies H[n][d]
+    const int n = cfg_.hc_n;
+    std::vector<float> H;
+    if (n > 1) {
+        H.assign((size_t)n * d, 0.f);
+        for (int r = 0; r < n; ++r) std::memcpy(&H[(size_t)r * d], x.data(), (size_t)d * 4);
+    }
+    // Hyper-connection sublayer wrapper (assumed form, after the Hyper-Connections paper).
+    // static: (n+1) x (n+1) row-major, row 0 = [unused, beta_1..n], row 1+i = [alpha_m_i, alpha_r_i,1..n]
+    // dyn (optional): d -> n+2 rows; per residual row i, from RMSNorm(H_i):
+    //   [alpha_m_i, alpha_r_i,*] += s0 * tanh(W[0..n] h), beta_i += s1 * tanh(W[n+1] h)
+    // sublayer input = sum_i alpha_m_i H_i; after it: H'_i = sum_j alpha_r_j,i H_j + beta_i * out
+    auto hc_pre = [&](const LayerDesc& L, const char* pre, std::vector<float>& wa, std::vector<float>& wr,
+                      std::vector<float>& wb) {
+        std::string ps(pre);
+        const std::vector<float>& S = vec(L.get((ps + "_static").c_str()));
+        const int m = n + 1;
+        wa.assign((size_t)n, 0.f);
+        wr.assign((size_t)n * n, 0.f);
+        wb.assign((size_t)n, 0.f);
+        for (int i = 0; i < n; ++i) {
+            wb[i] = S[1 + i];
+            wa[i] = S[(size_t)(1 + i) * m];
+            for (int j = 0; j < n; ++j) wr[(size_t)i * n + j] = S[(size_t)(1 + i) * m + 1 + j];
+        }
+        if (cfg_.hc_mode == "dynamic_tanh" && L.has((ps + "_dyn").c_str())) {
+            const GTensor* W = L.get((ps + "_dyn").c_str());
+            const std::vector<float>& sc = vec(L.get((ps + "_scale").c_str()));
+            std::vector<float> hn((size_t)d), dyn((size_t)(n + 2));
+            for (int i = 0; i < n; ++i) {
+                rmsnorm(&H[(size_t)i * d], L.get((ps + "_norm").c_str()), hn.data(), d, false);
+                matvec(W, 0, n + 2, hn.data(), dyn.data());
+                wa[i] += sc[0] * std::tanh(dyn[0]);
+                for (int j = 0; j < n; ++j) wr[(size_t)i * n + j] += sc[0] * std::tanh(dyn[1 + j]);
+                wb[i] += sc[1] * std::tanh(dyn[n + 1]);
+            }
+        }
+        std::vector<float> in((size_t)d, 0.f);
+        for (int i = 0; i < n; ++i)
+            for (int k2 = 0; k2 < d; ++k2) in[k2] += wa[i] * H[(size_t)i * d + k2];
+        return in;
+    };
+    auto hc_post = [&](const std::vector<float>& wr, const std::vector<float>& wb, const float* out) {
+        std::vector<float> nh((size_t)n * d, 0.f);
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < n; ++i) {
+                float w = wr[(size_t)j * n + i];
+                if (w == 0) continue;
+                for (int k2 = 0; k2 < d; ++k2) nh[(size_t)i * d + k2] += w * H[(size_t)j * d + k2];
+            }
+        for (int i = 0; i < n; ++i)
+            for (int k2 = 0; k2 < d; ++k2) nh[(size_t)i * d + k2] += wb[i] * out[k2];
+        H.swap(nh);
+    };
+
+    for (int il = 0; il < cfg_.n_layer; ++il) {
+        const LayerDesc& L = cfg_.layers[il];
+        std::vector<float> wa, wr, wb, in;
+        const float* xin = x.data();
+        if (n > 1) { in = hc_pre(L, "hc_attn", wa, wr, wb); xin = in.data(); }
+        rmsnorm(xin, L.get("attn_norm"), a.data(), d, cfg_.norm_plus_one);
+        if (L.kind == LayerKind::FULL_ATTN) attn_full(il, a.data(), pos, t.data());
+        else delta_net(il, a.data(), t.data());
+        if (n > 1) hc_post(wr, wb, t.data());
+        else for (int i = 0; i < d; ++i) x[i] += t[i];
+        if (n > 1) { in = hc_pre(L, "hc_ffn", wa, wr, wb); xin = in.data(); }
+        else xin = x.data();
+        rmsnorm(xin, L.get("ffn_norm"), bvec.data(), d, cfg_.norm_plus_one);
+        ffn(il, bvec.data(), t.data(), bvec.data());
+        if (n > 1) hc_post(wr, wb, t.data());
+        else for (int i = 0; i < d; ++i) x[i] += t[i];
+        if (ple && L.has("ple_gate") && L.has("ple_proj")) {
+            const float* xr = n > 1 ? &H[0] : x.data();
+            std::vector<float> g((size_t)pd), p((size_t)d);
+            matvec(L.get("ple_gate"), 0, pd, xr, g.data());
+            for (int i = 0; i < pd; ++i) g[i] = gelu_tanh(g[i]) * ple_inputs_[(size_t)il * pd + i];
+            matvec(L.get("ple_proj"), 0, d, g.data(), p.data());
+            rmsnorm(p.data(), L.get("ple_post_norm"), p.data(), d, cfg_.norm_plus_one);
+            if (n > 1) for (int r = 0; r < n; ++r) for (int i = 0; i < d; ++i) H[(size_t)r * d + i] += p[i];
+            else for (int i = 0; i < d; ++i) x[i] += p[i];
+        }
+    }
+    if (n > 1) {  // collapse the n copies (sum; assumption)
+        std::fill(x.begin(), x.end(), 0.f);
+        for (int r = 0; r < n; ++r) for (int i = 0; i < d; ++i) x[i] += H[(size_t)r * d + i];
+    }
+    ++stats.tokens;
+    if (!want_logits) return;
+    rmsnorm(x.data(), cfg_.gt("out_norm"), a.data(), d, cfg_.norm_plus_one);
+    const GTensor* ow = cfg_.gt("output");
+    logits_.resize((size_t)ow->ne[1]);
+    matvec(ow, 0, ow->ne[1], a.data(), logits_.data());
+}
+
+// ---------------------------------------------------------------- state, prefix reuse, sampling
+void CpuModel::take_snapshot() {
+    Snapshot s;
+    s.pos = (int)cur_.size();
+    s.delta = ds_;
+    for (auto& o : snaps_) if (o.pos == s.pos) return;
+    snaps_.push_back(std::move(s));
+    if ((int)snaps_.size() > opt_.max_snapshots) snaps_.erase(snaps_.begin());
+}
+
+void CpuModel::restore(const Snapshot& s) {
+    ds_ = s.delta;
+    cur_.resize((size_t)s.pos);
+    // KV beyond pos is simply overwritten; truncate f32/q8 storage logically via cur_.size()
+}
+
+PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
+    PrefillStats ps;
+    ps.prompt_tokens = (int)tokens.size();
+    double t0 = now_sec();
+    QE_CHECK(!tokens.empty(), "empty prompt");
+    QE_CHECK((int)tokens.size() <= opt_.n_ctx, "prompt longer than the context (%d)", opt_.n_ctx);
+    size_t lcp = 0;
+    while (lcp < cur_.size() && lcp < tokens.size() && cur_[lcp] == tokens[lcp]) ++lcp;
+    // need at least one token to run for logits
+    const size_t limit = std::min(lcp, tokens.size() - 1);
+    if (cur_.size() > limit) {
+        // the live state is past the reusable point: restore the best checkpoint at or below it
+        int best = -1;
+        for (int i = 0; i < (int)snaps_.size(); ++i)
+            if ((size_t)snaps_[i].pos <= limit && (best < 0 || snaps_[i].pos > snaps_[best].pos)) best = i;
+        // every snapshot must still describe a prefix of the old token list
+        if (best >= 0) restore(snaps_[best]);
+        else {
+            for (auto& s : ds_) { std::fill(s.conv.begin(), s.conv.end(), 0.f); std::fill(s.S.begin(), s.S.end(), 0.f); }
+            cur_.clear();
+        }
+    }
+    // drop snapshots that no longer describe a prefix of the new token list
+    snaps_.erase(std::remove_if(snaps_.begin(), snaps_.end(), [&](const Snapshot& s) { return (size_t)s.pos > lcp; }), snaps_.end());
+    ps.reused_tokens = (int)cur_.size();
+    for (size_t i = cur_.size(); i < tokens.size(); ++i) {
+        // checkpoint the recurrent state just before the last prompt token: a repeated prompt and
+        // the next chat turn (which diverges at or after the end of this prompt) both resume here
+        if (i + 1 == tokens.size()) take_snapshot();
+        forward(tokens[i], (int)i, i + 1 == tokens.size());
+        cur_.push_back(tokens[i]);
+    }
+    ps.seconds = now_sec() - t0;
+    return ps;
+}
+
+void CpuModel::feed(int32_t tok) {
+    QE_CHECK((int)cur_.size() < opt_.n_ctx, "context full");
+    forward(tok, (int)cur_.size(), true);
+    cur_.push_back(tok);
+}
+
+int32_t CpuModel::sample(const SampleParams& p) {
+    const std::vector<float>& l = logits_;
+    if (p.temperature <= 0) return (int32_t)(std::max_element(l.begin(), l.end()) - l.begin());  // first max
+    if (rng_seed_ != p.seed) { rng_.seed(p.seed); rng_seed_ = p.seed; }
+    std::vector<int> idx(l.size());
+    std::iota(idx.begin(), idx.end(), 0);
+    int k = p.top_k > 0 ? std::min<int>(p.top_k, (int)l.size()) : (int)l.size();
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+    std::vector<double> pr((size_t)k);
+    double mx = l[idx[0]], s = 0;
+    for (int i = 0; i < k; ++i) { pr[i] = std::exp((l[idx[i]] - mx) / p.temperature); s += pr[i]; }
+    double cum = 0;
+    int cut = k;
+    for (int i = 0; i < k; ++i) {
+        cum += pr[i] / s;
+        if (cum >= p.top_p) { cut = i + 1; break; }
+    }
+    double tot = 0;
+    for (int i = 0; i < cut; ++i) tot += pr[i];
+    double r = std::uniform_real_distribution<double>(0, tot)(rng_);
+    for (int i = 0; i < cut; ++i) {
+        r -= pr[i];
+        if (r <= 0) return idx[i];
+    }
+    return idx[cut - 1];
+}
+
+}  // namespace qe

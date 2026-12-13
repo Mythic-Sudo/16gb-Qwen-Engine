@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""CPU forward-pass test on a toy qwen-next-like model.
+
+Builds a tiny GGUF (delta-net layers + one gated full-attention layer, MoE with a gated shared
+expert, zero-centered norms, partial NeoX RoPE, quantized experts), runs `qe run`, and compares
+every step's logits against an independent numpy implementation of the same math (written here
+from the equations, not from the engine source). Also checks prefix reuse: follow-up prompts in
+the same process must give the same logits as a fresh numpy run.
+
+Needs numpy and the `gguf` python package (test-only dequant oracle for Q8_0). Skips otherwise."""
+import os, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from gguf_writer import write_gguf  # noqa: E402
+
+QE = os.environ.get("QE", os.path.join(HERE, "..", "build", "qe"))
+ARCH = "qwen4exp"
+
+# toy sizes
+D, NL, V = 64, 4, 260
+NH, NKV, HD, RD = 4, 2, 16, 8
+NK, DK, NV, DV, KC = 2, 16, 4, 16, 4
+E, TOPK, FF, SFF = 8, 2, 32, 32
+EPS, BASE = 1e-6, 10000.0
+FULL = {3}
+
+
+def bytes_to_unicode():
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b); cs.append(256 + n); n += 1
+    return dict(zip(bs, [chr(c) for c in cs]))
+
+
+def build(np, quants, rng, variant):
+    """Returns (kv, tensors, weights) where weights holds the f32 values the reference uses."""
+    W, T = {}, []
+
+    def add(name, arr, ty="f32"):
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        ne = list(reversed(arr.shape))
+        if ty == "q8":
+            q = quants.quantize(arr, quants.GGMLQuantizationType.Q8_0)
+            W[name] = quants.dequantize(q, quants.GGMLQuantizationType.Q8_0).reshape(arr.shape).astype(np.float32)
+            T.append((name, ne, 8, q.tobytes()))
+        elif ty == "f16":
+            h = arr.astype(np.float16)
+            W[name] = h.astype(np.float32)
+            T.append((name, ne, 1, h.tobytes()))
+        else:
+            W[name] = arr
+            T.append((name, ne, 0, arr.tobytes()))
+
+    r = lambda *s, sc=0.3: rng.standard_normal(s).astype(np.float32) * sc
+    add("token_embd.weight", r(V, D, sc=1.0), "q8")
+    add("output_norm.weight", r(D, sc=0.1))
+    add("output.weight", r(V, D, sc=0.2), "f16")
+    conv_dim = 2 * NK * DK + NV * DV
+    for il in range(NL):
+        p = "blk.%d." % il
+        add(p + "attn_norm.weight", r(D, sc=0.1))
+        add(p + "post_attention_norm.weight", r(D, sc=0.1))
+        if il in FULL:
+            add(p + "attn_q.weight", r(2 * NH * HD, D, sc=0.2))
+            add(p + "attn_k.weight", r(NKV * HD, D, sc=0.2))
+            add(p + "attn_v.weight", r(NKV * HD, D, sc=0.2))
+            add(p + "attn_output.weight", r(D, NH * HD, sc=0.2), "f16")
+            add(p + "attn_q_norm.weight", r(HD, sc=0.1))
+            add(p + "attn_k_norm.weight", r(HD, sc=0.1))
+        else:
+            if variant == "qkvz":
+                ratio = NV // NK
+                add(p + "ssm_in.weight", r(NK * (2 * DK + 2 * ratio * DV), D, sc=0.2))
+            else:
+                add(p + "attn_qkv.weight", r(conv_dim, D, sc=0.2))
+                add(p + "attn_gate.weight", r(NV * DV, D, sc=0.2))
+            add(p + "ssm_ba.weight", r(2 * NV, D, sc=0.3))
+            add(p + "ssm_conv1d.weight", r(conv_dim, KC, sc=0.5))
+            add(p + "ssm_dt.bias", r(NV, sc=0.5))
+            add(p + "ssm_a", -np.exp(r(NV, sc=0.5)))
+            add(p + "ssm_norm.weight", 1.0 + r(DV, sc=0.1))
+            add(p + "ssm_out.weight", r(D, NV * DV, sc=0.2))
+        add(p + "ffn_gate_inp.weight", r(E, D, sc=0.5))
+        add(p + "ffn_gate_exps.weight", r(E, FF, D, sc=0.2), "q8")
+        add(p + "ffn_up_exps.weight", r(E, FF, D, sc=0.2), "q8")
+        add(p + "ffn_down_exps.weight", r(E, D, FF, sc=0.2), "q8")
+        add(p + "ffn_gate_shexp.weight", r(SFF, D, sc=0.2))
+        add(p + "ffn_up_shexp.weight", r(SFF, D, sc=0.2))
+        add(p + "ffn_down_shexp.weight", r(D, SFF, sc=0.2))
+        add(p + "ffn_gate_inp_shexp.weight", r(D, sc=0.3))
+    b2u = bytes_to_unicode()
+    tokens = [b2u[b] for b in range(256)] + ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>"]
+    types = [1] * 256 + [3] * 4
+    a = ARCH
+    kv = {"general.architecture": a, a + ".block_count": NL, a + ".embedding_length": D,
+          a + ".attention.head_count": NH, a + ".attention.head_count_kv": NKV,
+          a + ".attention.key_length": HD, a + ".attention.value_length": HD,
+          a + ".attention.layer_norm_rms_epsilon": EPS, a + ".rope.freq_base": BASE, a + ".rope.dimension_count": RD,
+          a + ".expert_count": E, a + ".expert_used_count": TOPK, a + ".expert_feed_forward_length": FF,
+          a + ".expert_shared_feed_forward_length": SFF, a + ".ssm.conv_kernel": KC, a + ".ssm.state_size": DK,
+          a + ".ssm.group_count": NK, a + ".ssm.time_step_rank": NV, a + ".ssm.inner_size": NV * DV,
+          a + ".full_attention_interval": 4, a + ".context_length": 4096,
+          "tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": "qwen2", "tokenizer.ggml.tokens": tokens,
+          "tokenizer.ggml.token_type": types, "tokenizer.ggml.merges": [],
+          "tokenizer.ggml.eos_token_id": 258}
+    return kv, T, W
+
+
+class Ref:
+    """Independent numpy forward, one token at a time (float64 for a tight reference)."""
+
+    def __init__(self, np, W, variant, kv_q8):
+        self.np, self.W, self.variant, self.kv_q8 = np, {k: v.astype(np.float64) for k, v in W.items()}, variant, kv_q8
+        self.reset()
+
+    def reset(self):
+        np = self.np
+        conv_dim = 2 * NK * DK + NV * DV
+        self.conv = {il: np.zeros((KC - 1, conv_dim)) for il in range(NL) if il not in FULL}
+        self.S = {il: np.zeros((NV, DK, DV)) for il in range(NL) if il not in FULL}
+        self.K = {il: [] for il in FULL}
+        self.Vc = {il: [] for il in FULL}
+
+    def rms(self, x, w, plus_one=True):
+        np = self.np
+        y = x / np.sqrt(np.mean(x * x) + EPS)
+        return y if w is None else y * (w + (1.0 if plus_one else 0.0))
+
+    def q8(self, x):
+        np = self.np
+        s = np.abs(x).max() / 127.0
+        return x if s == 0 else np.rint(x / s) * s
+
+    def attn(self, il, a, pos):
+        np, W, p = self.np, self.W, "blk.%d." % il
+        qf = W[p + "attn_q.weight"] @ a
+        qg = qf.reshape(NH, 2, HD)
+        q, gate = qg[:, 0, :].copy(), qg[:, 1, :].reshape(-1)
+        k = (W[p + "attn_k.weight"] @ a).reshape(NKV, HD)
+        v = (W[p + "attn_v.weight"] @ a).reshape(NKV, HD)
+        q = np.stack([self.rms(h, W[p + "attn_q_norm.weight"]) for h in q])
+        k = np.stack([self.rms(h, W[p + "attn_k_norm.weight"]) for h in k])
+
+        def rope(x):
+            x = x.copy()
+            half = RD // 2
+            i = np.arange(half)
+            th = pos * BASE ** (-2.0 * i / RD)
+            c, s = np.cos(th), np.sin(th)
+            x0, x1 = x[..., :half].copy(), x[..., half:RD].copy()
+            x[..., :half] = x0 * c - x1 * s
+            x[..., half:RD] = x0 * s + x1 * c
+            return x
+        q, k = rope(q), rope(k)
+        if self.kv_q8:
+            k = np.stack([self.q8(h) for h in k]); v = np.stack([self.q8(h) for h in v])
+        self.K[il].append(k); self.Vc[il].append(v)
+        Ks, Vs = np.stack(self.K[il]), np.stack(self.Vc[il])  # T x nkv x hd
+        o = np.zeros((NH, HD))
+        for h in range(NH):
+            kh = h // (NH // NKV)
+            sc = Ks[:, kh, :] @ q[h] / np.sqrt(HD)
+            pr = np.exp(sc - sc.max()); pr /= pr.sum()
+            o[h] = pr @ Vs[:, kh, :]
+        o = o.reshape(-1) / (1 + np.exp(-gate))
+        return W[p + "attn_output.weight"] @ o
+
+    def delta(self, il, a):
+        np, W, p = self.np, self.W, "blk.%d." % il
+        ratio = NV // NK
+        if self.variant == "qkvz":
+            t = (W[p + "ssm_in.weight"] @ a).reshape(NK, 2 * DK + 2 * ratio * DV)
+            q0, k0 = t[:, :DK].reshape(-1), t[:, DK:2 * DK].reshape(-1)
+            v0, z = t[:, 2 * DK:2 * DK + ratio * DV].reshape(-1), t[:, 2 * DK + ratio * DV:].reshape(-1)
+            x = np.concatenate([q0, k0, v0])
+        else:
+            x = W[p + "attn_qkv.weight"] @ a
+            z = W[p + "attn_gate.weight"] @ a
+        ba = W[p + "ssm_ba.weight"] @ a
+        b, al = ba[:NV], ba[NV:]
+        cw = W[p + "ssm_conv1d.weight"]  # conv_dim x KC
+        hist = np.vstack([self.conv[il], x[None, :]])  # KC x conv_dim, oldest first
+        y = (cw * hist.T).sum(axis=1)
+        y = y / (1 + np.exp(-y))
+        self.conv[il] = hist[1:]
+        q = y[:NK * DK].reshape(NK, DK); k = y[NK * DK:2 * NK * DK].reshape(NK, DK); v = y[2 * NK * DK:].reshape(NV, DV)
+        q = q / np.sqrt((q * q).sum(1, keepdims=True) + 1e-6) / np.sqrt(DK)
+        k = k / np.sqrt((k * k).sum(1, keepdims=True) + 1e-6)
+        A, dt = W[p + "ssm_a"], W[p + "ssm_dt.bias"]
+        o = np.zeros((NV, DV))
+        for h in range(NV):
+            kh = h // ratio
+            g = A[h] * np.log1p(np.exp(al[h] + dt[h]))
+            beta = 1 / (1 + np.exp(-b[h]))
+            S = self.S[il][h] * np.exp(g)
+            delta = beta * (v[h] - S.T @ k[kh])
+            S = S + np.outer(k[kh], delta)
+            self.S[il][h] = S
+            o[h] = S.T @ q[kh]
+        zz = z.reshape(NV, DV)
+        o = np.stack([self.rms(o[h], W[p + "ssm_norm.weight"], plus_one=False) * zz[h] / (1 + np.exp(-zz[h])) for h in range(NV)])
+        return W[p + "ssm_out.weight"] @ o.reshape(-1)
+
+    def ffn(self, il, x):
+        np, W, p = self.np, self.W, "blk.%d." % il
+        silu = lambda t: t / (1 + np.exp(-t))
+        r = W[p + "ffn_gate_inp.weight"] @ x
+        pr = np.exp(r - r.max()); pr /= pr.sum()
+        idx = sorted(range(E), key=lambda e: (-pr[e], e))[:TOPK]
+        ws = sum(pr[e] for e in idx)
+        out = np.zeros(D)
+        for e in idx:
+            h = silu(W[p + "ffn_gate_exps.weight"][e] @ x) * (W[p + "ffn_up_exps.weight"][e] @ x)
+            out += pr[e] / ws * (W[p + "ffn_down_exps.weight"][e] @ h)
+        h = silu(W[p + "ffn_gate_shexp.weight"] @ x) * (W[p + "ffn_up_shexp.weight"] @ x)
+        g = 1 / (1 + np.exp(-(W[p + "ffn_gate_inp_shexp.weight"] @ x)))
+        return out + g * (W[p + "ffn_down_shexp.weight"] @ h)
+
+    def step(self, tok, pos):
+        np, W = self.np, self.W
+        x = W["token_embd.weight"][tok].copy()
+        for il in range(NL):
+            p = "blk.%d." % il
+            a = self.rms(x, W[p + "attn_norm.weight"])
+            x = x + (self.attn(il, a, pos) if il in FULL else self.delta(il, a))
+            b = self.rms(x, W[p + "post_attention_norm.weight"])
+            x = x + self.ffn(il, b)
+        return W["output.weight"] @ self.rms(x, W["output_norm.weight"])
+
+    def run(self, toks):
+        self.reset()
+        return [self.step(t, i) for i, t in enumerate(toks)]
+
+
+def main():
+    try:
+        import numpy as np
+        from gguf import quants
+    except ImportError:
+        print("test_cpu_model: SKIP (numpy and the gguf python package are needed)")
+        return 0
+    fails = 0
+    tmp = tempfile.mkdtemp()
+    for variant in ("flat", "qkvz"):
+        rng = np.random.default_rng(11 if variant == "flat" else 12)
+        kv, T, W = build(np, quants, rng, variant)
+        path = os.path.join(tmp, "toy_%s.gguf" % variant)
+        write_gguf(path, kv, T)
+        prompt = [int(t) for t in rng.integers(0, 256, 23)]
+        n = 12
+        for kv_q8, extra in ((False, []), (True, []), (True, ["--expert-cache-gb", "0.0001"]),
+                             (True, ["--expert-cache-gb", "0.0001", "--no-prefetch"])):
+            lp = os.path.join(tmp, "logits.f32")
+            # follow-ups: (a) continue past the generation, (b) diverge right after the prompt,
+            # (c) diverge inside the prompt (no checkpoint fits: full recompute)
+            cmd = [QE, "run", path, "--ids", ",".join(map(str, prompt)), "-n", str(n), "--threads", "3", "--logits", lp]
+            if not kv_q8:
+                cmd.append("--f32-kv")
+            cmd += extra + os.environ.get("QE_RUN_ARGS", "").split()
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            if r.returncode != 0:
+                print("qe run failed:\n", r.stderr[-3000:]); return 1
+            out1 = [int(t) for t in r.stdout.splitlines()[0].strip("[]").split(",")]
+            f1 = prompt + out1 + [5, 6, 7]
+            f2 = prompt + [9, 9, 9]
+            f3 = prompt[:10] + [1, 2, 3, 4]
+            cmd2 = cmd + ["--ids2", ";".join(",".join(map(str, f)) for f in (f1, f2, f3))]
+            r = subprocess.run(cmd2, capture_output=True, text=True, errors="replace")
+            if r.returncode != 0:
+                print("qe run (follow-ups) failed:\n", r.stderr[-3000:]); return 1
+            lines = r.stdout.splitlines()
+            outs = [[int(t) for t in ln.strip("[]").split(",")] for ln in lines]
+            got = np.fromfile(lp, dtype=np.float32).reshape(-1, V)
+            reused = [int(ln.split("reused ")[1]) for ln in r.stderr.splitlines() if "reused" in ln]
+            ref = Ref(np, W, variant, kv_q8)
+            gi = 0
+            worst = 0.0
+            argmax_bad = 0
+            for prm, o in zip([prompt, f1, f2, f3], outs):
+                seq = prm + o[:-1]
+                lg = ref.run(seq)[len(prm) - 1:]
+                for j, want in enumerate(lg):
+                    g = got[gi]; gi += 1
+                    err = np.abs(g - want).max() / (np.abs(want).max() + 1e-9)
+                    worst = max(worst, err)
+                    if int(np.argmax(want)) != o[j] and (np.sort(want)[-1] - np.sort(want)[-2]) > 1e-3 * abs(want).max():
+                        argmax_bad += 1
+            tol = 2e-3 if kv_q8 else 2e-4
+            ok = worst < tol and argmax_bad == 0 and gi == len(got)
+            want_reuse = [len(prompt) + len(out1) - 1, len(prompt) - 1, 0]
+            ok_reuse = reused == want_reuse
+            print("test_cpu_model: %-5s kv=%s %-24s logits rel err %.2e (tol %.0e), greedy mismatches %d, reused %s (want %s) %s"
+                  % (variant, "q8 " if kv_q8 else "f32", " ".join(extra[::-1][-2:][::-1]) + (" no-prefetch" if "--no-prefetch" in extra else ""), worst, tol, argmax_bad, reused, want_reuse,
+                     "OK" if ok and ok_reuse else "FAIL"))
+            fails += not (ok and ok_reuse)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

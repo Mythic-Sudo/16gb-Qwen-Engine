@@ -4,6 +4,7 @@
 // Round 1 ships with a stub backend (--stub) so the protocol layer can be tested end to end;
 // the Metal engine backend plugs into the same interface in a later round.
 #include "backend.h"
+#include "cpu_model.h"
 #include "chat.h"
 #include "http.h"
 #include "json.h"
@@ -300,6 +301,7 @@ int main(int argc, char** argv) {
     ServerCfg cfg;
     std::string model;
     bool stub = false;
+    CpuOptions copt;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -309,15 +311,23 @@ int main(int argc, char** argv) {
         else if (a == "-m" || a == "--model") model = next();
         else if (a == "--stub") stub = true;
         else if (a == "--max-tokens") cfg.default_max_tokens = std::atoi(next().c_str());
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local]\n", a.c_str()); return 1; }
+        else if (a == "--threads") copt.threads = std::atoi(next().c_str());
+        else if (a == "--ctx") copt.n_ctx = std::atoi(next().c_str());
+        else if (a == "--map") copt.map_path = next();
+        else if (a == "--allow-unmapped") copt.allow_unmapped = true;
+        else if (a == "--f32-kv") copt.kv_q8 = false;
+        else if (a == "--expert-cache-gb") copt.expert_cache_gb = std::atof(next().c_str());
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G]\n", a.c_str()); return 1; }
     }
     std::unique_ptr<Backend> be;
     if (stub || model.empty()) {
         if (!stub) std::fprintf(stderr, "[qe-server] no engine backend in this round yet; starting the stub backend\n");
         be.reset(new StubBackend());
     } else {
-        std::fprintf(stderr, "[qe-server] the model backend arrives in a later round; use --stub for protocol tests\n");
-        return 1;
+        auto* m = new CpuModel();
+        std::string err;
+        if (!m->load(model, copt, &err)) { std::fprintf(stderr, "[qe-server] %s\n", err.c_str()); delete m; return 1; }
+        be.reset(m);
     }
     std::mutex gen_mu;
     std::fprintf(stderr, "[qe-server] %s backend, model name '%s', listening on http://%s:%d\n", be->name().c_str(),

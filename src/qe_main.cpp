@@ -4,6 +4,7 @@
 #include "model_info.h"
 #include "quant.h"
 #include "tokenizer.h"
+#include "cpu_model.h"
 #include <iostream>
 #include <iterator>
 #include <algorithm>
@@ -28,7 +29,12 @@ static void usage() {
         "                                      random top-k expert reads, + full expert sweep\n"
         "  tokenize <model.gguf> [-|text] [--no-special] [--pieces]\n"
         "                                      token ids as a JSON array (text from stdin with -)\n"
-        "  detokenize <model.gguf> id id ...   raw bytes of the tokens to stdout\n");
+        "  detokenize <model.gguf> id id ...   raw bytes of the tokens to stdout\n"
+        "  arch <model.gguf> [--map file]      resolved layer description and unmapped tensors\n"
+        "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
+        "      [--allow-unmapped] [--expert-cache-gb G] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
+        "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
+        "                                      CPU reference: greedy generation, prints token ids\n");
 }
 
 static std::string arg_after(int argc, char** argv, const char* flag, const char* def) {
@@ -388,6 +394,129 @@ static int cmd_detokenize(int argc, char** argv) {
     return 0;
 }
 
+static int cmd_arch(int argc, char** argv) {
+    GGUFFile f;
+    std::string err;
+    if (!f.open(argv[2], &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+    TensorMap m;
+    if (!load_tensor_map(arg_after(argc, argv, "--map", ""), &m, &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+    ArchConfig a;
+    if (!a.load(f, m, &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+    std::printf("%s", a.summary().c_str());
+    return a.unmapped.empty() ? 0 : 2;
+}
+
+static int cmd_run(int argc, char** argv) {
+    CpuOptions o;
+    o.threads = std::atoi(arg_after(argc, argv, "--threads", "0").c_str());
+    o.kv_q8 = !has_flag(argc, argv, "--f32-kv");
+    o.map_path = arg_after(argc, argv, "--map", "");
+    o.allow_unmapped = has_flag(argc, argv, "--allow-unmapped");
+    o.expert_cache_gb = std::atof(arg_after(argc, argv, "--expert-cache-gb", "0").c_str());
+    o.prefetch = !has_flag(argc, argv, "--no-prefetch");
+    o.n_ctx = std::atoi(arg_after(argc, argv, "--ctx", "65536").c_str());
+    CpuModel M;
+    std::string err;
+    if (!M.load(argv[2], o, &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+    std::vector<int32_t> ids;
+    std::string idstr = arg_after(argc, argv, "--ids", "");
+    if (!idstr.empty()) {
+        for (size_t p = 0; p < idstr.size();) {
+            size_t q = idstr.find(',', p);
+            if (q == std::string::npos) q = idstr.size();
+            ids.push_back(std::atoi(idstr.substr(p, q - p).c_str()));
+            p = q + 1;
+        }
+    } else {
+        ids = M.tokenize(arg_after(argc, argv, "-p", "Hello"));
+    }
+    const int n = std::atoi(arg_after(argc, argv, "-n", "32").c_str());
+    M.trace_routing = has_flag(argc, argv, "--trace");
+    std::string lp = arg_after(argc, argv, "--logits", "");
+    FILE* lf = lp.empty() ? nullptr : std::fopen(lp.c_str(), "wb");
+    auto parse_ids = [](const std::string& s) {
+        std::vector<int32_t> v;
+        for (size_t p = 0; p < s.size();) {
+            size_t q = s.find(',', p);
+            if (q == std::string::npos) q = s.size();
+            v.push_back(std::atoi(s.substr(p, q - p).c_str()));
+            p = q + 1;
+        }
+        return v;
+    };
+    // one generation: prefill (reusing whatever prefix the state already holds), then greedy decode
+    auto generate = [&](const std::vector<int32_t>& prompt, std::vector<int32_t>& out, PrefillStats& ps, double& tp, double& td) {
+        double t0 = now_sec();
+        ps = M.prefill(prompt);
+        double t1 = now_sec();
+        SampleParams sp;
+        out.clear();
+        for (int i = 0; i < n; ++i) {
+            if (lf) std::fwrite(M.logits().data(), 4, M.logits().size(), lf);
+            int32_t t = M.sample(sp);
+            out.push_back(t);
+            if (M.is_eog(t)) break;
+            if (i + 1 < n) M.feed(t);
+        }
+        tp = t1 - t0;
+        td = now_sec() - t1;
+    };
+    std::vector<int32_t> out;
+    PrefillStats ps;
+    double tpf = 0, tdc = 0;
+    generate(ids, out, ps, tpf, tdc);
+    std::printf("[");
+    for (size_t i = 0; i < out.size(); ++i) std::printf("%s%d", i ? "," : "", out[i]);
+    std::printf("]\n");
+    std::string text;
+    for (int32_t t : out) text += M.token_text(t);
+    std::fprintf(stderr, "text: %s\n", text.c_str());
+    const double pf = ps.prompt_tokens / std::max(1e-9, tpf), dc = (out.size() > 1 ? (out.size() - 1) / std::max(1e-9, tdc) : 0);
+    std::fprintf(stderr, "prefill %d tok in %.2fs (%.1f t/s), decode %zu tok (%.2f t/s), expert hits %llu misses %llu\n",
+                 ps.prompt_tokens, tpf, pf, out.size(), dc, (unsigned long long)M.stats.expert_hits,
+                 (unsigned long long)M.stats.expert_misses);
+    // optional follow-up prompts in the same process, to exercise prefix reuse (--ids2 a,b,c[;d,e,f])
+    std::string ids2 = arg_after(argc, argv, "--ids2", "");
+    for (size_t p = 0; !ids2.empty() && p < ids2.size();) {
+        size_t q = ids2.find(';', p);
+        if (q == std::string::npos) q = ids2.size();
+        std::vector<int32_t> pr = parse_ids(ids2.substr(p, q - p)), o2;
+        PrefillStats ps2;
+        double a = 0, b = 0;
+        generate(pr, o2, ps2, a, b);
+        std::printf("[");
+        for (size_t i = 0; i < o2.size(); ++i) std::printf("%s%d", i ? "," : "", o2[i]);
+        std::printf("]\n");
+        std::fprintf(stderr, "follow-up prompt %d tokens, reused %d\n", ps2.prompt_tokens, ps2.reused_tokens);
+        p = q + 1;
+    }
+    if (lf) std::fclose(lf);
+    std::string jp = arg_after(argc, argv, "--json", "");
+    if (!jp.empty()) {
+        FILE* jf = std::fopen(jp.c_str(), "w");
+        if (jf) {
+            std::fprintf(jf, "{\"prompt\":[");
+            for (size_t i = 0; i < ids.size(); ++i) std::fprintf(jf, "%s%d", i ? "," : "", ids[i]);
+            std::fprintf(jf, "],\"output\":[");
+            for (size_t i = 0; i < out.size(); ++i) std::fprintf(jf, "%s%d", i ? "," : "", out[i]);
+            std::fprintf(jf, "],\"prefill_tps\":%.3f,\"decode_tps\":%.3f,\"backend\":\"cpu-reference\"}\n", pf, dc);
+            std::fclose(jf);
+        }
+    }
+    std::string tp = arg_after(argc, argv, "--trace", "");
+    if (!tp.empty()) {
+        FILE* tf = std::fopen(tp.c_str(), "w");
+        if (tf) {
+            for (auto& r : M.routing_trace) {
+                for (size_t i = 0; i < r.size(); ++i) std::fprintf(tf, "%s%d", i ? " " : "", r[i]);
+                std::fprintf(tf, "\n");
+            }
+            std::fclose(tf);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) { usage(); return 1; }
     std::string c = argv[1];
@@ -399,6 +528,8 @@ int main(int argc, char** argv) {
     if (c == "expert-bench") return cmd_expert_bench(argc, argv);
     if (c == "tokenize") return cmd_tokenize(argc, argv);
     if (c == "detokenize") return cmd_detokenize(argc, argv);
+    if (c == "arch") return cmd_arch(argc, argv);
+    if (c == "run") return cmd_run(argc, argv);
     usage();
     return 1;
 }

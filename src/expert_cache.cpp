@@ -1,0 +1,156 @@
+// Original code.
+#include "expert_cache.h"
+#include "common.h"
+#include "io_pool.h"
+#include <cmath>
+
+namespace qe {
+
+void CachePolicy::init(int nslots, Kind k, double lambda) {
+    slots_.assign(nslots, Slot());
+    map_.clear();
+    free_.clear();
+    for (int i = nslots - 1; i >= 0; --i) free_.push_back(i);
+    kind_ = k;
+    lambda_ = lambda;
+    now_ = 1;
+}
+
+double CachePolicy::score(int s) const {
+    const Slot& x = slots_[s];
+    switch (kind_) {
+        case LRU: return (double)x.last;
+        case LFU: return x.score;
+        default: return x.score * std::pow(2.0, -lambda_ * (double)(now_ - x.last));  // decayed frequency
+    }
+}
+
+void CachePolicy::touch(int s, double w) {
+    Slot& x = slots_[s];
+    if (kind_ == LRFU) x.score = x.score * std::pow(2.0, -lambda_ * (double)(now_ - x.last)) + w;
+    else x.score += w;
+    x.last = now_;
+}
+
+int CachePolicy::place(uint64_t k) {
+    int s = -1;
+    if (!free_.empty()) {
+        s = free_.back();
+        free_.pop_back();
+    } else {
+        double best = 1e300;
+        for (int i = 0; i < (int)slots_.size(); ++i) {
+            if (slots_[i].pins) continue;
+            double sc = score(i);
+            if (sc < best) { best = sc; s = i; }
+        }
+        if (s < 0) return -1;
+        map_.erase(slots_[s].key);
+    }
+    slots_[s] = Slot();
+    slots_[s].key = k;
+    slots_[s].last = now_;
+    map_[k] = s;
+    return s;
+}
+
+ExpertCache::ExpertCache(int fd, std::vector<std::vector<std::vector<ExpertPart>>> parts, uint8_t* base, int nslots,
+                         uint64_t slot_bytes, int io_threads, CachePolicy::Kind kind, double lambda)
+    : fd_(fd), parts_(std::move(parts)), base_(base), slot_bytes_(slot_bytes) {
+    pol_.init(nslots, kind, lambda);
+    st_.assign(nslots, EMPTY);
+    was_prefetch_.assign(nslots, 0);
+    part_off_.resize(parts_.size());
+    for (size_t l = 0; l < parts_.size(); ++l) {
+        if (parts_[l].empty()) continue;
+        uint64_t o = 0;
+        for (auto& p : parts_[l][0]) {
+            part_off_[l].push_back(o);
+            o += (p.bytes + 63) & ~63ull;
+        }
+        QE_CHECK(o <= slot_bytes_, "expert of layer %zu (%llu bytes) does not fit a slot", l, (unsigned long long)o);
+    }
+    for (int i = 0; i < std::max(1, io_threads); ++i) io_.emplace_back([this] { io_loop(); });
+}
+
+ExpertCache::~ExpertCache() {
+    {
+        std::lock_guard<std::mutex> g(m_);
+        stop_ = true;
+    }
+    io_cv_.notify_all();
+    for (auto& t : io_) t.join();
+}
+
+void ExpertCache::io_loop() {
+    for (;;) {
+        std::pair<int, uint64_t> job;
+        {
+            std::unique_lock<std::mutex> lk(m_);
+            io_cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
+            if (stop_) return;
+            job = q_.front();
+            q_.pop_front();
+        }
+        int layer = (int)(job.second >> 32), e = (int)(job.second & 0xffffffffu);
+        uint8_t* dst = base_ + (uint64_t)job.first * slot_bytes_;
+        uint64_t n = 0;
+        const auto& ps = parts_[layer][e];
+        for (size_t i = 0; i < ps.size(); ++i) {
+            QE_CHECK(pread_full(fd_, dst + part_off_[layer][i], ps[i].bytes, ps[i].file_off), "expert read failed");
+            n += ps[i].bytes;
+        }
+        {
+            std::lock_guard<std::mutex> g(m_);
+            st_[job.first] = READY;
+            bytes_read += n;
+            pol_.unpin(job.first);  // the loader's pin
+        }
+        cv_.notify_all();
+    }
+}
+
+int ExpertCache::start_load(uint64_t k, bool is_prefetch) {
+    int s = pol_.place(k);
+    if (s < 0) return -1;
+    st_[s] = LOADING;
+    was_prefetch_[s] = is_prefetch;
+    pol_.pin(s);  // held until the read lands
+    q_.emplace_back(s, k);
+    ++loads;
+    io_cv_.notify_one();
+    return s;
+}
+
+const uint8_t* ExpertCache::acquire(int layer, int expert, bool* hit) {
+    uint64_t k = CachePolicy::key(layer, expert);
+    std::unique_lock<std::mutex> lk(m_);
+    int s = pol_.find(k);
+    *hit = s >= 0;
+    if (s >= 0 && was_prefetch_[s]) { ++prefetch_hits; was_prefetch_[s] = 0; }
+    if (s < 0) {
+        while ((s = start_load(k, false)) < 0) cv_.wait(lk);  // every slot pinned: wait for one to free
+        // demand loads jump the queue ahead of prefetches
+        if (q_.size() > 1) { auto j = q_.back(); q_.pop_back(); q_.push_front(j); }
+    }
+    pol_.touch(s);
+    pol_.pin(s);
+    cv_.wait(lk, [&] { return st_[s] == READY; });
+    return base_ + (uint64_t)s * slot_bytes_;
+}
+
+void ExpertCache::release(int layer, int expert) {
+    std::lock_guard<std::mutex> g(m_);
+    int s = pol_.find(CachePolicy::key(layer, expert));
+    if (s >= 0) pol_.unpin(s);
+    cv_.notify_all();
+}
+
+void ExpertCache::prefetch(int layer, int expert) {
+    std::lock_guard<std::mutex> g(m_);
+    uint64_t k = CachePolicy::key(layer, expert);
+    if (pol_.find(k) >= 0) return;
+    if (start_load(k, true) >= 0) ++prefetches_issued;
+}
+
+}  // namespace qe

@@ -1,0 +1,99 @@
+// CPU reference implementation of the full forward pass, driven by ArchConfig. Exact f32 math,
+// multithreaded, meant as the correctness reference for the Metal path and as a working (slow)
+// backend for the server. Original code.
+#pragma once
+#include "arch.h"
+#include "backend.h"
+#include "expert_cache.h"
+#include "thread_pool.h"
+#include "tokenizer.h"
+#include <memory>
+#include <random>
+
+namespace qe {
+
+struct CpuOptions {
+    int threads = 0;              // 0 = hardware concurrency
+    int n_ctx = 65536;
+    bool kv_q8 = true;            // 8-bit KV cache (per token-head scale); false = f32
+    std::string map_path;         // tensor map override
+    bool allow_unmapped = false;
+    double expert_cache_gb = 0;   // 0: experts read through mmap; >0: own slot cache with pread
+    bool prefetch = true;         // with the slot cache: predict next layer's experts
+    int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
+};
+
+struct ForwardStats {
+    uint64_t tokens = 0;
+    uint64_t expert_hits = 0, expert_misses = 0, prefetch_used = 0;
+    double seconds = 0;
+};
+
+class CpuModel : public Backend {
+public:
+    bool load(const std::string& path, const CpuOptions& o, std::string* err);
+    ~CpuModel() override;
+
+    std::string name() const override { return "cpu-reference"; }
+    int context_size() const override { return opt_.n_ctx; }
+    std::vector<int32_t> tokenize(const std::string& text) override { return tok_.encode(text, true); }
+    std::string token_text(int32_t t) override { return tok_.token_bytes(t); }
+    bool is_eog(int32_t t) override { return tok_.is_eog(t); }
+    PrefillStats prefill(const std::vector<int32_t>& tokens) override;
+    int32_t sample(const SampleParams& p) override;
+    void feed(int32_t tok) override;
+
+    const std::vector<float>& logits() const { return logits_; }
+    const ArchConfig& arch() const { return cfg_; }
+    Tokenizer& tokenizer() { return tok_; }
+    ForwardStats stats;
+    // per-layer routing trace (expert ids chosen), appended when trace_routing is set
+    bool trace_routing = false;
+    std::vector<std::vector<int32_t>> routing_trace;  // one entry per (token, moe layer)
+
+private:
+    struct KVLayer {
+        std::vector<int8_t> k8, v8;
+        std::vector<float> ks, vs;   // scales per (token, kv head)
+        std::vector<float> kf, vf;   // f32 mode
+    };
+    struct DeltaState {
+        std::vector<float> conv;  // (ssm_conv - 1) x conv_dim, oldest first
+        std::vector<float> S;     // nv x dk x dv
+    };
+    struct Snapshot {
+        int pos = 0;
+        std::vector<DeltaState> delta;
+        std::vector<float> hc;  // unused for now (hyper-connection state is per token)
+    };
+
+    void forward(int32_t tok, int pos, bool want_logits);
+    void attn_full(int il, const float* a, int pos, float* out);
+    void delta_net(int il, const float* a, float* out);
+    void ffn(int il, const float* b, float* out, const float* next_in);
+    void matvec(const GTensor* t, uint64_t byte_off, int64_t rows, const float* x, float* y);
+    void matvec_ptr(uint32_t type, const uint8_t* base, uint64_t row_bytes, int64_t rows, int64_t cols, const float* x, float* y);
+    const std::vector<float>& vec(const GTensor* t);
+    void rmsnorm(const float* x, const GTensor* w, float* y, int n, bool plus_one);
+    void restore(const Snapshot& s);
+    void take_snapshot();
+
+    CpuOptions opt_;
+    GGUFFile file_;
+    ArchConfig cfg_;
+    Tokenizer tok_;
+    std::unique_ptr<ThreadPool> pool_;
+    std::map<const GTensor*, std::vector<float>> vec_cache_;
+    std::vector<KVLayer> kv_;
+    std::vector<DeltaState> ds_;
+    std::vector<Snapshot> snaps_;
+    std::vector<int32_t> cur_;  // tokens whose effect is in the state
+    std::vector<float> logits_;
+    std::vector<std::vector<float>> scratch_;  // per-thread dequant rows
+    std::mt19937_64 rng_;
+    uint64_t rng_seed_ = ~0ull;
+    std::unique_ptr<ExpertCache> ecache_;
+    std::vector<float> ple_inputs_;  // per-layer inputs of the current token (PLE)
+};
+
+}  // namespace qe
