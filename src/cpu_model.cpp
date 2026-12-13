@@ -400,9 +400,19 @@ void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
         double ws = 0;
         for (int j = 0; j < topk; ++j) ws += p[idx[j]];
         const bool renorm = cfg_.router != "softmax";
-        if (trace_routing) routing_trace.emplace_back(idx.begin(), idx.begin() + topk);
+        if (trace_routing) {
+            routing_trace.emplace_back(idx.begin(), idx.begin() + topk);
+            // how well did the previous MoE layer's guess (its input through this router) match?
+            if (pred_layer_ == il) {
+                for (int j = 0; j < topk; ++j)
+                    for (size_t g = 0; g < pred_ids_.size(); ++g)
+                        if (pred_ids_[g] == idx[j]) { stats.pred_hit_k += g < (size_t)topk; stats.pred_hit_k12 += g < (size_t)topk + 4; }
+                stats.pred_total += topk;
+            }
+            pred_layer_ = -1;
+        }
         // prefetch: guess the next MoE layer's experts by applying its router to this input
-        if (ecache_ && opt_.prefetch && next_in) {
+        if (next_in && ((ecache_ && opt_.prefetch) || trace_routing)) {
             for (int nl = il + 1; nl < cfg_.n_layer; ++nl) {
                 const LayerDesc& N = cfg_.layers[nl];
                 if (!N.moe()) continue;
@@ -410,8 +420,11 @@ void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
                 matvec(N.get("router"), 0, E, next_in, rn.data());
                 std::vector<int> ni((size_t)E);
                 std::iota(ni.begin(), ni.end(), 0);
-                std::partial_sort(ni.begin(), ni.begin() + topk, ni.end(), [&](int x, int y) { return rn[x] > rn[y]; });
-                for (int j = 0; j < topk; ++j) ecache_->prefetch(nl, ni[j]);
+                const int keep = std::min(E, topk + 4);
+                std::partial_sort(ni.begin(), ni.begin() + keep, ni.end(), [&](int x, int y) { return rn[x] > rn[y]; });
+                if (ecache_ && opt_.prefetch)
+                    for (int j = 0; j < topk; ++j) ecache_->prefetch(nl, ni[j]);
+                if (trace_routing) { pred_layer_ = nl; pred_ids_.assign(ni.begin(), ni.begin() + keep); }
                 break;
             }
         }

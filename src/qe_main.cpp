@@ -475,6 +475,10 @@ static int cmd_run(int argc, char** argv) {
     std::fprintf(stderr, "prefill %d tok in %.2fs (%.1f t/s), decode %zu tok (%.2f t/s), expert hits %llu misses %llu\n",
                  ps.prompt_tokens, tpf, pf, out.size(), dc, (unsigned long long)M.stats.expert_hits,
                  (unsigned long long)M.stats.expert_misses);
+    const double rec_k = M.stats.pred_total ? (double)M.stats.pred_hit_k / M.stats.pred_total : 0;
+    const double rec_k4 = M.stats.pred_total ? (double)M.stats.pred_hit_k12 / M.stats.pred_total : 0;
+    if (M.stats.pred_total)
+        std::fprintf(stderr, "next-layer expert prediction recall: %.3f with top-k guesses, %.3f with top-(k+4)\n", rec_k, rec_k4);
     // optional follow-up prompts in the same process, to exercise prefix reuse (--ids2 a,b,c[;d,e,f])
     std::string ids2 = arg_after(argc, argv, "--ids2", "");
     for (size_t p = 0; !ids2.empty() && p < ids2.size();) {
@@ -499,7 +503,8 @@ static int cmd_run(int argc, char** argv) {
             for (size_t i = 0; i < ids.size(); ++i) std::fprintf(jf, "%s%d", i ? "," : "", ids[i]);
             std::fprintf(jf, "],\"output\":[");
             for (size_t i = 0; i < out.size(); ++i) std::fprintf(jf, "%s%d", i ? "," : "", out[i]);
-            std::fprintf(jf, "],\"prefill_tps\":%.3f,\"decode_tps\":%.3f,\"backend\":\"cpu-reference\"}\n", pf, dc);
+            std::fprintf(jf, "],\"prefill_tps\":%.3f,\"decode_tps\":%.3f,\"pred_recall_k\":%.4f,\"pred_recall_k4\":%.4f,\"backend\":\"cpu-reference\"}\n",
+                         pf, dc, rec_k, rec_k4);
             std::fclose(jf);
         }
     }

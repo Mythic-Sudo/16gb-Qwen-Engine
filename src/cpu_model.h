@@ -26,6 +26,8 @@ struct CpuOptions {
 struct ForwardStats {
     uint64_t tokens = 0;
     uint64_t expert_hits = 0, expert_misses = 0, prefetch_used = 0;
+    // next-layer prediction quality (with trace_routing): ids of the real top-k found in the guess's top-k / top-(k+4)
+    uint64_t pred_hit_k = 0, pred_hit_k12 = 0, pred_total = 0;
     double seconds = 0;
 };
 
@@ -94,6 +96,8 @@ private:
     uint64_t rng_seed_ = ~0ull;
     FileSet files_;  // declared before the cache, which reads through it
     std::unique_ptr<ExpertCache> ecache_;
+    int pred_layer_ = -1;
+    std::vector<int> pred_ids_;
     std::vector<float> ple_inputs_;  // per-layer inputs of the current token (PLE)
 };
 
