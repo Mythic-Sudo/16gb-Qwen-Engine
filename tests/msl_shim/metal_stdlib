@@ -1,23 +1,109 @@
-// Linux-only shim to syntax-check Metal Shading Language as C++. Not shipped; MSL semantics
-// (address spaces, attributes) are erased, so this only catches syntax and type errors.
+// Linux-only shim to compile Metal Shading Language as C++. Not shipped.
+// Default mode erases MSL semantics (address spaces, attributes) and only catches syntax and type
+// errors. With QE_SHIM_THREADS, simdgroup and threadgroup operations are emulated with real
+// threads (one std::thread per GPU thread, barriers for simd_* and threadgroup_barrier), so whole
+// kernels can run on the CPU and be compared with reference math.
 #pragma once
-#include <cstdint>
+#include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <vector>
+typedef unsigned char uchar; typedef unsigned short ushort; typedef unsigned int uint; typedef unsigned long ulong;
+typedef _Float16 half;
+struct uint3 { uint x, y, z; };
+struct uint2 { uint x, y; };
+
+#ifdef QE_SHIM_THREADS
+namespace qe_shim {
+struct Barrier {
+    std::mutex m;
+    std::condition_variable cv;
+    int n, waiting = 0;
+    unsigned gen = 0;
+    explicit Barrier(int n_) : n(n_) {}
+    void wait() {
+        std::unique_lock<std::mutex> l(m);
+        unsigned g = gen;
+        if (++waiting == n) { waiting = 0; ++gen; cv.notify_all(); }
+        else cv.wait(l, [&] { return gen != g; });
+    }
+};
+struct Simd { Barrier bar{32}; float f[32]; uint u[32]; };
+struct Ctx { Simd* sg; Barrier* tg; uint lane; };
+inline thread_local Ctx* ctx = nullptr;
+// Runs a grid of threadgroups; body(tg_pos, tid_in_tg, lane, simdgroup_index)
+inline void dispatch(uint3 groups, uint tg_threads, const std::function<void(uint3, uint, uint, uint)>& body) {
+    for (uint z = 0; z < groups.z; ++z)
+        for (uint y = 0; y < groups.y; ++y)
+            for (uint x = 0; x < groups.x; ++x) {
+                Barrier tgb((int)tg_threads);
+                std::vector<Simd> sgs((tg_threads + 31) / 32);
+                std::vector<std::thread> th;
+                for (uint t = 0; t < tg_threads; ++t)
+                    th.emplace_back([&, t] {
+                        Ctx c{&sgs[t / 32], &tgb, t % 32};
+                        ctx = &c;
+                        body(uint3{x, y, z}, t, t % 32, t / 32);
+                        ctx = nullptr;
+                    });
+                for (auto& t : th) t.join();
+            }
+}
+}  // namespace qe_shim
+#endif
+
 #define kernel
 #define device
 #define constant
 #define thread
 #define threadgroup
-typedef unsigned char uchar; typedef unsigned short ushort; typedef unsigned int uint; typedef unsigned long ulong;
-typedef _Float16 half;
-struct uint3 { uint x, y, z; };
-struct uint2 { uint x, y; };
+
 namespace metal {
 template <class T, class U> T as_type(U u) { T t; __builtin_memcpy(&t, &u, sizeof t); return t; }
 inline uint popcount(uint v) { return __builtin_popcount(v); }
-inline float simd_sum(float v) { return v; }
 inline float rsqrt(float v) { return 1.0f / std::sqrt(v); }
-using std::exp;
+using std::exp; using std::fabs; using std::log; using std::pow; using std::rint; using std::sqrt; using std::max; using std::min;
 enum class mem_flags { mem_threadgroup, mem_device };
+#ifdef QE_SHIM_THREADS
+inline float simd_sum(float v) {
+    auto* c = qe_shim::ctx;
+    c->sg->f[c->lane] = v;
+    c->sg->bar.wait();
+    float s = 0;
+    for (int i = 0; i < 32; ++i) s += c->sg->f[i];
+    c->sg->bar.wait();
+    return s;
+}
+inline float simd_max(float v) {
+    auto* c = qe_shim::ctx;
+    c->sg->f[c->lane] = v;
+    c->sg->bar.wait();
+    float s = c->sg->f[0];
+    for (int i = 1; i < 32; ++i) s = std::max(s, c->sg->f[i]);
+    c->sg->bar.wait();
+    return s;
+}
+inline uint simd_min(uint v) {
+    auto* c = qe_shim::ctx;
+    c->sg->u[c->lane] = v;
+    c->sg->bar.wait();
+    uint s = c->sg->u[0];
+    for (int i = 1; i < 32; ++i) s = std::min(s, c->sg->u[i]);
+    c->sg->bar.wait();
+    return s;
+}
+inline void threadgroup_barrier(mem_flags) { qe_shim::ctx->tg->wait(); }
+#else
+inline float simd_sum(float v) { return v; }
+inline float simd_max(float v) { return v; }
+inline uint simd_min(uint v) { return v; }
 inline void threadgroup_barrier(mem_flags) {}
+#endif
 }

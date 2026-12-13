@@ -68,9 +68,14 @@ build/test_msl_logic: tests/test_msl_logic.cpp src/kernels.metal src/iq_tables.i
 	bash tests/msl_check.sh
 	clang++ -O1 -std=c++17 -Wno-unknown-attributes -Itests/msl_shim -Isrc -Ibuild tests/test_msl_logic.cpp $(CORE_OBJ) -o $@
 
-check: all build/test_msl_logic
+build/test_msl_exec: tests/test_msl_exec.cpp src/kernels.metal src/iq_tables.inc tests/msl_check.sh tests/msl_shim/metal_stdlib | build
+	bash tests/msl_check.sh
+	clang++ -O1 -std=c++17 -Wno-unknown-attributes -Itests/msl_shim -Isrc -Ibuild tests/test_msl_exec.cpp -o $@ -lpthread
+
+check: all build/test_msl_logic build/test_msl_exec
 	./build/test_quant
 	./build/test_msl_logic
+	./build/test_msl_exec
 	$(PYTHON) tests/test_gguf.py
 	$(PYTHON) tests/test_tokenizer.py
 	$(PYTHON) tests/test_cpu_model.py

@@ -428,3 +428,308 @@ kernel void swiglu(device const float* g [[buffer(0)]], device const float* u [[
     float v = g[i];
     y[i] = v / (1.0f + exp(-v)) * u[i];
 }
+
+// ================================================================ decode-layer kernels
+// One token at a time, f32 activations. Each kernel keeps simd_* calls in uniform control flow
+// and uses threadgroup memory only through [[threadgroup(0)]] arguments, so the same source runs
+// on the CPU under tests/msl_shim (QE_SHIM_THREADS) for the correctness tests.
+
+struct NormArgs { uint n; uint nrows; float eps; float add; uint has_w; uint stride; };  // stride: floats between rows
+// y = x * rsqrt(mean(x^2) + eps) * (w + add). One simdgroup (32 threads) per row; also used per
+// head (rows = heads, n = head_dim) for q/k norms and the delta-net output norm.
+kernel void rms_norm_rows(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                          device float* y [[buffer(2)]], constant NormArgs& a [[buffer(3)]],
+                          uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    device const float* xr = x + ulong(row) * a.stride;
+    device float* yr = y + ulong(row) * a.stride;
+    float s = 0;
+    for (uint i = lane; i < a.n; i += 32) s += xr[i] * xr[i];
+    s = simd_sum(s);
+    const float sc = rsqrt(s / float(a.n) + a.eps);
+    for (uint i = lane; i < a.n; i += 32) yr[i] = xr[i] * sc * (a.has_w ? w[i] + a.add : 1.0f);
+}
+
+// y = rmsnorm(x) * w * silu(z)  (delta-net output gate; weights not zero-centered)
+kernel void rms_norm_gate(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                          device const float* z [[buffer(2)]], device float* y [[buffer(3)]],
+                          constant NormArgs& a [[buffer(4)]],
+                          uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    device const float* xr = x + ulong(row) * a.stride;
+    float s = 0;
+    for (uint i = lane; i < a.n; i += 32) s += xr[i] * xr[i];
+    s = simd_sum(s);
+    const float sc = rsqrt(s / float(a.n) + a.eps);
+    for (uint i = lane; i < a.n; i += 32) {
+        float zz = z[ulong(row) * a.stride + i];
+        y[ulong(row) * a.stride + i] = xr[i] * sc * (w[i] + a.add) * (zz / (1.0f + exp(-zz)));
+    }
+}
+
+struct RopeArgs { uint nheads; uint hd; uint rd; uint neox; uint row_stride; };
+// Rotary embedding on the first rd dims of each head. cs holds cos[rd/2] then sin[rd/2] for this
+// position, computed on the host in double precision (large angles lose accuracy in float).
+// row_stride: floats between heads (lets q be rotated inside a [q | gate] per-head layout).
+kernel void rope(device float* x [[buffer(0)]], device const float* cs [[buffer(1)]],
+                 constant RopeArgs& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, h = gid.y, half_rd = a.rd / 2;
+    if (i >= half_rd || h >= a.nheads) return;
+    device float* xh = x + ulong(h) * a.row_stride;
+    const uint i0 = a.neox ? i : 2 * i, i1 = a.neox ? i + half_rd : 2 * i + 1;
+    const float c = cs[i], s = cs[half_rd + i];
+    const float x0 = xh[i0], x1 = xh[i1];
+    xh[i0] = x0 * c - x1 * s;
+    xh[i1] = x0 * s + x1 * c;
+}
+
+struct KvArgs { uint nkv; uint hd; uint hdv; uint pos; };
+// Append one token to the 8-bit KV cache: per (token, kv head) absmax scale, round to nearest even.
+// Grid: (nkv, 2) threadgroups of 32 threads; y = 0 stores K, y = 1 stores V.
+kernel void kv_store_q8(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
+                        device char* kc [[buffer(2)]], device char* vc [[buffer(3)]],
+                        device float* ks [[buffer(4)]], device float* vs [[buffer(5)]],
+                        constant KvArgs& a [[buffer(6)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = tg.x;
+    const bool isv = tg.y == 1;
+    const uint d = isv ? a.hdv : a.hd;
+    device const float* src = (isv ? v : k) + ulong(h) * d;
+    float m = 0;
+    for (uint i = lane; i < d; i += 32) m = max(m, fabs(src[i]));
+    m = simd_max(m);
+    const float s = m / 127.0f, inv = s > 0 ? 1.0f / s : 0.0f;
+    device char* dst = (isv ? vc : kc) + (ulong(a.pos) * a.nkv + h) * d;
+    for (uint i = lane; i < d; i += 32) dst[i] = char(rint(src[i] * inv));
+    if (lane == 0) (isv ? vs : ks)[ulong(a.pos) * a.nkv + h] = s;
+}
+
+struct AttnArgs { uint nh; uint nkv; uint hd; uint hdv; uint T; uint chunk; float scale; uint q_stride; };
+// Split-K decode attention over the 8-bit cache, pass 1. One threadgroup (32 threads) per
+// (kv head, chunk of keys); it serves all G = nh/nkv query heads of that kv head, so each K/V
+// row is read once per token, not G times. Lanes split keys for the scores and split dims for
+// the output. Writes unnormalized partial outputs plus (max, sum) per (head, chunk).
+// Threadgroup memory: G*hd (queries) + G*chunk (probabilities) floats. G <= 16.
+kernel void attn_decode_partial(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
+                                device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
+                                device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
+                                device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                                uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                threadgroup float* sm [[threadgroup(0)]]) {
+    const uint kh = tg.x, c = tg.y, G = a.nh / a.nkv;
+    const uint nch = (a.T + a.chunk - 1) / a.chunk;
+    const uint t0 = c * a.chunk, t1 = min(a.T, t0 + a.chunk);
+    threadgroup float* qs = sm;
+    threadgroup float* ps = sm + G * a.hd;
+    for (uint i = lane; i < G * a.hd; i += 32) {
+        uint g = i / a.hd, d = i - g * a.hd;
+        qs[i] = q[ulong(kh * G + g) * a.q_stride + d];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float lmax[16];
+    for (uint g = 0; g < 16; ++g) lmax[g] = -INFINITY;
+    for (uint t = t0 + lane; t < t1; t += 32) {
+        device const char* kr = kc + (ulong(t) * a.nkv + kh) * a.hd;
+        float acc[16];
+        for (uint g = 0; g < G; ++g) acc[g] = 0.0f;
+        for (uint d = 0; d < a.hd; ++d) {
+            const float kv = float(kr[d]);
+            for (uint g = 0; g < G; ++g) acc[g] += qs[g * a.hd + d] * kv;
+        }
+        const float sk = ks[ulong(t) * a.nkv + kh] * a.scale;
+        for (uint g = 0; g < G; ++g) {
+            const float sc = acc[g] * sk;
+            ps[g * a.chunk + (t - t0)] = sc;
+            lmax[g] = max(lmax[g], sc);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = 0; g < G; ++g) {
+        const float m = simd_max(lmax[g]);
+        float l = 0;
+        for (uint t = t0 + lane; t < t1; t += 32) {
+            const float p = exp(ps[g * a.chunk + (t - t0)] - m);
+            ps[g * a.chunk + (t - t0)] = p;
+            l += p;
+        }
+        l = simd_sum(l);
+        if (lane == 0) {
+            pml[(ulong(kh * G + g) * nch + c) * 2] = m;
+            pml[(ulong(kh * G + g) * nch + c) * 2 + 1] = l;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = lane; d < a.hdv; d += 32) {
+        float acc[16];
+        for (uint g = 0; g < G; ++g) acc[g] = 0.0f;
+        for (uint t = t0; t < t1; ++t) {
+            const float vv = float(vc[(ulong(t) * a.nkv + kh) * a.hdv + d]) * vs[ulong(t) * a.nkv + kh];
+            for (uint g = 0; g < G; ++g) acc[g] += ps[g * a.chunk + (t - t0)] * vv;
+        }
+        for (uint g = 0; g < G; ++g) po[(ulong(kh * G + g) * nch + c) * a.hdv + d] = acc[g];
+    }
+}
+
+struct CombArgs { uint nh; uint hdv; uint nch; uint has_gate; uint gate_stride; };
+// Pass 2: merge the chunks of each head (log-sum-exp rescale), then the optional output gate
+// sigmoid(gate). Grid: (hdv, nh) threads.
+kernel void attn_combine(device const float* po [[buffer(0)]], device const float* pml [[buffer(1)]],
+                         device const float* gate [[buffer(2)]], device float* out [[buffer(3)]],
+                         constant CombArgs& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint d = gid.x, h = gid.y;
+    if (d >= a.hdv || h >= a.nh) return;
+    float M = -INFINITY;
+    for (uint c = 0; c < a.nch; ++c) M = max(M, pml[(ulong(h) * a.nch + c) * 2]);
+    float L = 0, o = 0;
+    for (uint c = 0; c < a.nch; ++c) {
+        const float f = exp(pml[(ulong(h) * a.nch + c) * 2] - M);
+        L += f * pml[(ulong(h) * a.nch + c) * 2 + 1];
+        o += f * po[(ulong(h) * a.nch + c) * a.hdv + d];
+    }
+    o /= L;
+    if (a.has_gate) {
+        const float gv = gate[ulong(h) * a.gate_stride + d];
+        o *= 1.0f / (1.0f + exp(-gv));
+    }
+    out[ulong(h) * a.hdv + d] = o;
+}
+
+struct DnArgs {
+    uint nk; uint dk; uint nv; uint dv; uint kconv;
+    uint layout;      // 0: flat [q|k|v] + separate z; 1: grouped per k head [q k v..]; 2: grouped [q k v.. z..]
+    uint ba_grouped;  // beta/alpha rows: 0 flat [b..|a..], 1 per k head [b(ratio) a(ratio)]
+    uint vhead_interleave;
+    uint a_is_log;
+    uint has_conv_bias;
+};
+// Reorders the input projection of a delta-net layer into conv channels [q | k | v] and the gate z.
+// Grid: conv_dim + nv*dv threads. Not needed for layout 0 (then src is used directly).
+kernel void dn_unpack(device const float* src [[buffer(0)]], device float* xo [[buffer(1)]], device float* zo [[buffer(2)]],
+                      constant DnArgs& a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    const uint ratio = a.nv / a.nk, qk = a.nk * a.dk, vd = a.nv * a.dv, conv_dim = 2 * qk + vd;
+    if (i >= conv_dim + vd) return;
+    const uint grp = 2 * a.dk + ratio * a.dv * (a.layout == 2 ? 2 : 1);
+    uint g, off;
+    if (i < qk) { g = i / a.dk; off = i % a.dk; }
+    else if (i < 2 * qk) { g = (i - qk) / a.dk; off = a.dk + (i - qk) % a.dk; }
+    else if (i < conv_dim) { g = (i - 2 * qk) / (ratio * a.dv); off = 2 * a.dk + (i - 2 * qk) % (ratio * a.dv); }
+    else { g = (i - conv_dim) / (ratio * a.dv); off = 2 * a.dk + ratio * a.dv + (i - conv_dim) % (ratio * a.dv); }
+    const float v = src[ulong(g) * grp + off];
+    if (i < conv_dim) xo[i] = v;
+    else if (a.layout == 2) zo[i - conv_dim] = v;
+}
+
+// Causal depthwise conv over the channels, then SiLU; shifts the state. One thread per channel.
+// state: (kconv-1) x conv_dim, oldest first.
+kernel void dn_conv(device const float* x [[buffer(0)]], device float* state [[buffer(1)]],
+                    device const float* cw [[buffer(2)]], device const float* cb [[buffer(3)]],
+                    device float* y [[buffer(4)]], constant DnArgs& a [[buffer(5)]], uint ch [[thread_position_in_grid]]) {
+    const uint conv_dim = 2 * a.nk * a.dk + a.nv * a.dv, K = a.kconv;
+    if (ch >= conv_dim) return;
+    float s = a.has_conv_bias ? cb[ch] : 0.0f;
+    for (uint j = 0; j + 1 < K; ++j) s += cw[ulong(ch) * K + j] * state[ulong(j) * conv_dim + ch];
+    const float xi = x[ch];
+    s += cw[ulong(ch) * K + K - 1] * xi;
+    for (uint j = 0; j + 2 < K; ++j) state[ulong(j) * conv_dim + ch] = state[ulong(j + 1) * conv_dim + ch];
+    if (K > 1) state[ulong(K - 2) * conv_dim + ch] = xi;
+    y[ch] = s / (1.0f + exp(-s));
+}
+
+// L2-normalize q and k per k head (rows 0..nk-1 are q, nk..2nk-1 are k); q also scaled by
+// 1/sqrt(dk). One simdgroup per row, in place on the conv output.
+kernel void dn_qk_norm(device float* y [[buffer(0)]], constant DnArgs& a [[buffer(1)]],
+                       uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    device float* r = y + ulong(row) * a.dk;
+    float s = 0;
+    for (uint i = lane; i < a.dk; i += 32) s += r[i] * r[i];
+    s = simd_sum(s);
+    float sc = 1.0f / sqrt(s + 1e-6f);
+    if (row < a.nk) sc *= 1.0f / sqrt(float(a.dk));
+    for (uint i = lane; i < a.dk; i += 32) r[i] *= sc;
+}
+
+// Gated delta rule, one token. One thread per (state column j, v head h); each thread walks its
+// column of S (dk entries, coalesced across threads):
+//   g = A softplus(alpha + dt), S *= exp(g), delta = sigmoid(beta) (v - S^T k), S += k delta^T, o = S^T q
+kernel void dn_step(device const float* y [[buffer(0)]], device const float* ba [[buffer(1)]],
+                    device const float* A [[buffer(2)]], device const float* dt [[buffer(3)]],
+                    device float* S [[buffer(4)]], device float* o [[buffer(5)]], constant DnArgs& a [[buffer(6)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    const uint j = gid.x, h = gid.y;
+    if (j >= a.dv || h >= a.nv) return;
+    const uint ratio = a.nv / a.nk;
+    const uint kh = a.vhead_interleave ? h / ratio : h % a.nk;
+    float braw, araw;
+    if (a.ba_grouped) {
+        const uint g = h / ratio, r = h % ratio;
+        braw = ba[g * 2 * ratio + r];
+        araw = ba[g * 2 * ratio + ratio + r];
+    } else {
+        braw = ba[h];
+        araw = ba[a.nv + h];
+    }
+    const float Ah = a.a_is_log ? -exp(A[h]) : A[h];
+    const float xa = araw + dt[h];
+    const float sp = xa > 20.0f ? xa : log(1.0f + exp(xa));
+    const float eg = exp(Ah * sp), beta = 1.0f / (1.0f + exp(-braw));
+    device const float* q = y + ulong(kh) * a.dk;
+    device const float* k = y + ulong(a.nk + kh) * a.dk;
+    const float v = y[2 * a.nk * a.dk + ulong(h) * a.dv + j];
+    device float* Sh = S + ulong(h) * a.dk * a.dv;
+    float kv = 0;
+    for (uint i = 0; i < a.dk; ++i) kv += Sh[ulong(i) * a.dv + j] * k[i];
+    const float delta = beta * (v - eg * kv);
+    float acc = 0;
+    for (uint i = 0; i < a.dk; ++i) {
+        const float s = Sh[ulong(i) * a.dv + j] * eg + k[i] * delta;
+        Sh[ulong(i) * a.dv + j] = s;
+        acc += s * q[i];
+    }
+    o[ulong(h) * a.dv + j] = acc;
+}
+
+struct TopkArgs { uint n; uint k; uint mode; };  // mode 0: softmax + renorm, 1: softmax, 2: sigmoid + renorm
+// Router: probabilities over n experts (n <= 512), top-k (ties to the lower index), weights.
+// One simdgroup.
+kernel void router_topk(device const float* logits [[buffer(0)]], device int* ids [[buffer(1)]],
+                        device float* wts [[buffer(2)]], constant TopkArgs& a [[buffer(3)]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    float p[16];
+    float m = -INFINITY;
+    for (uint j = 0; j < 16; ++j) {
+        const uint e = lane + 32 * j;
+        p[j] = e < a.n ? logits[e] : -INFINITY;
+        m = max(m, p[j]);
+    }
+    if (a.mode == 2) {
+        for (uint j = 0; j < 16; ++j) p[j] = lane + 32 * j < a.n ? 1.0f / (1.0f + exp(-p[j])) : -INFINITY;
+    } else {
+        m = simd_max(m);
+        float s = 0;
+        for (uint j = 0; j < 16; ++j) { p[j] = lane + 32 * j < a.n ? exp(p[j] - m) : 0.0f; s += p[j]; }
+        s = simd_sum(s);
+        for (uint j = 0; j < 16; ++j) p[j] = lane + 32 * j < a.n ? p[j] / s : -INFINITY;
+    }
+    float tot = 0, vals[16];
+    uint idx[16];
+    for (uint r = 0; r < a.k; ++r) {
+        float best = -INFINITY;
+        uint bi = 0xffffffffu;
+        for (uint j = 0; j < 16; ++j)
+            if (p[j] > best) { best = p[j]; bi = lane + 32 * j; }  // j ascending: lowest index wins ties
+        const float gb = simd_max(best);
+        const uint win = simd_min(best == gb ? bi : 0xffffffffu);
+        if (win % 32 == lane) p[win / 32] = -INFINITY;
+        vals[r] = gb;
+        idx[r] = win;
+        tot += gb;
+    }
+    if (lane < a.k) {  // every lane holds the same picks; lane r writes pick r
+        ids[lane] = int(idx[lane]);
+        wts[lane] = a.mode != 1 ? vals[lane] / tot : vals[lane];
+    }
+}
+
+// x += y * scale (residual add with optional weight)
+kernel void add_scaled(device float* x [[buffer(0)]], device const float* y [[buffer(1)]],
+                       constant float& s [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    x[i] += y[i] * s;
+}

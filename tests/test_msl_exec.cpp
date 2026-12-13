@@ -1,0 +1,281 @@
+// Runs the decode-layer Metal kernels from kernels.metal on the CPU, with simdgroups and
+// threadgroups emulated by real threads (tests/msl_shim, QE_SHIM_THREADS), and compares their
+// outputs with plain reference math written here. Original code.
+#define QE_SHIM_THREADS 1
+#include "qe_msl_shim.cpp"
+
+using qe_shim::dispatch;
+static std::mt19937 rng(42);
+static float rnd(float s = 1.0f) { return std::uniform_real_distribution<float>(-s, s)(rng); }
+static std::vector<float> rvec(size_t n, float s = 1.0f) {
+    std::vector<float> v(n);
+    for (auto& x : v) x = rnd(s);
+    return v;
+}
+static int fails = 0;
+static void expect(const char* what, const std::vector<float>& got, const std::vector<float>& want, double tol) {
+    double worst = 0, mx = 1e-12;
+    for (size_t i = 0; i < want.size(); ++i) mx = std::max(mx, (double)std::fabs(want[i]));
+    for (size_t i = 0; i < want.size(); ++i) worst = std::max(worst, std::fabs((double)got[i] - want[i]) / mx);
+    bool ok = worst <= tol && got.size() == want.size();
+    std::printf("%s %-44s max rel err %.2e\n", ok ? "ok  " : "FAIL", what, worst);
+    fails += !ok;
+}
+// dispatch a kernel indexed by thread_position_in_grid (1-D or 2-D) in threadgroups of 32
+static void grid2(uint nx, uint ny, const std::function<void(uint2)>& f) {
+    dispatch(uint3{(nx + 31) / 32, ny, 1}, 32, [&](uint3 tg, uint tid, uint, uint) { f(uint2{tg.x * 32 + tid, tg.y}); });
+}
+
+static void test_norms() {
+    const uint hd = 64, nh = 5;
+    std::vector<float> x = rvec(nh * 2 * hd), w = rvec(hd, 0.2f), y = x, want = x;
+    NormArgs a{hd, nh, 1e-6f, 1.0f, 1, 2 * hd};
+    dispatch(uint3{nh, 1, 1}, 32, [&](uint3 tg, uint, uint lane, uint) { rms_norm_rows(x.data(), w.data(), y.data(), a, tg.x, lane); });
+    for (uint h = 0; h < nh; ++h) {
+        double s = 0;
+        for (uint i = 0; i < hd; ++i) s += (double)x[h * 2 * hd + i] * x[h * 2 * hd + i];
+        double sc = 1.0 / std::sqrt(s / hd + 1e-6);
+        for (uint i = 0; i < hd; ++i) want[h * 2 * hd + i] = (float)(x[h * 2 * hd + i] * sc * (w[i] + 1.0));
+    }
+    expect("rms_norm_rows (strided, zero-centered w)", y, want, 1e-5);
+
+    std::vector<float> z = rvec(nh * hd), y2(nh * hd), w2 = rvec(hd), want2(nh * hd);
+    std::vector<float> x2 = rvec(nh * hd);
+    NormArgs b{hd, nh, 1e-6f, 0.0f, 1, hd};
+    dispatch(uint3{nh, 1, 1}, 32, [&](uint3 tg, uint, uint lane, uint) { rms_norm_gate(x2.data(), w2.data(), z.data(), y2.data(), b, tg.x, lane); });
+    for (uint h = 0; h < nh; ++h) {
+        double s = 0;
+        for (uint i = 0; i < hd; ++i) s += (double)x2[h * hd + i] * x2[h * hd + i];
+        double sc = 1.0 / std::sqrt(s / hd + 1e-6);
+        for (uint i = 0; i < hd; ++i) {
+            double zz = z[h * hd + i];
+            want2[h * hd + i] = (float)(x2[h * hd + i] * sc * w2[i] * zz / (1 + std::exp(-zz)));
+        }
+    }
+    expect("rms_norm_gate", y2, want2, 1e-5);
+}
+
+static void test_rope() {
+    for (uint neox = 0; neox < 2; ++neox) {
+        const uint nh = 3, hd = 32, rd = 16, pos = 40000;
+        std::vector<float> x = rvec(nh * hd), want = x, cs(rd);
+        for (uint i = 0; i < rd / 2; ++i) {
+            double th = pos * std::pow(1e7, -2.0 * i / rd);
+            cs[i] = (float)std::cos(th);
+            cs[rd / 2 + i] = (float)std::sin(th);
+        }
+        for (uint h = 0; h < nh; ++h)
+            for (uint i = 0; i < rd / 2; ++i) {
+                uint i0 = neox ? i : 2 * i, i1 = neox ? i + rd / 2 : 2 * i + 1;
+                double th = pos * std::pow(1e7, -2.0 * i / rd), x0 = x[h * hd + i0], x1 = x[h * hd + i1];
+                want[h * hd + i0] = (float)(x0 * std::cos(th) - x1 * std::sin(th));
+                want[h * hd + i1] = (float)(x0 * std::sin(th) + x1 * std::cos(th));
+            }
+        RopeArgs a{nh, hd, rd, neox, hd};
+        grid2(rd / 2, nh, [&](uint2 g) { rope(x.data(), cs.data(), a, g); });
+        expect(neox ? "rope neox, pos 40000" : "rope adjacent pairs, pos 40000", x, want, 1e-6);
+    }
+}
+
+// reference int8 quantization of one row
+static void q8_row(const float* x, int n, signed char* q, float* s) {
+    float m = 0;
+    for (int i = 0; i < n; ++i) m = std::max(m, std::fabs(x[i]));
+    *s = m / 127.0f;
+    float inv = *s > 0 ? 1.0f / *s : 0.0f;
+    for (int i = 0; i < n; ++i) q[i] = (signed char)std::lrint(x[i] * inv);
+}
+
+static void test_attention() {
+    const uint nh = 16, nkv = 2, hd = 256, hdv = 256, T = 300, chunk = 64, G = nh / nkv;
+    std::vector<char> kc((size_t)T * nkv * hd), vc((size_t)T * nkv * hdv);
+    std::vector<float> ks(T * nkv), vs(T * nkv);
+    std::vector<signed char> rk(kc.size()), rv(vc.size());
+    std::vector<float> rks(ks.size()), rvs(vs.size());
+    KvArgs ka{nkv, hd, hdv, 0};
+    for (uint t = 0; t < T; ++t) {
+        std::vector<float> k = rvec(nkv * hd, 2.0f), v = rvec(nkv * hdv, 2.0f);
+        ka.pos = t;
+        dispatch(uint3{nkv, 2, 1}, 32, [&](uint3 tg, uint, uint lane, uint) {
+            kv_store_q8(k.data(), v.data(), kc.data(), vc.data(), ks.data(), vs.data(), ka, uint2{tg.x, tg.y}, lane);
+        });
+        for (uint h = 0; h < nkv; ++h) {
+            q8_row(&k[h * hd], hd, &rk[(t * nkv + h) * hd], &rks[t * nkv + h]);
+            q8_row(&v[h * hdv], hdv, &rv[(t * nkv + h) * hdv], &rvs[t * nkv + h]);
+        }
+    }
+    bool same = std::memcmp(kc.data(), rk.data(), kc.size()) == 0 && std::memcmp(vc.data(), rv.data(), vc.size()) == 0 &&
+                ks == rks && vs == rvs;
+    std::printf("%s kv_store_q8 (%u tokens) bit-identical to reference\n", same ? "ok  " : "FAIL", T);
+    fails += !same;
+    // q laid out per head as [q(hd) | gate(hd)], as in the gated attention projection
+    std::vector<float> qg = rvec(nh * 2 * hd, 1.0f), out(nh * hdv), want(nh * hdv);
+    const float scale = 1.0f / std::sqrt((float)hd);
+    const uint nch = (T + chunk - 1) / chunk;
+    std::vector<float> po((size_t)nh * nch * hdv), pml((size_t)nh * nch * 2), sm(G * hd + G * chunk);
+    AttnArgs aa{nh, nkv, hd, hdv, T, chunk, scale, 2 * hd};
+    dispatch(uint3{nkv, nch, 1}, 32, [&](uint3 tg, uint, uint lane, uint) {
+        attn_decode_partial(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), po.data(), pml.data(), aa, uint2{tg.x, tg.y},
+                            lane, sm.data());
+    });
+    CombArgs ca{nh, hdv, nch, 1, 2 * hd};
+    grid2(hdv, nh, [&](uint2 g) { attn_combine(po.data(), pml.data(), qg.data() + hd, out.data(), ca, g); });
+    for (uint h = 0; h < nh; ++h) {
+        uint kh = h / G;
+        std::vector<double> sc(T);
+        double mx = -1e300;
+        for (uint t = 0; t < T; ++t) {
+            double s = 0;
+            for (uint d = 0; d < hd; ++d) s += (double)qg[h * 2 * hd + d] * rk[(t * nkv + kh) * hd + d] * rks[t * nkv + kh];
+            sc[t] = s * scale;
+            mx = std::max(mx, sc[t]);
+        }
+        double L = 0;
+        for (auto& s : sc) { s = std::exp(s - mx); L += s; }
+        for (uint d = 0; d < hdv; ++d) {
+            double o = 0;
+            for (uint t = 0; t < T; ++t) o += sc[t] * rv[(t * nkv + kh) * hdv + d] * rvs[t * nkv + kh];
+            double gv = qg[h * 2 * hd + hd + d];
+            want[h * hdv + d] = (float)(o / L / (1 + std::exp(-gv)));
+        }
+    }
+    expect("attention split-K, 300 tokens, GQA 8, gated", out, want, 2e-5);
+}
+
+static void test_delta_net(uint layout, uint ba_grouped) {
+    const uint nk = 2, dk = 128, nv = 4, dv = 128, K = 4, ratio = nv / nk;
+    const uint qk = nk * dk, vd = nv * dv, conv_dim = 2 * qk + vd;
+    DnArgs a{nk, dk, nv, dv, K, layout, ba_grouped, 1, 0, 1};
+    std::vector<float> cw = rvec(conv_dim * K, 0.5f), cb = rvec(conv_dim, 0.1f), A(nv), dt = rvec(nv, 0.5f), nw = rvec(dv, 0.2f);
+    for (auto& x : A) x = -std::exp(rnd(0.5f));
+    for (auto& x : nw) x += 1.0f;
+    std::vector<float> state((K - 1) * conv_dim, 0.f), S((size_t)nv * dk * dv, 0.f);
+    std::vector<float> rstate = state, rS = S;
+    double worst = 0;
+    for (int step = 0; step < 5; ++step) {
+        const uint nin = conv_dim + vd;
+        std::vector<float> src = rvec(nin), ba = rvec(2 * nv, 1.0f);
+        // GPU path
+        std::vector<float> x(conv_dim), z(vd), y(conv_dim), o(vd), out(vd);
+        if (layout == 0) {
+            std::copy(src.begin(), src.begin() + conv_dim, x.begin());
+            std::copy(src.begin() + conv_dim, src.end(), z.begin());
+        } else {
+            if (layout == 1) std::copy(src.begin() + conv_dim, src.end(), z.begin());
+            grid2(nin, 1, [&](uint2 g) { dn_unpack(src.data(), x.data(), z.data(), a, g.x); });
+        }
+        grid2(conv_dim, 1, [&](uint2 g) { dn_conv(x.data(), state.data(), cw.data(), cb.data(), y.data(), a, g.x); });
+        dispatch(uint3{2 * nk, 1, 1}, 32, [&](uint3 tg, uint, uint lane, uint) { dn_qk_norm(y.data(), a, tg.x, lane); });
+        grid2(dv, nv, [&](uint2 g) { dn_step(y.data(), ba.data(), A.data(), dt.data(), S.data(), o.data(), a, g); });
+        NormArgs na{dv, nv, 1e-6f, 0.0f, 1, dv};
+        dispatch(uint3{nv, 1, 1}, 32, [&](uint3 tg, uint, uint lane, uint) { rms_norm_gate(o.data(), nw.data(), z.data(), out.data(), na, tg.x, lane); });
+        // reference path (double), same equations as the CPU engine
+        std::vector<double> rx(conv_dim), rz(vd);
+        if (layout == 0) {
+            for (uint i = 0; i < conv_dim; ++i) rx[i] = src[i];
+            for (uint i = 0; i < vd; ++i) rz[i] = src[conv_dim + i];
+        } else {
+            const uint grp = 2 * dk + ratio * dv * (layout == 2 ? 2 : 1);
+            for (uint g = 0; g < nk; ++g) {
+                for (uint i = 0; i < dk; ++i) { rx[g * dk + i] = src[g * grp + i]; rx[qk + g * dk + i] = src[g * grp + dk + i]; }
+                for (uint i = 0; i < ratio * dv; ++i) {
+                    rx[2 * qk + g * ratio * dv + i] = src[g * grp + 2 * dk + i];
+                    if (layout == 2) rz[g * ratio * dv + i] = src[g * grp + 2 * dk + ratio * dv + i];
+                }
+            }
+            if (layout == 1) for (uint i = 0; i < vd; ++i) rz[i] = src[conv_dim + i];
+        }
+        std::vector<double> ry(conv_dim);
+        for (uint c = 0; c < conv_dim; ++c) {
+            double s = cb[c];
+            for (uint j = 0; j + 1 < K; ++j) s += (double)cw[c * K + j] * rstate[j * conv_dim + c];
+            s += (double)cw[c * K + K - 1] * rx[c];
+            ry[c] = s / (1 + std::exp(-s));
+            for (uint j = 0; j + 2 < K; ++j) rstate[j * conv_dim + c] = rstate[(j + 1) * conv_dim + c];
+            rstate[(K - 2) * conv_dim + c] = (float)rx[c];
+        }
+        for (uint r = 0; r < 2 * nk; ++r) {
+            double s = 0;
+            for (uint i = 0; i < dk; ++i) s += ry[r * dk + i] * ry[r * dk + i];
+            double sc = 1 / std::sqrt(s + 1e-6) * (r < nk ? 1 / std::sqrt((double)dk) : 1.0);
+            for (uint i = 0; i < dk; ++i) ry[r * dk + i] *= sc;
+        }
+        std::vector<float> want(vd);
+        for (uint h = 0; h < nv; ++h) {
+            uint kh = h / ratio;
+            double braw = ba_grouped ? ba[(h / ratio) * 2 * ratio + h % ratio] : ba[h];
+            double araw = ba_grouped ? ba[(h / ratio) * 2 * ratio + ratio + h % ratio] : ba[nv + h];
+            double g = A[h] * std::log1p(std::exp(araw + dt[h])), eg = std::exp(g), beta = 1 / (1 + std::exp(-braw));
+            std::vector<double> oh(dv);
+            for (uint j = 0; j < dv; ++j) {
+                double kv = 0;
+                for (uint i = 0; i < dk; ++i) kv += rS[(h * dk + i) * dv + j] * eg * ry[qk + kh * dk + i];
+                double delta = beta * (ry[2 * qk + h * dv + j] - kv);
+                double acc = 0;
+                for (uint i = 0; i < dk; ++i) {
+                    double s = rS[(h * dk + i) * dv + j] * eg + ry[qk + kh * dk + i] * delta;
+                    rS[(h * dk + i) * dv + j] = (float)s;
+                    acc += s * ry[kh * dk + i];
+                }
+                oh[j] = acc;
+            }
+            double ss = 0;
+            for (uint j = 0; j < dv; ++j) ss += oh[j] * oh[j];
+            double sc = 1 / std::sqrt(ss / dv + 1e-6);
+            for (uint j = 0; j < dv; ++j) {
+                double zz = rz[h * dv + j];
+                want[h * dv + j] = (float)(oh[j] * sc * nw[j] * zz / (1 + std::exp(-zz)));
+            }
+        }
+        double mx = 1e-12, e = 0;
+        for (uint i = 0; i < vd; ++i) mx = std::max(mx, (double)std::fabs(want[i]));
+        for (uint i = 0; i < vd; ++i) e = std::max(e, std::fabs((double)out[i] - want[i]) / mx);
+        worst = std::max(worst, e);
+    }
+    bool ok = worst < 5e-5;
+    std::printf("%s delta-net layout %u ba_grouped %u, 5 steps       max rel err %.2e\n", ok ? "ok  " : "FAIL", layout, ba_grouped, worst);
+    fails += !ok;
+}
+
+static void test_router() {
+    for (uint mode = 0; mode < 3; ++mode)
+        for (uint n : {256u, 128u, 60u}) {
+            const uint k = 8;
+            std::vector<float> lg = rvec(n, 3.0f);
+            lg[5] = lg[9] = lg[17] = 5.0f;  // exact ties: lower index first
+            std::vector<int> ids(k);
+            std::vector<float> w(k);
+            TopkArgs a{n, k, mode};
+            dispatch(uint3{1, 1, 1}, 32, [&](uint3, uint, uint lane, uint) { router_topk(lg.data(), ids.data(), w.data(), a, lane); });
+            std::vector<double> p(n);
+            double m = *std::max_element(lg.begin(), lg.end()), s = 0;
+            for (uint e = 0; e < n; ++e) { p[e] = mode == 2 ? 1 / (1 + std::exp(-(double)lg[e])) : std::exp(lg[e] - m); s += p[e]; }
+            if (mode != 2) for (auto& x : p) x /= s;
+            std::vector<int> idx(n);
+            for (uint e = 0; e < n; ++e) idx[e] = (int)e;
+            std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return p[x] > p[y]; });
+            double tot = 0;
+            for (uint r = 0; r < k; ++r) tot += p[idx[r]];
+            bool ok = true;
+            double err = 0;
+            for (uint r = 0; r < k; ++r) {
+                ok = ok && ids[r] == idx[r];
+                double want = mode == 1 ? p[idx[r]] : p[idx[r]] / tot;
+                err = std::max(err, std::fabs(w[r] - want));
+            }
+            ok = ok && err < 1e-6;
+            std::printf("%s router_topk mode %u, %u experts, ties          ids %s, weight err %.1e\n", ok ? "ok  " : "FAIL", mode, n,
+                        ok ? "match" : "DIFFER", err);
+            fails += !ok;
+        }
+}
+
+int main() {
+    test_norms();
+    test_rope();
+    test_attention();
+    for (uint layout = 0; layout < 3; ++layout) test_delta_net(layout, layout == 1);
+    test_router();
+    std::printf("test_msl_exec: %s\n", fails ? "FAILED" : "ok");
+    return fails ? 1 : 0;
+}
