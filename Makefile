@@ -58,8 +58,8 @@ build/shim_device.o: tests/shim_device.cpp src/kernels.metal src/iq_tables.inc s
 build/qe-shim: build/qe_main.o $(CORE_OBJ) build/shim_device.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
-build/qe-server: build/server_main.o $(SERVER_OBJ) $(CORE_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+build/qe-server: build/server_main.o $(SERVER_OBJ) $(CORE_OBJ) $(DEVICE_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS) $(DEVICE_LIBS)
 
 build/test_quant: tests/test_quant.cpp $(CORE_OBJ)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@ $(LDFLAGS)

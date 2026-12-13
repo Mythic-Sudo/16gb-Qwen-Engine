@@ -5,6 +5,7 @@
 // the Metal engine backend plugs into the same interface in a later round.
 #include "backend.h"
 #include "cpu_model.h"
+#include "gpu_model.h"
 #include "chat.h"
 #include "http.h"
 #include "json.h"
@@ -302,6 +303,8 @@ int main(int argc, char** argv) {
     std::string model;
     bool stub = false;
     CpuOptions copt;
+    GpuOptions gopt;
+    bool gpu = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -317,17 +320,31 @@ int main(int argc, char** argv) {
         else if (a == "--allow-unmapped") copt.allow_unmapped = true;
         else if (a == "--f32-kv") copt.kv_q8 = false;
         else if (a == "--expert-cache-gb") copt.expert_cache_gb = std::atof(next().c_str());
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G]\n", a.c_str()); return 1; }
+        else if (a == "--gpu") gpu = true;
+        else if (a == "--cpu") gpu = false;
+        else if (a == "--attn-chunk") gopt.attn_chunk = std::atoi(next().c_str());
+        else if (a == "--gemv-sg") gopt.gemv_sg = std::atoi(next().c_str());
+        else if (a == "--no-prefetch") copt.prefetch = false;
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G] [--gpu] [--attn-chunk N] [--gemv-sg N] [--no-prefetch]\n", a.c_str()); return 1; }
     }
+    std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
     std::unique_ptr<Backend> be;
     if (stub || model.empty()) {
         if (!stub) std::fprintf(stderr, "[qe-server] no engine backend in this round yet; starting the stub backend\n");
         be.reset(new StubBackend());
     } else {
-        auto* m = new CpuModel();
         std::string err;
-        if (!m->load(model, copt, &err)) { std::fprintf(stderr, "[qe-server] %s\n", err.c_str()); delete m; return 1; }
-        be.reset(m);
+        if (gpu) {
+            dev.reset(make_metal_device(&err));
+            if (!dev) { std::fprintf(stderr, "[qe-server] no Metal device: %s\n", err.c_str()); return 1; }
+            auto* m = new GpuModel();
+            if (!m->load_gpu(model, copt, gopt, dev.get(), &err)) { std::fprintf(stderr, "[qe-server] %s\n", err.c_str()); delete m; return 1; }
+            be.reset(m);
+        } else {
+            auto* m = new CpuModel();
+            if (!m->load(model, copt, &err)) { std::fprintf(stderr, "[qe-server] %s\n", err.c_str()); delete m; return 1; }
+            be.reset(m);
+        }
     }
     std::mutex gen_mu;
     std::fprintf(stderr, "[qe-server] %s backend, model name '%s', listening on http://%s:%d\n", be->name().c_str(),
