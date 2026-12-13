@@ -1,4 +1,5 @@
 // qe: command-line front end for inspection, tests and I/O benchmarks. Original code.
+#include <sys/resource.h>
 #include "gguf.h"
 #include "io_pool.h"
 #include "model_info.h"
@@ -503,8 +504,18 @@ static int cmd_run(int argc, char** argv) {
             for (size_t i = 0; i < ids.size(); ++i) std::fprintf(jf, "%s%d", i ? "," : "", ids[i]);
             std::fprintf(jf, "],\"output\":[");
             for (size_t i = 0; i < out.size(); ++i) std::fprintf(jf, "%s%d", i ? "," : "", out[i]);
-            std::fprintf(jf, "],\"prefill_tps\":%.3f,\"decode_tps\":%.3f,\"pred_recall_k\":%.4f,\"pred_recall_k4\":%.4f,\"backend\":\"cpu-reference\"}\n",
-                         pf, dc, rec_k, rec_k4);
+            int moe_layers = 0;
+            for (auto& L : M.arch().layers) moe_layers += L.moe();
+            struct rusage ru;
+            getrusage(RUSAGE_SELF, &ru);
+#ifdef __APPLE__
+            const double rss_gb = ru.ru_maxrss / 1e9;  // bytes on macOS
+#else
+            const double rss_gb = ru.ru_maxrss * 1024.0 / 1e9;  // KiB on Linux
+#endif
+            std::fprintf(jf, "],\"prefill_tps\":%.3f,\"decode_tps\":%.3f,\"pred_recall_k\":%.4f,\"pred_recall_k4\":%.4f,"
+                             "\"moe_layers\":%d,\"n_expert\":%d,\"topk\":%d,\"peak_rss_gb\":%.3f,\"backend\":\"cpu-reference\"}\n",
+                         pf, dc, rec_k, rec_k4, moe_layers, M.arch().n_expert, M.arch().n_expert_used, rss_gb);
             std::fclose(jf);
         }
     }
