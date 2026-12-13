@@ -50,6 +50,41 @@ static int check(uint32_t type, const char* name, std::mt19937& rng) {
     return fails ? 1 : 0;
 }
 
+// Runs the IQ4_XS fast kernel's per-lane routine for all 32 lanes of a simdgroup on the CPU and
+// checks the per-row sums against the reference, for several widths (row-group splitting) and
+// partial last tiles.
+template <int NR>
+static int check_iq4xs_fast(std::mt19937& rng) {
+    int fails = 0;
+    for (uint ncols : {256u, 512u, 768u, 2048u, 4096u}) {
+        const uint nrows = 11;
+        size_t rb = qe::qrow_bytes(qe::T_IQ4_XS, ncols);
+        std::vector<uint8_t> wbuf(rb * nrows + 8);
+        uint8_t* wm = wbuf.data();
+        for (auto& b : wbuf) b = (uint8_t)rng();
+        for (size_t o = 0; o + 136 <= rb * nrows; o += 136) { uint16_t h = qe::float_to_half(0.001f + (rng() % 1000) * 1e-5f); memcpy(wm + o, &h, 2); }
+        std::vector<float> x(ncols);
+        for (auto& v : x) v = (int)(rng() % 2001 - 1000) * 1e-3f;
+        float kv[16];
+        for (int i = 0; i < 16; ++i) kv[i] = IQ4NL_V[i];
+        for (uint row0 = 0; row0 < nrows; row0 += NR) {
+            float tot[NR] = {};
+            for (uint lane = 0; lane < 32; ++lane) {
+                float acc[NR] = {};
+                iq4xs_lane<NR>(wm, x.data(), row0, nrows, rb, ncols, lane, kv, acc);
+                for (int r = 0; r < NR; ++r) tot[r] += acc[r];
+            }
+            for (int r = 0; r < NR && row0 + r < nrows; ++r) {
+                double ref = qe::dot_row_ref(qe::T_IQ4_XS, wm + rb * (row0 + r), x.data(), (int)ncols);
+                double e = std::fabs(tot[r] - ref) / std::max(std::fabs(ref), 0.1);
+                if (!(e < 1e-4)) { if (fails < 5) std::printf("FAIL iq4_xs_fast r%d ncols %u row %u: %g vs %g\n", NR, ncols, row0 + r, tot[r], ref); ++fails; }
+            }
+        }
+    }
+    std::printf("%s IQ4_XS fast kernel NR=%d\n", fails ? "FAIL" : "ok  ", NR);
+    return fails ? 1 : 0;
+}
+
 int main() {
     std::mt19937 rng(11);
     int f = 0;
@@ -75,6 +110,8 @@ int main() {
     f += check<IQ4_XST>(qe::T_IQ4_XS, "IQ4_XS", rng);
     f += check<IQ1_ST>(qe::T_IQ1_S, "IQ1_S", rng);
     f += check<IQ1_MT>(qe::T_IQ1_M, "IQ1_M", rng);
+    f += check_iq4xs_fast<4>(rng);
+    f += check_iq4xs_fast<8>(rng);
     std::printf(f ? "test_msl_logic: %d FAILURES\n" : "test_msl_logic: ok\n", f);
     return f ? 1 : 0;
 }

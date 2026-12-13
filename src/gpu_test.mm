@@ -24,15 +24,24 @@ static const uint32_t ALL_TYPES[] = {T_F32, T_F16, T_BF16, T_Q4_0, T_Q4_1, T_Q5_
                                      T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S,
                                      T_IQ3_XXS, T_IQ3_S, T_IQ4_XS, T_IQ1_S, T_IQ1_M};
 
-// Encode one batched GEMV; returns GPU seconds.
-static double run_gemv(MetalCtx& m, uint32_t type, id<MTLBuffer> w, const std::vector<uint64_t>& offs, id<MTLBuffer> x,
-                       id<MTLBuffer> y, uint32_t nrows, uint32_t ncols, uint32_t x_stride, int reps) {
-    id<MTLComputePipelineState> p = m.pipe(gemv_kernel_name(type));
-    QE_CHECK(p != nil, "no kernel for %s", qname(type));
+static double max_rel_err(const float* got, const float* ref, size_t n) {
+    double scale = 0, worst = 0;
+    for (size_t i = 0; i < n; ++i) scale = std::max(scale, (double)std::fabs(ref[i]));
+    for (size_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs((double)got[i] - ref[i]) / (scale + 1e-20));
+    return worst;
+}
+
+// Encode one batched GEMV kernel `reps` times in one command buffer; returns GPU seconds per
+// dispatch. offs holds nmat offsets per rep (if it holds only nmat, every rep reuses them).
+static double run_gemv_k(MetalCtx& m, const std::string& kname, uint32_t NR, uint32_t tg_mem, uint32_t type,
+                         id<MTLBuffer> w, const std::vector<uint64_t>& offs, uint32_t nmat, id<MTLBuffer> x,
+                         id<MTLBuffer> y, uint32_t nrows, uint32_t ncols, uint32_t x_stride, int reps) {
+    id<MTLComputePipelineState> p = m.pipe(kname);
+    QE_CHECK(p != nil, "no kernel %s", kname.c_str());
     GemvArgsHost a{nrows, ncols, qrow_bytes(type, ncols), 0, x_stride, nrows};
     id<MTLBuffer> ob = m.buffer(offs.size() * 8);
     std::memcpy(ob.contents, offs.data(), offs.size() * 8);
-    const uint32_t NR = 4, SG = 4;
+    const uint32_t SG = 4;
     id<MTLCommandBuffer> cb = [m.queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e setComputePipelineState:p];
@@ -41,9 +50,13 @@ static double run_gemv(MetalCtx& m, uint32_t type, id<MTLBuffer> w, const std::v
     [e setBuffer:y offset:0 atIndex:2];
     [e setBytes:&a length:sizeof a atIndex:3];
     [e setBuffer:ob offset:0 atIndex:4];
-    for (int r = 0; r < reps; ++r)
-        [e dispatchThreadgroups:MTLSizeMake((nrows + NR * SG - 1) / (NR * SG), 1, offs.size())
+    if (tg_mem) [e setThreadgroupMemoryLength:tg_mem atIndex:0];
+    const bool per_rep = offs.size() >= (size_t)nmat * reps && reps > 1;
+    for (int r = 0; r < reps; ++r) {
+        if (per_rep) [e setBufferOffset:(NSUInteger)r * nmat * 8 atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake((nrows + NR * SG - 1) / (NR * SG), 1, nmat)
           threadsPerThreadgroup:MTLSizeMake(32 * SG, 1, 1)];
+    }
     [e endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -52,12 +65,62 @@ static double run_gemv(MetalCtx& m, uint32_t type, id<MTLBuffer> w, const std::v
     return (cb.GPUEndTime - cb.GPUStartTime) / reps;
 }
 
-static double max_rel_err(const float* got, const float* ref, size_t n) {
-    double scale = 0, worst = 0;
-    for (size_t i = 0; i < n; ++i) scale = std::max(scale, (double)std::fabs(ref[i]));
-    for (size_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs((double)got[i] - ref[i]) / (scale + 1e-20));
-    return worst;
+static double run_gemv(MetalCtx& m, uint32_t type, id<MTLBuffer> w, const std::vector<uint64_t>& offs, id<MTLBuffer> x,
+                       id<MTLBuffer> y, uint32_t nrows, uint32_t ncols, uint32_t x_stride, int reps) {
+    return run_gemv_k(m, gemv_kernel_name(type), 4, 0, type, w, offs, (uint32_t)offs.size(), x, y, nrows, ncols, x_stride, reps);
 }
+
+struct KVariant { const char* name; uint32_t NR, tg_mem; };
+static const KVariant IQ4XS_VARIANTS[] = {{"gemv_iq4_xs", 4, 0}, {"gemv_iq4_xs_fast_r4", 4, 64}, {"gemv_iq4_xs_fast_r8", 8, 64}};
+
+// IQ4_XS kernel variants on decode-shaped MoE work: 8 experts out of a 256-expert pool too big for
+// the GPU caches, fresh random experts on each dispatch. Shapes: (rows x cols) per expert.
+static int bench_iq4xs_variants(MetalCtx& m, std::mt19937& rng, std::string* js) {
+    int fails = 0;
+    struct Shape { const char* what; uint32_t rows, cols, x_stride; };
+    const Shape shapes[] = {{"expert gate/up 512x2048", 512, 2048, 0}, {"expert down 2048x512", 2048, 512, 512},
+                            {"expert gate+up fused 1024x2048", 1024, 2048, 0}, {"dense 4096x2048", 4096, 2048, 0}};
+    std::printf("\n== IQ4_XS GEMV variants, MoE decode shapes (8 of 256 experts, cold) ==\n");
+    *js += ", \"iq4xs_variants\": [";
+    bool first = true;
+    for (const Shape& sh : shapes) {
+        const uint32_t pool = sh.rows >= 4096 ? 8 : 256, nmat = 8, reps = 64;
+        uint64_t rb = qrow_bytes(T_IQ4_XS, sh.cols), eb = rb * sh.rows;
+        id<MTLBuffer> w = m.buffer(eb * pool);
+        uint8_t* wp = (uint8_t*)w.contents;
+        for (uint64_t r = 0; r < (uint64_t)sh.rows * pool; ++r) {
+            if (r < 64) fill_random_row(T_IQ4_XS, wp + rb * r, rb, rng);
+            else std::memcpy(wp + rb * r, wp + rb * (r % 64), rb);
+        }
+        id<MTLBuffer> x = m.buffer(4ull * sh.cols * nmat), y = m.buffer(4ull * sh.rows * nmat);
+        float* xp = (float*)x.contents;
+        for (uint32_t i = 0; i < sh.cols * nmat; ++i) xp[i] = (int)(rng() % 2001 - 1000) * 1e-3f;
+        std::vector<uint64_t> offs((size_t)nmat * reps);
+        for (size_t i = 0; i < offs.size(); ++i) offs[i] = eb * (sh.rows >= 4096 ? (i % nmat) : (rng() % pool));
+        std::vector<uint64_t> first_offs(offs.begin(), offs.begin() + nmat);
+        std::vector<float> ref((size_t)sh.rows * nmat);
+        for (uint32_t z = 0; z < nmat; ++z)
+            for (uint32_t r = 0; r < sh.rows; ++r)
+                ref[z * sh.rows + r] = dot_row_ref(T_IQ4_XS, wp + first_offs[z] + rb * r, xp + z * sh.x_stride, sh.cols);
+        for (const KVariant& v : IQ4XS_VARIANTS) {
+            run_gemv_k(m, v.name, v.NR, v.tg_mem, T_IQ4_XS, w, first_offs, nmat, x, y, sh.rows, sh.cols, sh.x_stride, 1);
+            double e = max_rel_err((float*)y.contents, ref.data(), ref.size());
+            bool ok = e < 1e-4;
+            fails += ok ? 0 : 1;
+            double sec = run_gemv_k(m, v.name, v.NR, v.tg_mem, T_IQ4_XS, w, offs, nmat, x, y, sh.rows, sh.cols, sh.x_stride, reps);
+            double gbs = (double)eb * nmat / sec / 1e9;
+            std::printf("%s %-32s %-22s %7.1f us  %6.1f GB/s  rel err %.1e\n", ok ? "ok  " : "FAIL", sh.what, v.name, sec * 1e6, gbs, e);
+            char b[320];
+            std::snprintf(b, sizeof b, "%s{\"shape\": \"%s\", \"kernel\": \"%s\", \"ok\": %s, \"us\": %.2f, \"GBps\": %.2f}",
+                          first ? "" : ", ", sh.what, v.name, ok ? "true" : "false", sec * 1e6, gbs);
+            *js += b;
+            first = false;
+        }
+    }
+    *js += "]";
+    return fails;
+}
+
 
 int main(int argc, char** argv) {
     @autoreleasepool {
@@ -148,6 +211,8 @@ int main(int argc, char** argv) {
             std::printf("%s rms_norm rel err %.2e\n", er < 1e-5 ? "ok  " : "FAIL", er);
             fails += er < 1e-5 ? 0 : 1;
         }
+
+        fails += bench_iq4xs_variants(m, rng, &js);
 
         // model tensors: one tensor (or expert slice) per quant type present
         if (!model.empty()) {

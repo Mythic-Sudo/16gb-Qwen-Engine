@@ -1414,6 +1414,77 @@ R"QEMSL(q4_xs")
 QE_GEMV(IQ1_ST, "iq1_s")
 QE_GEMV(IQ1_MT, "iq1_m")
 
+// ---------------------------------------------------------------- IQ4_XS fast GEMV (decode path)
+// Differences from the generic gemv: each lane loads its 32-float input sub-block once into
+// registers and reuses it for every row it owns; the 16 weight bytes come in as two 8-byte loads;
+// the 16-entry codebook sits in threadgroup memory. When a row has fewer than 32 sub-blocks
+// (e.g. 512-wide expert down projections) the simdgroup splits into row groups so no lane idles.
+// Requirements (host checks): ncols % 256 == 0, weight offsets 8-byte aligned.
+template <int NR>
+static inline void iq4xs_lane(device const uchar* wz, device const float* xz, uint row0, uint nrows, ulong row_bytes,
+                              uint ncols, uint lane, threadgroup const float* kv, thread float* acc) {
+    const uint nsub = ncols / 32;
+    uint rg = 1;
+    while (rg * 2 <= uint(NR) && nsub * rg * 2 <= 32) rg *= 2;
+    const uint rpg = uint(NR) / rg;
+    const uint g = rg > 1 ? lane / nsub : 0;
+    const uint l0 = rg > 1 ? lane - g * nsub : lane;
+    const uint step = rg > 1 ? nsub : 32;
+    if (g >= rg) return;
+    for (uint sb = l0; sb < nsub; sb += step) {
+        float xs[32];
+        device const float* xp = xz + sb * 32;
+        for (int i = 0; i < 32; ++i) xs[i] = xp[i];
+        const uint blk = sb >> 3, ib = sb & 7;
+        for (uint rr = 0; rr < rpg; ++rr) {
+            const uint r = g * rpg + rr;
+            if (row0 + r >= nrows) break;
+            device const uchar* b = wz + ulong(row0 + r) * row_bytes + ulong(blk) * 136;
+            const float d = rdh(b);
+            const uint sh = rd16(b + 2);
+            const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (int((sh >> (2 * ib)) & 3) << 4);
+            device const uint2* q2 = (device const uint2*)(b + 8 + 16 * ib);
+            const uint2 qa = q2[0], qb = q2[1];
+            const uint w[4] = {qa.x, qa.y, qb.x, qb.y};
+            float s = 0;
+            for (int k = 0; k < 4; ++k)
+                for (int j = 0; j < 4; ++j) {
+                    const uint v = (w[k] >> (8 * j)) & 255u;
+                    s += kv[v & 15u] * xs[4 * k + j] + kv[v >> 4] * xs[4 * k + j + 16];
+                }
+            acc[r] += d * float(ls - 32) * s;
+        }
+    }
+}
+
+template <int NR>
+kernel void gemv_iq4xs_fast(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
+                            device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
+                            device const ulong* offs [[buffer(4)]], threadgroup float* kv [[threadgroup(0)]],
+                            uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                            uint sgs [[simdgroups_per_threadgroup]]) {
+    if (tid < 16) kv[tid] = IQ4NL_V[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint z = tg.z;
+    const uint row0 = (tg.x * sgs + sg_id) * NR;
+    if (row0 >= a.nrows) return;
+    float acc[NR];
+    for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
+    iq4xs_lane<NR>(w + offs[z], x + z * a.x_stride, row0, a.nrows, a.row_bytes, a.ncols, lane, kv, acc);
+    for (int r = 0; r < NR; ++r) {
+        float v = simd_sum(acc[r]);
+        if (lane == 0 && row0 + r < a.nrows) y[z * a.y_stride + row0 + r] = v;
+    }
+}
+
+#define QE_GEMV_IQ4XS(NR) \
+    template [[host_name("gemv_iq4_xs_fast_r" #NR)]] kernel void gemv_iq4xs_fast<NR>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        threadgroup float*, uint3, uint, uint, uint, uint);
+QE_GEMV_IQ4XS(4)
+QE_GEMV_IQ4XS(8)
+
 // ---------------------------------------------------------------- small generic ops
 // RMS norm: y = x / sqrt(mean(x^2) + eps) * w   (one threadgroup per row)
 kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],

@@ -42,6 +42,7 @@ typedef struct { NSUInteger location, length; } NSRange;
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i;
 - (void)setBytes:(const void*)p length:(NSUInteger)l atIndex:(NSUInteger)i;
 - (void)setThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i;
+- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i;
 - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)tg;
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)tg;
 - (void)memoryBarrierWithScope:(NSUInteger)scope;
