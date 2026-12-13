@@ -1,0 +1,80 @@
+// Runs the per-format sub-block dot products from kernels.metal on the CPU (via tests/msl_shim)
+// and compares them with the CPU reference dequantizer. Catches decode-math errors in the Metal
+// kernels without a GPU. Original code.
+#include "/tmp/qe_msl_shim.cpp"
+#include "quant.h"
+#include <random>
+#include <vector>
+#include <cstdio>
+#include <algorithm>
+
+template <typename T>
+static int check(uint32_t type, const char* name, std::mt19937& rng) {
+    const int ncols = 1024;
+    const qe::QTraits& q = qe::qtraits(type);
+    size_t row_bytes = qe::qrow_bytes(type, ncols);
+    int fails = 0;
+    for (int trial = 0; trial < 20; ++trial) {
+        std::vector<uint8_t> row(row_bytes);
+        for (auto& b : row) b = (uint8_t)rng();
+        // sane fp16 scales at known offsets (random bits may be inf/nan)
+        auto put_half = [&](size_t off) { uint16_t h = qe::float_to_half(0.001f + (rng() % 1000) * 1e-5f); memcpy(&row[off], &h, 2); };
+        for (size_t blk = 0; blk < row_bytes / q.bytes; ++blk) {
+            size_t o = blk * q.bytes;
+            switch (type) {
+                case qe::T_Q4_1: case qe::T_Q5_1: case qe::T_Q4_K: case qe::T_Q5_K: put_half(o); put_half(o + 2); break;
+                case qe::T_Q2_K: put_half(o + 80); put_half(o + 82); break;
+                case qe::T_Q3_K: put_half(o + 108); break;
+                case qe::T_Q6_K: put_half(o + 208); break;
+                case qe::T_F32: case qe::T_F16: case qe::T_BF16: case qe::T_IQ1_M: break;
+                default: put_half(o); break;
+            }
+        }
+        if (type == qe::T_F16) for (size_t i = 0; i < row_bytes; i += 2) { uint16_t h = qe::float_to_half((int)(rng() % 2000 - 1000) * 1e-3f); memcpy(&row[i], &h, 2); }
+        if (type == qe::T_F32) for (size_t i = 0; i < row_bytes; i += 4) { float f = (int)(rng() % 2000 - 1000) * 1e-3f; memcpy(&row[i], &f, 4); }
+        if (type == qe::T_BF16) for (size_t i = 0; i < row_bytes; i += 2) { row[i + 1] = (uint8_t)(0x3C + rng() % 4) | (rng() & 0x80); }
+        if (type == qe::T_IQ1_M) for (size_t blk = 0; blk < row_bytes / q.bytes; ++blk) { uint8_t* s = &row[blk * q.bytes + 48]; uint16_t h = qe::float_to_half(0.01f);
+                for (int i = 0; i < 4; ++i) { s[2 * i + 1] = (uint8_t)((s[2 * i + 1] & 0x0F) | (((h >> (4 * i)) & 0xF) << 4)); } }
+        std::vector<float> x(ncols);
+        for (auto& v : x) v = (int)(rng() % 2001 - 1000) * 1e-3f;
+        double ref = qe::dot_row_ref(type, row.data(), x.data(), ncols);
+        double got = 0;
+        for (int sb = 0; sb < ncols / 32; ++sb) {
+            int blk = sb / T::SUBS, ib = sb % T::SUBS;
+            got += T::dot(row.data() + (size_t)blk * T::BYTES, ib, x.data() + sb * 32);
+        }
+        double err = std::fabs(got - ref) / std::max(std::fabs(ref), 0.1);
+        if (!(err < 1e-4)) { if (fails++ < 2) std::printf("  %s trial %d: gpu-logic %.6g ref %.6g\n", name, trial, got, ref); }
+    }
+    std::printf("%s %-8s\n", fails ? "FAIL" : "ok  ", name);
+    return fails ? 1 : 0;
+}
+
+int main() {
+    std::mt19937 rng(11);
+    int f = 0;
+    f += check<F32T>(qe::T_F32, "F32", rng);
+    f += check<F16T>(qe::T_F16, "F16", rng);
+    f += check<BF16T>(qe::T_BF16, "BF16", rng);
+    f += check<Q4_0T>(qe::T_Q4_0, "Q4_0", rng);
+    f += check<Q4_1T>(qe::T_Q4_1, "Q4_1", rng);
+    f += check<Q5_0T>(qe::T_Q5_0, "Q5_0", rng);
+    f += check<Q5_1T>(qe::T_Q5_1, "Q5_1", rng);
+    f += check<Q8_0T>(qe::T_Q8_0, "Q8_0", rng);
+    f += check<IQ4_NLT>(qe::T_IQ4_NL, "IQ4_NL", rng);
+    f += check<Q2_KT>(qe::T_Q2_K, "Q2_K", rng);
+    f += check<Q3_KT>(qe::T_Q3_K, "Q3_K", rng);
+    f += check<Q4_KT>(qe::T_Q4_K, "Q4_K", rng);
+    f += check<Q5_KT>(qe::T_Q5_K, "Q5_K", rng);
+    f += check<Q6_KT>(qe::T_Q6_K, "Q6_K", rng);
+    f += check<IQ2_XXST>(qe::T_IQ2_XXS, "IQ2_XXS", rng);
+    f += check<IQ2_XST>(qe::T_IQ2_XS, "IQ2_XS", rng);
+    f += check<IQ2_ST>(qe::T_IQ2_S, "IQ2_S", rng);
+    f += check<IQ3_XXST>(qe::T_IQ3_XXS, "IQ3_XXS", rng);
+    f += check<IQ3_ST>(qe::T_IQ3_S, "IQ3_S", rng);
+    f += check<IQ4_XST>(qe::T_IQ4_XS, "IQ4_XS", rng);
+    f += check<IQ1_ST>(qe::T_IQ1_S, "IQ1_S", rng);
+    f += check<IQ1_MT>(qe::T_IQ1_M, "IQ1_M", rng);
+    std::printf(f ? "test_msl_logic: %d FAILURES\n" : "test_msl_logic: ok\n", f);
+    return f ? 1 : 0;
+}

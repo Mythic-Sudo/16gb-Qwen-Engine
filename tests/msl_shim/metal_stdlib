@@ -1,0 +1,22 @@
+// Linux-only shim to syntax-check Metal Shading Language as C++. Not shipped; MSL semantics
+// (address spaces, attributes) are erased, so this only catches syntax and type errors.
+#pragma once
+#include <cstdint>
+#include <cmath>
+#define kernel
+#define device
+#define constant
+#define thread
+#define threadgroup
+typedef unsigned char uchar; typedef unsigned short ushort; typedef unsigned int uint; typedef unsigned long ulong;
+typedef _Float16 half;
+struct uint3 { uint x, y, z; };
+namespace metal {
+template <class T, class U> T as_type(U u) { T t; __builtin_memcpy(&t, &u, sizeof t); return t; }
+inline uint popcount(uint v) { return __builtin_popcount(v); }
+inline float simd_sum(float v) { return v; }
+inline float rsqrt(float v) { return 1.0f / std::sqrt(v); }
+using std::exp;
+enum class mem_flags { mem_threadgroup, mem_device };
+inline void threadgroup_barrier(mem_flags) {}
+}
