@@ -14,6 +14,57 @@ so far was verified in a Linux workspace without a GPU, as listed.
 | 4 | Byte-level BPE tokenizer from GGUF metadata | 438 strings vs a reference BPE trained with the same pattern | 438/438 identical | yes |
 | 5 | IQ4_XS fast GEMV (input reuse in registers, 8-byte loads, codebook in threadgroup memory, row groups for 512-wide rows) | per-lane routine run for all 32 lanes on the CPU, widths 256 to 4096, partial tiles | exact within 1e-4; speed vs the generic kernel measured in round 1 | yes, pending speed |
 
+## Round 1b (overnight, still no Mac)
+
+Labels: **verified** (checked here), **measured here** (Linux container CPU, not the Mac),
+**simulated** (cache simulator with assumed routing statistics), **expected** (estimate).
+
+| iter | change | how | result | kept |
+|---|---|---|---|---|
+| 6 | round 1 scripts, bench, reference collector, limits calculator | dry runs on a toy GGUF and the stub server | all steps run | yes |
+| 7 | Metal compute-peak probe (fp32 FMA, simdgroup matrix) | shim check of the kernels | builds; numbers come from the Mac | yes |
+| 8 | tensor map + metadata-driven layer description; CPU reference forward (gated delta-net, gated full attention with 8-bit KV, MoE with gated shared expert); `qe run`, `qe arch`; server on the real backend | toy qwen-next-like GGUF (4 layers, Q8_0 experts, F16 projections) vs an independent numpy model, 2 delta-net layouts x f32/q8 KV x expert cache on/off | **verified**: logits within 1.7e-4 relative, 0 greedy mismatches over 4 prompts each; mutating any math option (RoPE style, v-head map, norm, router) makes it fail | yes |
+| 8b | prefix reuse: delta-net state checkpoint before the last prompt token, KV kept | same test with follow-up prompts; server repeat request | **verified**: identical logits after reuse; repeated prompt reuses 20 of 21 tokens | yes |
+| 9 | eviction in O(log n): time-invariant rank (LRFU decayed score orders like log2(s) + lambda*t) in an ordered set, instead of a linear scan with pow() | microbenchmark, 4491 slots, 320 accesses per token | **measured here**: 13.5 us to 0.35 us per access, 4.33 ms to 0.11 ms per token | yes |
+| 10 | prefetch credit: a prefetched entry gets half an access and may only evict entries ranked below that (before: rank of an empty slot, so the next miss evicted it) | reasoning + simulator | prefetched entries survive until used | yes |
+| 11 | cache simulator (`build/cache_sim`, same CachePolicy code) and `tools/sim_sweep.sh` | 216 configurations, synthetic routing | **simulated**, see below | yes |
+| 12 | prefetch with no queue limit | simulator, IQ4_XS 7.5 GB | **simulated**: 13.5 t/s vs 15.7 without prefetch. The SSD saturates with guesses | rejected |
+| 13 | prefetch only while at most 2 prefetch reads are queued | simulator | **simulated**: 19.4 t/s vs 15.7 without prefetch (recall 0.9) | yes, default 2 |
+| 14 | LFU (pure frequency) | simulator | **simulated**: 9.7 t/s vs 15.7 for LRU; topic drift defeats it | rejected |
+| 15 | LRFU decay sweep (0.005 to 0.2 per layer step) | simulator | **simulated**: within 0.5% of LRU on synthetic traces; real traces decide | kept as option |
+| 16 | more guesses per layer (12 instead of 8), lookahead 2 layers | simulator | **simulated**: 15.9 and 17.5 t/s vs 18.1; worse | rejected |
+| 17 | one read per expert (repacked file) instead of gate/up/down | simulator | **simulated**: +2.5% | yes, needs a repack tool |
+| 18 | OS file cache as a second level (pread without F_NOCACHE) | simulator, 2 GB | **simulated**: 0% hits. It is inclusive and smaller than our cache, so it only holds what we already have | rejected |
+
+### Simulated decode speed (t/s) by routing statistics
+
+Assumptions: 40 MoE layers, 256 experts, top 8; 0.40 ms compute per layer with everything resident
+(LIMITS ceiling 62 t/s); SSD 3.0 GB/s, 80 us per read, queue depth 8; LRU; one read per expert.
+`alpha` is the Zipf skew of expert popularity, `rho` the chance an expert is reused from the previous
+token. Cells: no prefetch / prefetch at recall 0.7 / recall 0.9. Real routing is unknown until a
+trace from the real model (`qe run --trace`) goes through `cache_sim --trace`.
+
+IQ4_XS (1.67 MB per expert):
+
+| cache | alpha 0.6, rho 0.35 | alpha 0.8, rho 0.35 | alpha 1.0, rho 0.35 | alpha 1.2, rho 0.35 |
+|---|---|---|---|---|
+| 7.5 GB (RSS ~10 GB) | 13.6 / 16.0 / 17.0 | 16.1 / 18.4 / 20.0 | 20.1 / 21.9 / 24.5 | 25.4 / 25.6 / 29.3 |
+| 9 GB | 15.9 / 18.4 / 19.9 | 18.8 / 21.1 / 23.3 | 23.4 / 24.7 / 27.9 | 29.3 / 28.6 / 32.9 |
+| 10.5 GB (RSS ~13 GB) | 18.7 / 21.3 / 23.4 | 22.1 / 24.2 / 27.1 | 27.4 / 28.1 / 32.0 | 33.5 / 32.1 / 37.0 |
+
+IQ3_XXS (1.20 MB per expert):
+
+| cache | alpha 0.6, rho 0.35 | alpha 0.8, rho 0.35 | alpha 1.0, rho 0.35 | alpha 1.2, rho 0.35 |
+|---|---|---|---|---|
+| 7.5 GB | 22.7 / 26.6 / 29.5 | 26.4 / 29.8 / 33.5 | 31.8 / 34.0 / 38.6 | 37.7 / 38.0 / 43.5 |
+| 9 GB | 28.8 / 33.0 / 36.4 | 32.9 / 36.4 / 40.3 | 38.6 / 40.7 / 45.1 | 44.0 / 44.6 / 49.1 |
+| 10.5 GB | 38.5 / 42.7 / 45.5 | 42.5 / 46.0 / 48.7 | 47.4 / 49.6 / 52.1 | 51.5 / 52.6 / 54.9 |
+
+What this says, if the assumptions hold: IQ3_XXS clears 30 t/s under 10 GB for most routing
+statistics. IQ4_XS clears 30 t/s only with strongly skewed routing (alpha 1.2) or a cache past the
+10 GB RSS goal, and good prefetch. The full grid (rho 0.2/0.35/0.5) is in
+`results/sim/sweep_default.jsonl`.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.
@@ -21,3 +72,7 @@ so far was verified in a Linux workspace without a GPU, as listed.
 - Stop strings leaked a partial match into the stream. Fixed with a holdback buffer.
 - The Makefile silently built with g++ because `CXX ?=` never overrides make's default. Fixed.
 - The SSD benchmark crashed on files under 64 MiB. It now refuses them with a message.
+- A repeated chat prompt reused 0 tokens: the only state checkpoint sat after the last prompt token,
+  past the reusable point. Moved it to just before the last token.
+- A prefetch-queue limit of 1<<30 overflowed when multiplied by reads per expert, which disabled
+  prefetch silently in the simulator. Fixed.

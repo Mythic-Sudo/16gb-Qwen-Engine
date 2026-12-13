@@ -10,49 +10,79 @@ void CachePolicy::init(int nslots, Kind k, double lambda) {
     slots_.assign(nslots, Slot());
     map_.clear();
     free_.clear();
+    evictable_.clear();
     for (int i = nslots - 1; i >= 0; --i) free_.push_back(i);
     kind_ = k;
     lambda_ = lambda;
     now_ = 1;
 }
 
-double CachePolicy::score(int s) const {
-    const Slot& x = slots_[s];
+double CachePolicy::rank(const Slot& x) const {
     switch (kind_) {
         case LRU: return (double)x.last;
-        case LFU: return x.score;
-        default: return x.score * std::pow(2.0, -lambda_ * (double)(now_ - x.last));  // decayed frequency
+        case LFU: return x.score + 1e-12 * (double)x.last;
+        default: return std::log2(std::max(x.score, 1e-300)) + lambda_ * (double)x.last;
     }
+}
+
+double CachePolicy::rank_of_new(double w) const {
+    Slot x;
+    x.score = w;
+    x.last = now_;
+    return rank(x);
+}
+
+double CachePolicy::score(int s) const {
+    const Slot& x = slots_[s];
+    if (kind_ == LRFU) return x.score * std::pow(2.0, -lambda_ * (double)(now_ - x.last));
+    return kind_ == LRU ? (double)x.last : x.score;
 }
 
 void CachePolicy::touch(int s, double w) {
     Slot& x = slots_[s];
+    const bool in = x.pins == 0 && x.key != ~0ull;
+    if (in) evictable_.erase({x.rank, s});
     if (kind_ == LRFU) x.score = x.score * std::pow(2.0, -lambda_ * (double)(now_ - x.last)) + w;
     else x.score += w;
     x.last = now_;
+    x.rank = rank(x);
+    if (in) evictable_.insert({x.rank, s});
 }
 
-int CachePolicy::place(uint64_t k) {
+void CachePolicy::pin(int s) {
+    Slot& x = slots_[s];
+    if (x.pins++ == 0 && x.key != ~0ull) evictable_.erase({x.rank, s});
+}
+
+void CachePolicy::unpin(int s) {
+    Slot& x = slots_[s];
+    if (--x.pins == 0 && x.key != ~0ull) evictable_.insert({x.rank, s});
+}
+
+int CachePolicy::place_if_below(uint64_t k, double min_rank) {
     int s = -1;
     if (!free_.empty()) {
         s = free_.back();
         free_.pop_back();
     } else {
-        double best = 1e300;
-        for (int i = 0; i < (int)slots_.size(); ++i) {
-            if (slots_[i].pins) continue;
-            double sc = score(i);
-            if (sc < best) { best = sc; s = i; }
-        }
-        if (s < 0) return -1;
+        if (evictable_.empty()) return -1;
+        auto it = evictable_.begin();
+        if (it->first >= min_rank) return -1;
+        s = it->second;
+        evictable_.erase(it);
         map_.erase(slots_[s].key);
     }
-    slots_[s] = Slot();
-    slots_[s].key = k;
-    slots_[s].last = now_;
+    Slot& x = slots_[s];
+    x = Slot();
+    x.key = k;
+    x.last = now_;
+    x.rank = rank(x);
     map_[k] = s;
+    evictable_.insert({x.rank, s});
     return s;
 }
+
+int CachePolicy::place(uint64_t k) { return place_if_below(k, 1e300); }
 
 ExpertCache::ExpertCache(int fd, std::vector<std::vector<std::vector<ExpertPart>>> parts, uint8_t* base, int nslots,
                          uint64_t slot_bytes, int io_threads, CachePolicy::Kind kind, double lambda)
@@ -111,8 +141,12 @@ void ExpertCache::io_loop() {
 }
 
 int ExpertCache::start_load(uint64_t k, bool is_prefetch) {
-    int s = pol_.place(k);
+    // a prefetch guess enters with half an access of credit and may only displace entries ranked
+    // below that; a demand load takes the lowest-ranked unpinned slot
+    const double pw = 0.5;
+    int s = is_prefetch ? pol_.place_if_below(k, pol_.rank_of_new(pw)) : pol_.place(k);
     if (s < 0) return -1;
+    if (is_prefetch) pol_.touch(s, pw);
     st_[s] = LOADING;
     was_prefetch_[s] = is_prefetch;
     pol_.pin(s);  // held until the read lands

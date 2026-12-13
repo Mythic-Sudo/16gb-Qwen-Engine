@@ -80,3 +80,6 @@ clean:
 	rm -rf build
 
 .PHONY: all check clean
+
+build/cache_sim: tools/cache_sim.cpp src/expert_cache.cpp src/expert_cache.h src/io_pool.cpp | build
+	$(CXX) $(CXXFLAGS) -Isrc tools/cache_sim.cpp src/expert_cache.cpp src/io_pool.cpp -o $@ $(LDFLAGS)

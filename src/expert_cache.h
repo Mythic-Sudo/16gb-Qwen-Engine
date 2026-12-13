@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -14,6 +15,9 @@
 namespace qe {
 
 // Pure bookkeeping: which (layer, expert) sits in which slot, and who to evict.
+// Eviction is O(log n): every policy's ranking is kept as a time-invariant key in an ordered set.
+// For LRFU the decayed score s * 2^(-lambda (now - last)) orders like log2(s) + lambda * last,
+// which does not change while a slot is idle, so no rescoring is needed as time passes.
 class CachePolicy {
 public:
     enum Kind { LRU, LFU, LRFU };
@@ -24,20 +28,27 @@ public:
         return it == map_.end() ? -1 : it->second;
     }
     void touch(int slot, double weight = 1.0);   // an access at the current time
-    // slot to hold key k (k must be absent): a free slot or the lowest-score unpinned one; -1 if none
+    // slot to hold key k (k must be absent): a free slot or the lowest-ranked unpinned one; -1 if none
     int place(uint64_t k);
+    // like place() but only takes a free slot or evicts a slot ranked below `min_rank`
+    // (used by prefetch so a guess never pushes out something more valuable)
+    int place_if_below(uint64_t k, double min_rank);
+    double rank_of_new(double weight = 1.0) const;  // rank a slot would get from one access now
     void tick() { ++now_; }                       // advance time (one unit per layer step)
-    void pin(int slot) { ++slots_[slot].pins; }
-    void unpin(int slot) { --slots_[slot].pins; }
+    uint64_t now() const { return now_; }
+    void pin(int slot);
+    void unpin(int slot);
     uint64_t slot_key(int slot) const { return slots_[slot].key; }
     int nslots() const { return (int)slots_.size(); }
-    double score(int slot) const;
-    // protect slots for the current layer from eviction by prefetches of later layers
-    struct Slot { uint64_t key = ~0ull; double score = 0; uint64_t last = 0; int pins = 0; };
+    int used() const { return (int)map_.size(); }
+    double score(int slot) const;  // current decayed score (reporting)
+    struct Slot { uint64_t key = ~0ull; double score = 0; uint64_t last = 0; int pins = 0; double rank = 0; };
 private:
+    double rank(const Slot& x) const;
     std::vector<Slot> slots_;
     std::unordered_map<uint64_t, int> map_;
     std::vector<int> free_;
+    std::set<std::pair<double, int>> evictable_;  // (rank, slot) for occupied, unpinned slots
     Kind kind_ = LRFU;
     double lambda_ = 0.01;
     uint64_t now_ = 1;
