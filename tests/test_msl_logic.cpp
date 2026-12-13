@@ -1,7 +1,7 @@
 // Runs the per-format sub-block dot products from kernels.metal on the CPU (via tests/msl_shim)
 // and compares them with the CPU reference dequantizer. Catches decode-math errors in the Metal
 // kernels without a GPU. Original code.
-#include "/tmp/qe_msl_shim.cpp"
+#include "qe_msl_shim.cpp"
 #include "quant.h"
 #include <random>
 #include <vector>

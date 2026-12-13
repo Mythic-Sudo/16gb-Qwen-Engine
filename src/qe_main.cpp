@@ -3,6 +3,9 @@
 #include "io_pool.h"
 #include "model_info.h"
 #include "quant.h"
+#include "tokenizer.h"
+#include <iostream>
+#include <iterator>
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -22,7 +25,10 @@ static void usage() {
         "  dequant <model.gguf> <tensor> [row] [nrows]   f32 rows to stdout (binary)\n"
         "  check-tensors <model.gguf>          dequantize sample rows of every tensor, report NaN/Inf\n"
         "  expert-bench <model.gguf> [--tokens 48] [--threads 1,4,8,16,32] [--cache] [--json f]\n"
-        "                                      random top-k expert reads, + full expert sweep\n");
+        "                                      random top-k expert reads, + full expert sweep\n"
+        "  tokenize <model.gguf> [-|text] [--no-special] [--pieces]\n"
+        "                                      token ids as a JSON array (text from stdin with -)\n"
+        "  detokenize <model.gguf> id id ...   raw bytes of the tokens to stdout\n");
 }
 
 static std::string arg_after(int argc, char** argv, const char* flag, const char* def) {
@@ -342,6 +348,46 @@ static int cmd_expert_bench(int argc, char** argv) {
     return 0;
 }
 
+static int cmd_tokenize(int argc, char** argv) {
+    GGUFFile f;
+    std::string err;
+    if (!f.open(argv[2], &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    Tokenizer tk;
+    if (!tk.load(f, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    bool special = true, pieces = false;
+    std::string text;
+    bool have = false;
+    for (int i = 3; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--no-special")) special = false;
+        else if (!std::strcmp(argv[i], "--pieces")) pieces = true;
+        else if (!std::strcmp(argv[i], "-")) { text.assign(std::istreambuf_iterator<char>(std::cin), {}); have = true; }
+        else { text = argv[i]; have = true; }
+    }
+    if (!have) text.assign(std::istreambuf_iterator<char>(std::cin), {});
+    if (pieces) {
+        for (auto& p : tk.pretokenize(text)) std::printf("[%s]\n", p.c_str());
+        return 0;
+    }
+    auto ids = tk.encode(text, special);
+    std::printf("[");
+    for (size_t i = 0; i < ids.size(); ++i) std::printf("%s%d", i ? "," : "", ids[i]);
+    std::printf("]\n");
+    return 0;
+}
+
+static int cmd_detokenize(int argc, char** argv) {
+    GGUFFile f;
+    std::string err;
+    if (!f.open(argv[2], &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    Tokenizer tk;
+    if (!tk.load(f, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    std::vector<int32_t> ids;
+    for (int i = 3; i < argc; ++i) ids.push_back(std::atoi(argv[i]));
+    std::string s = tk.decode(ids);
+    std::fwrite(s.data(), 1, s.size(), stdout);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) { usage(); return 1; }
     std::string c = argv[1];
@@ -351,6 +397,8 @@ int main(int argc, char** argv) {
     if (c == "dequant") return cmd_dequant(argc, argv);
     if (c == "check-tensors") return cmd_check_tensors(argc, argv);
     if (c == "expert-bench") return cmd_expert_bench(argc, argv);
+    if (c == "tokenize") return cmd_tokenize(argc, argv);
+    if (c == "detokenize") return cmd_detokenize(argc, argv);
     usage();
     return 1;
 }
