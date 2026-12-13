@@ -7,6 +7,7 @@ Prints a readable report on stdout. With --json also writes a machine-readable d
 (token/merge arrays are summarised unless --full-arrays).
 """
 import json
+import os
 import re
 import struct
 import sys
@@ -80,6 +81,26 @@ def read_header(path):
     return ver, kv, tensors, data_off
 
 
+def read_all(path):
+    """Read a model, following GGUF split files (-00001-of-0000N.gguf) when split.count > 1."""
+    ver, kv, tensors, data_off = read_header(path)
+    n = int(kv.get("split.count", 1) or 1)
+    m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", path)
+    if n > 1 and m:
+        base = os.path.getsize(path)
+        for t in tensors:
+            t["shard"] = 0
+        for i in range(1, n):
+            sp = path[:m.start(1)] + "%05d" % (i + 1) + path[m.end(1):]
+            _, _, more, _ = read_header(sp)
+            for t in more:
+                t["shard"] = i
+                t["file_offset"] += base
+            tensors += more
+            base += os.path.getsize(sp)
+    return ver, kv, tensors, data_off
+
+
 def family(name):
     return re.sub(r"^blk\.\d+\.", "blk.*.", name)
 
@@ -107,7 +128,7 @@ def main():
         raise SystemExit(__doc__)
     path = sys.argv[1]
     full = "--full-arrays" in sys.argv
-    ver, kv, tensors, data_off = read_header(path)
+    ver, kv, tensors, data_off = read_all(path)
     print(f"# {path}\n# GGUF v{ver}, {len(kv)} keys, {len(tensors)} tensors, data at {data_off}\n")
     print("## metadata")
     for k, v in kv.items():

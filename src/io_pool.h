@@ -3,6 +3,7 @@
 #include "common.h"
 #include <condition_variable>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -14,10 +15,22 @@ struct ReadReq {
     void* dst;
 };
 
+// A model stored in one or more files (GGUF split shards), addressed with one offset space in
+// which shard i starts at base[i], the sum of the earlier shards' sizes.
+struct FileSet {
+    std::vector<int> fds;
+    std::vector<uint64_t> base, size;
+    bool open(const std::vector<std::string>& paths, bool nocache);
+    void close();
+    bool pread(void* dst, uint64_t n, uint64_t off) const;  // may span shards
+    void drop_cache(uint64_t off, uint64_t n) const;
+    ~FileSet() { close(); }
+};
+
 class IOPool {
 public:
     // nocache: bypass the unified buffer cache (F_NOCACHE on macOS, fadvise on Linux)
-    IOPool(const std::string& path, int threads, bool nocache);
+    IOPool(const std::vector<std::string>& paths, int threads, bool nocache);
     ~IOPool();
     // Submit a batch and block until every read finished. Returns bytes read.
     uint64_t read_all(const std::vector<ReadReq>& reqs);
@@ -26,7 +39,7 @@ public:
 
 private:
     void worker(int id);
-    int fd_ = -1;
+    FileSet files_;
     bool nocache_;
     std::vector<std::thread> workers_;
     std::mutex mu_;

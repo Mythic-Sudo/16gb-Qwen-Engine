@@ -92,6 +92,7 @@ private:
     std::vector<std::vector<float>> scratch_;  // per-thread dequant rows
     std::mt19937_64 rng_;
     uint64_t rng_seed_ = ~0ull;
+    FileSet files_;  // declared before the cache, which reads through it
     std::unique_ptr<ExpertCache> ecache_;
     std::vector<float> ple_inputs_;  // per-layer inputs of the current token (PLE)
 };

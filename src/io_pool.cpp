@@ -1,5 +1,7 @@
 // Original code.
 #include "io_pool.h"
+#include <sys/stat.h>
+#include <algorithm>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -38,9 +40,45 @@ void drop_file_cache(int fd, uint64_t off, uint64_t n) {
 #endif
 }
 
-IOPool::IOPool(const std::string& path, int threads, bool nocache) : nocache_(nocache) {
-    fd_ = open_for_streaming(path, nocache);
-    QE_CHECK(fd_ >= 0, "cannot open %s", path.c_str());
+bool FileSet::open(const std::vector<std::string>& paths, bool nocache) {
+    close();
+    uint64_t b = 0;
+    for (auto& p : paths) {
+        int fd = open_for_streaming(p, nocache);
+        if (fd < 0) { close(); return false; }
+        struct stat st;
+        fstat(fd, &st);
+        fds.push_back(fd);
+        base.push_back(b);
+        size.push_back((uint64_t)st.st_size);
+        b += (uint64_t)st.st_size;
+    }
+    return !fds.empty();
+}
+void FileSet::close() {
+    for (int fd : fds) ::close(fd);
+    fds.clear(); base.clear(); size.clear();
+}
+bool FileSet::pread(void* dst, uint64_t n, uint64_t off) const {
+    uint8_t* d = (uint8_t*)dst;
+    for (size_t i = 0; i < fds.size() && n; ++i) {
+        if (off >= base[i] + size[i]) continue;
+        if (off < base[i]) return false;
+        uint64_t take = std::min<uint64_t>(n, base[i] + size[i] - off);
+        if (!pread_full(fds[i], d, take, off - base[i])) return false;
+        d += take; off += take; n -= take;
+    }
+    return n == 0;
+}
+void FileSet::drop_cache(uint64_t off, uint64_t n) const {
+    for (size_t i = 0; i < fds.size(); ++i) {
+        uint64_t a = std::max(off, base[i]), b = std::min(off + n, base[i] + size[i]);
+        if (a < b) drop_file_cache(fds[i], a - base[i], b - a);
+    }
+}
+
+IOPool::IOPool(const std::vector<std::string>& paths, int threads, bool nocache) : nocache_(nocache) {
+    QE_CHECK(files_.open(paths, nocache), "cannot open %s", paths.empty() ? "?" : paths[0].c_str());
     for (int i = 0; i < threads; ++i) workers_.emplace_back(&IOPool::worker, this, i);
 }
 
@@ -51,7 +89,6 @@ IOPool::~IOPool() {
     }
     cv_work_.notify_all();
     for (auto& t : workers_) t.join();
-    if (fd_ >= 0) ::close(fd_);
 }
 
 uint64_t IOPool::read_all(const std::vector<ReadReq>& reqs) {
@@ -69,7 +106,7 @@ uint64_t IOPool::read_all(const std::vector<ReadReq>& reqs) {
     if (!nocache_) return total;
     lk.unlock();
 #ifndef __APPLE__
-    for (auto& r : reqs) drop_file_cache(fd_, r.offset, r.size);
+    for (auto& r : reqs) files_.drop_cache(r.offset, r.size);
 #endif
     return total;
 }
@@ -81,7 +118,7 @@ void IOPool::worker(int) {
         if (stop_) return;
         const ReadReq& r = (*batch_)[next_++];
         lk.unlock();
-        bool ok = pread_full(fd_, r.dst, r.size, r.offset);
+        bool ok = files_.pread(r.dst, r.size, r.offset);
         QE_CHECK(ok, "read failed at offset %llu", (unsigned long long)r.offset);
         lk.lock();
         if (++done_ == batch_->size()) cv_done_.notify_one();

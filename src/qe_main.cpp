@@ -286,7 +286,7 @@ static int cmd_expert_bench(int argc, char** argv) {
                 human_bytes((double)m.active_expert_bytes_per_token()).c_str(), cached ? "page cache ON" : "F_NOCACHE");
     bool first = true;
     for (int nt : thr) {
-        IOPool pool(f.path, nt, !cached);
+        IOPool pool(f.shard_paths(), nt, !cached);
         std::vector<double> layer_ms;
         uint64_t bytes = 0;
         double t0 = now_sec();
@@ -321,7 +321,7 @@ static int cmd_expert_bench(int argc, char** argv) {
     // full sweep with large reads, max thread count
     {
         int nt = *std::max_element(thr.begin(), thr.end());
-        IOPool pool(f.path, nt, !cached);
+        IOPool pool(f.shard_paths(), nt, !cached);
         const uint64_t chunk = 8ull << 20;
         void* big = nullptr;
         QE_CHECK(posix_memalign(&big, 16384, (size_t)(chunk * nt)) == 0, "alloc");

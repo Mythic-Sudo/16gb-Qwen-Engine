@@ -39,7 +39,8 @@ struct GTensor {
     int64_t ne[4] = {1, 1, 1, 1};
     uint32_t type = 0;        // ggml type id
     uint64_t offset = 0;      // relative to data section start
-    uint64_t file_offset = 0; // absolute
+    uint64_t file_offset = 0; // absolute, in the offset space of all shards back to back
+    uint32_t shard = 0;       // which split file holds it
     uint64_t nbytes = 0;
     int64_t nelements() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
     int64_t nrows() const { return ne[1] * ne[2] * ne[3]; }
@@ -68,12 +69,18 @@ public:
     int64_t arch_int(const std::string& suffix, int64_t def) const;
 
     // whole-file read-only mapping (lazy; pages fault in on touch)
-    const uint8_t* map();
     const uint8_t* tensor_data(const GTensor& t);
-    int fd = -1;
+    int fd = -1;  // first shard
+
+    // GGUF split files ("-00001-of-00003.gguf"): every shard is opened and its tensors added.
+    // file_size and file_offset count all shards back to back, so one offset names any byte.
+    struct Shard { std::string path; int fd = -1; uint64_t size = 0, base = 0; void* mapped = nullptr; };
+    std::vector<Shard> shards;
+    std::vector<std::string> shard_paths() const;
 
 private:
-    void* mapped_ = nullptr;
+    bool parse(size_t shard, std::string* err);
+    const uint8_t* map_shard(size_t i);
 };
 
 }  // namespace qe

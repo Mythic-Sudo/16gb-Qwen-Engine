@@ -82,8 +82,8 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
         QE_CHECK(nslots >= 2 * cfg_.n_expert_used, "expert cache too small");
         static std::vector<uint8_t> mem;  // one engine per process
         mem.assign((size_t)nslots * slot, 0);
-        int fd = open_for_streaming(path, true);
-        ecache_.reset(new ExpertCache(fd, parts, mem.data(), nslots, slot, 8, CachePolicy::LRFU, 0.02));
+        QE_CHECK(files_.open(file_.shard_paths(), true), "cannot open %s for expert streaming", path.c_str());
+        ecache_.reset(new ExpertCache(&files_, parts, mem.data(), nslots, slot, 8, CachePolicy::LRFU, 0.02));
         std::fprintf(stderr, "expert cache: %d slots of %.2f MB (%.2f GB)\n", nslots, slot / 1e6, nslots * slot / 1e9);
     }
     return true;

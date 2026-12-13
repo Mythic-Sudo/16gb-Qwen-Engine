@@ -2,6 +2,7 @@
 // from the model file with page-cache bypass, prefetch hints. The policy part is separate so the
 // offline simulator (tools/cache_sim) runs exactly the same replacement code. Original code.
 #pragma once
+#include "io_pool.h"
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -60,7 +61,7 @@ class ExpertCache {
 public:
     // parts[layer][expert] = the slices to load (gate, up, down...) laid back to back in a slot.
     // base: nslots * slot_bytes of caller-owned memory (a Metal buffer on the GPU path).
-    ExpertCache(int fd, std::vector<std::vector<std::vector<ExpertPart>>> parts, uint8_t* base, int nslots,
+    ExpertCache(const FileSet* files, std::vector<std::vector<std::vector<ExpertPart>>> parts, uint8_t* base, int nslots,
                 uint64_t slot_bytes, int io_threads, CachePolicy::Kind kind, double lambda);
     ~ExpertCache();
     // Blocks until (layer, expert) is resident; pins it. hit: was it already there (or loading)?
@@ -79,7 +80,7 @@ private:
     enum St : uint8_t { EMPTY, LOADING, READY };
     void io_loop();
     int start_load(uint64_t k, bool is_prefetch);  // m_ held; returns slot or -1
-    int fd_;
+    const FileSet* files_;
     std::vector<std::vector<std::vector<ExpertPart>>> parts_;
     std::vector<std::vector<uint64_t>> part_off_;
     uint8_t* base_;

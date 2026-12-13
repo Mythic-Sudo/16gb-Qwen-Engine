@@ -84,9 +84,9 @@ int CachePolicy::place_if_below(uint64_t k, double min_rank) {
 
 int CachePolicy::place(uint64_t k) { return place_if_below(k, 1e300); }
 
-ExpertCache::ExpertCache(int fd, std::vector<std::vector<std::vector<ExpertPart>>> parts, uint8_t* base, int nslots,
+ExpertCache::ExpertCache(const FileSet* files, std::vector<std::vector<std::vector<ExpertPart>>> parts, uint8_t* base, int nslots,
                          uint64_t slot_bytes, int io_threads, CachePolicy::Kind kind, double lambda)
-    : fd_(fd), parts_(std::move(parts)), base_(base), slot_bytes_(slot_bytes) {
+    : files_(files), parts_(std::move(parts)), base_(base), slot_bytes_(slot_bytes) {
     pol_.init(nslots, kind, lambda);
     st_.assign(nslots, EMPTY);
     was_prefetch_.assign(nslots, 0);
@@ -127,7 +127,7 @@ void ExpertCache::io_loop() {
         uint64_t n = 0;
         const auto& ps = parts_[layer][e];
         for (size_t i = 0; i < ps.size(); ++i) {
-            QE_CHECK(pread_full(fd_, dst + part_off_[layer][i], ps[i].bytes, ps[i].file_off), "expert read failed");
+            QE_CHECK(files_->pread(dst + part_off_[layer][i], ps[i].bytes, ps[i].file_off), "expert read failed");
             n += ps[i].bytes;
         }
         {

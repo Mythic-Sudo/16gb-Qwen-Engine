@@ -250,14 +250,25 @@ def main():
         kv, T, W = build(np, quants, rng, variant)
         path = os.path.join(tmp, "toy_%s.gguf" % variant)
         write_gguf(path, kv, T)
+        # the same model as three GGUF split files (tensors spread over the shards)
+        nsp = 3
+        split_paths = [os.path.join(tmp, "toy_%s-%05d-of-%05d.gguf" % (variant, i + 1, nsp)) for i in range(nsp)]
+        for i in range(nsp):
+            part = T[i::nsp]
+            skv = dict(kv) if i == 0 else {}
+            skv["split.no"] = i
+            skv["split.count"] = nsp
+            skv["split.tensors.count"] = len(T)
+            write_gguf(split_paths[i], skv, part)
         prompt = [int(t) for t in rng.integers(0, 256, 23)]
         n = 12
-        for kv_q8, extra in ((False, []), (True, []), (True, ["--expert-cache-gb", "0.0001"]),
-                             (True, ["--expert-cache-gb", "0.0001", "--no-prefetch"])):
+        for kv_q8, extra, split in ((False, [], False), (True, [], False), (True, ["--expert-cache-gb", "0.0001"], False),
+                                    (True, ["--expert-cache-gb", "0.0001", "--no-prefetch"], False),
+                                    (True, ["--expert-cache-gb", "0.0001"], True)):
             lp = os.path.join(tmp, "logits.f32")
             # follow-ups: (a) continue past the generation, (b) diverge right after the prompt,
             # (c) diverge inside the prompt (no checkpoint fits: full recompute)
-            cmd = [QE, "run", path, "--ids", ",".join(map(str, prompt)), "-n", str(n), "--threads", "3", "--logits", lp]
+            cmd = [QE, "run", split_paths[0] if split else path, "--ids", ",".join(map(str, prompt)), "-n", str(n), "--threads", "3", "--logits", lp]
             if not kv_q8:
                 cmd.append("--f32-kv")
             cmd += extra + os.environ.get("QE_RUN_ARGS", "").split()
@@ -294,7 +305,7 @@ def main():
             want_reuse = [len(prompt) + len(out1) - 1, len(prompt) - 1, 0]
             ok_reuse = reused == want_reuse
             print("test_cpu_model: %-5s kv=%s %-24s logits rel err %.2e (tol %.0e), greedy mismatches %d, reused %s (want %s) %s"
-                  % (variant, "q8 " if kv_q8 else "f32", " ".join(extra[::-1][-2:][::-1]) + (" no-prefetch" if "--no-prefetch" in extra else ""), worst, tol, argmax_bad, reused, want_reuse,
+                  % (variant, "q8 " if kv_q8 else "f32", " ".join(extra[::-1][-2:][::-1]) + (" no-prefetch" if "--no-prefetch" in extra else "") + (" 3 split files" if split else ""), worst, tol, argmax_bad, reused, want_reuse,
                      "OK" if ok and ok_reuse else "FAIL"))
             fails += not (ok and ok_reuse)
     return 1 if fails else 0

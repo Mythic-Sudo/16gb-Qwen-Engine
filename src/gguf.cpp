@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cstdio>
 #include <sstream>
 
 namespace qe {
@@ -162,58 +163,111 @@ std::string GValue::to_display(size_t max_items) const {
     return o.str();
 }
 
+// "name-00001-of-00003.gguf" -> the path of shard i (0-based); empty if the name has no such suffix
+static std::string split_path(const std::string& p, int i, int n) {
+    size_t at = p.rfind("-of-");
+    if (at == std::string::npos || at < 6 || p[at - 6] != '-') return {};
+    char num[16], cnt[16];
+    std::snprintf(num, sizeof num, "%05d", i + 1);
+    std::snprintf(cnt, sizeof cnt, "%05d", n);
+    if (p.compare(at + 4, 5, cnt) != 0) return {};
+    std::string q = p;
+    q.replace(at - 5, 5, num);
+    return q;
+}
+
 bool GGUFFile::open(const std::string& p, std::string* err) {
     path = p;
-    fd = ::open(p.c_str(), O_RDONLY);
-    if (fd < 0) { *err = "cannot open " + p; return false; }
+    shards.assign(1, Shard{});
+    shards[0].path = p;
+    if (!parse(0, err)) return false;
+    fd = shards[0].fd;
+    const int64_t n_split = get_int("split.count", 1);
+    if (n_split > 1) {
+        if (get_int("split.no", 0) != 0) { *err = "open the first split file (-00001-of-...), not " + p; return false; }
+        for (int i = 1; i < n_split; ++i) {
+            std::string sp = split_path(p, i, (int)n_split);
+            if (sp.empty()) { *err = "split model but the file name has no -00001-of-NNNNN suffix: " + p; return false; }
+            shards.push_back(Shard{});
+            shards.back().path = sp;
+            shards.back().base = file_size;
+            if (!parse((size_t)i, err)) return false;
+        }
+    }
+    return true;
+}
+
+bool GGUFFile::parse(size_t si, std::string* err) {
+    Shard& sh = shards[si];
+    sh.fd = ::open(sh.path.c_str(), O_RDONLY);
+    if (sh.fd < 0) { *err = "cannot open " + sh.path; return false; }
     struct stat st;
-    fstat(fd, &st);
-    file_size = (uint64_t)st.st_size;
-    Reader r(fd);
+    fstat(sh.fd, &st);
+    sh.size = (uint64_t)st.st_size;
+    Reader r(sh.fd);
     uint32_t magic = r.get<uint32_t>();
-    if (magic != 0x46554747u) { *err = "not a GGUF file (bad magic)"; return false; }
-    version = r.get<uint32_t>();
-    if (version < 2 || version > 3) { *err = "unsupported GGUF version " + std::to_string(version); return false; }
+    if (magic != 0x46554747u) { *err = "not a GGUF file (bad magic): " + sh.path; return false; }
+    uint32_t ver = r.get<uint32_t>();
+    if (ver < 2 || ver > 3) { *err = "unsupported GGUF version " + std::to_string(ver); return false; }
+    if (si == 0) version = ver;
     uint64_t n_tensors = r.get<uint64_t>();
     uint64_t n_kv = r.get<uint64_t>();
     if (r.err || n_tensors > 10000000 || n_kv > 10000000) { *err = "corrupt header counts"; return false; }
+    uint64_t align = alignment;
     for (uint64_t k = 0; k < n_kv; ++k) {
         std::string key = r.str();
         GVType t = (GVType)r.get<uint32_t>();
         GValue v;
         if (!read_value(r, t, v)) { *err = "bad metadata value for key " + key; return false; }
-        kv_index[key] = kv.size();
-        kv.emplace_back(key, std::move(v));
+        if (key == "general.alignment") align = (uint64_t)v.as_int();
+        if (si == 0) {
+            kv_index[key] = kv.size();
+            kv.emplace_back(key, std::move(v));
+        }
     }
-    if (const GValue* a = get("general.alignment")) alignment = (uint64_t)a->as_int();
-    if (alignment == 0 || (alignment & (alignment - 1))) { *err = "bad alignment"; return false; }
-    tensors.resize((size_t)n_tensors);
+    if (si == 0) alignment = align;
+    if (align == 0 || (align & (align - 1))) { *err = "bad alignment"; return false; }
+    const size_t first = tensors.size();
+    tensors.resize(first + (size_t)n_tensors);
     for (uint64_t k = 0; k < n_tensors; ++k) {
-        GTensor& t = tensors[(size_t)k];
+        GTensor& t = tensors[first + (size_t)k];
         t.name = r.str();
         t.n_dims = r.get<uint32_t>();
         if (t.n_dims > 4) { *err = "tensor with >4 dims: " + t.name; return false; }
         for (uint32_t d = 0; d < t.n_dims; ++d) t.ne[d] = (int64_t)r.get<uint64_t>();
         t.type = r.get<uint32_t>();
         t.offset = r.get<uint64_t>();
+        t.shard = (uint32_t)si;
         if (r.err) { *err = "truncated tensor table"; return false; }
         const QTraits& q = qtraits(t.type);
         if (q.block == 0) { *err = "unknown tensor type " + std::to_string(t.type) + " for " + t.name; return false; }
         if (t.ne[0] % q.block) { *err = "row not multiple of block: " + t.name; return false; }
         t.nbytes = qrow_bytes(t.type, t.ne[0]) * (uint64_t)t.nrows();
-        tensor_index[t.name] = (size_t)k;
+        if (tensor_index.count(t.name)) { *err = "duplicate tensor " + t.name; return false; }
+        tensor_index[t.name] = first + (size_t)k;
     }
-    data_offset = align_up(r.pos, alignment);
-    for (GTensor& t : tensors) {
-        t.file_offset = data_offset + t.offset;
-        if (t.file_offset + t.nbytes > file_size) { *err = "tensor extends past EOF: " + t.name; return false; }
+    const uint64_t doff = align_up(r.pos, align);
+    if (si == 0) data_offset = doff;
+    for (size_t k = first; k < tensors.size(); ++k) {
+        GTensor& t = tensors[k];
+        if (doff + t.offset + t.nbytes > sh.size) { *err = "tensor extends past end of file: " + t.name; return false; }
+        t.file_offset = sh.base + doff + t.offset;
     }
+    file_size = sh.base + sh.size;
     return true;
 }
 
+std::vector<std::string> GGUFFile::shard_paths() const {
+    std::vector<std::string> v;
+    for (auto& s : shards) v.push_back(s.path);
+    return v;
+}
+
 GGUFFile::~GGUFFile() {
-    if (mapped_) munmap(mapped_, (size_t)file_size);
-    if (fd >= 0) ::close(fd);
+    for (auto& sh : shards) {
+        if (sh.mapped) munmap(sh.mapped, (size_t)sh.size);
+        if (sh.fd >= 0) ::close(sh.fd);
+    }
 }
 
 const GValue* GGUFFile::get(const std::string& key) const {
@@ -238,14 +292,17 @@ int64_t GGUFFile::arch_int(const std::string& suffix, int64_t def) const {
     return get_int(arch() + "." + suffix, def);
 }
 
-const uint8_t* GGUFFile::map() {
-    if (!mapped_) {
-        void* p = mmap(nullptr, (size_t)file_size, PROT_READ, MAP_SHARED, fd, 0);
-        QE_CHECK(p != MAP_FAILED, "mmap failed for %s", path.c_str());
-        mapped_ = p;
+const uint8_t* GGUFFile::map_shard(size_t i) {
+    Shard& sh = shards[i];
+    if (!sh.mapped) {
+        void* p = mmap(nullptr, (size_t)sh.size, PROT_READ, MAP_SHARED, sh.fd, 0);
+        QE_CHECK(p != MAP_FAILED, "mmap failed for %s", sh.path.c_str());
+        sh.mapped = p;
     }
-    return (const uint8_t*)mapped_;
+    return (const uint8_t*)sh.mapped;
 }
-const uint8_t* GGUFFile::tensor_data(const GTensor& t) { return map() + t.file_offset; }
+const uint8_t* GGUFFile::tensor_data(const GTensor& t) {
+    return map_shard(t.shard) + (t.file_offset - shards[t.shard].base);
+}
 
 }  // namespace qe

@@ -14,7 +14,7 @@ struct Res { std::string name; int qd; uint64_t size; double gbs, iops, ms_per_o
 
 static Res run(const std::string& path, const char* name, bool nocache, bool sequential, uint64_t bsize, int qd,
                double seconds, uint64_t region_off, uint64_t region_len, uint64_t seed) {
-    IOPool pool(path, qd, nocache);
+    IOPool pool(std::vector<std::string>{path}, qd, nocache);
     size_t buflen = (size_t)(bsize * (uint64_t)qd);
     void* buf = nullptr;
     QE_CHECK(posix_memalign(&buf, 16384, buflen) == 0, "alloc");
