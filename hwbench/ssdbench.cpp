@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         all.push_back(r);
     };
+    QE_CHECK(fsz >= (64ull << 20), "file too small for the SSD benchmark (%llu bytes, need >= 64 MiB)", (unsigned long long)fsz);
     uint64_t region = fsz - (fsz % (16ull << 20));
     // 1) sequential, page cache bypassed
     for (int qd : {1, 4, 8, 16}) pr(run(path, "seq_nocache", true, true, 8ull << 20, qd, secs, 0, region, 1));

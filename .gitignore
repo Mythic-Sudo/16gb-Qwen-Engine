@@ -1,4 +1,4 @@
 build/
-results/*.json
+results/
 __pycache__/
 *.pyc

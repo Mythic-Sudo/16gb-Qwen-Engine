@@ -1,0 +1,130 @@
+# LIMITS
+
+Every number in this file is an ESTIMATE computed before the engine ran on the Mac. Nothing here is
+a measurement. Round 1's run (`./run_round1.sh`) dumps the real GGUF header and measures the M6, and
+`tools/limits.py` then recomputes all of this from facts. Those recomputed files land in
+`results/round1_*/model*/limits.md` and replace the tables below in round 2.
+
+## Method
+
+Decode reads, for every token: all dense weights (attention, router, shared expert, norms), the
+LM head, the KV cache of the full-attention layers up to the current position, the recurrent
+state of the linear-attention layers, and the 8 routed experts of each of the 40 layers. The time
+per token is bounded below by bytes read divided by bandwidth: GPU memory bandwidth for anything
+resident, SSD bandwidth for expert misses. SSD reads overlap with GPU work, so the bound is
+roughly max(GPU time, SSD time) plus a small non-overlapped share. Kernel launch and sync costs
+are added per layer.
+
+`tools/limits.py` implements this. Inputs: the GGUF dump (or the assumed architecture below), the
+hardware JSON files from round 1, the RAM budget (10 GB), context (15k) and KV bits (8).
+
+## Assumptions used until the dump arrives
+
+- Architecture is Qwen3.5-35B-A3B-like: 40 layers, hidden 2048, 256 experts with top-8, expert
+  FFN 512, one shared expert of 512, vocabulary 248k, one full-attention layer in four
+  (16 query heads, 2 KV heads, head dim 256), the rest gated delta-net linear attention.
+  Hyper-connections and PLE rows are not counted yet; the dump shows their real size.
+- This layout gives 34.6B parameters total and 2.9B active per token, which matches "35B-A3B".
+- M6 hardware: GPU read bandwidth 150 GB/s (85% reachable), SSD 3.0 GB/s for 1 MiB random reads
+  and 3.5 GB/s sequential (a 256 GB internal SSD is slower than larger ones), 2 us per kernel
+  dispatch, about 3 GB for macOS and apps.
+- The IQ3_XXS file is described as 15.5 GB; the assumed layout prices it at 13.8 GB, so about
+  1.7 GB is in tensors the assumption does not know about (likely PLE rows and the mixed
+  higher-bit tensors). The dump settles this.
+
+## IQ4_XS build (the target quality)
+
+No IQ4_XS file has been dumped yet. The estimate re-prices the same parameters with experts at
+IQ4_XS (4.25 bits per weight), other matrices at the higher of their current bits and 4.25, and
+the LM head at Q6_K, which is the usual recipe for an IQ4_XS GGUF. If the user's IQ4_XS file
+uses a different recipe, run `./run_round1.sh` on it and the real numbers replace these.
+
+#### IQ4_XS (ASSUMED (no dump yet): Qwen3.5-35B-A3B-like layout)
+
+- File size estimate: 18.6 GB (experts 17.1, dense 0.76, LM head 0.42)
+- One expert in one layer (gate+up+down): 1.67 MB; active experts per token: 535 MB
+- Read every token besides experts (dense, head, KV at 15000 ctx, recurrent state): 1393 MB
+- Under a 10 GB budget: resident 2.51 GB, expert cache 7.49 GB = 44% of experts; OS page cache may hold ~3.0 GB more
+- GPU time per token with every expert hit: 16.1 ms, ceiling 62 t/s
+- Cold prefill must stream all experts once: 4.9 s at 3.5 GB/s sequential
+
+| expert hit rate | SSD MB/token | SSD ms | decode bound t/s | SSD GB/s needed for 30 t/s |
+|---|---|---|---|---|
+| 0.60 | 214 | 71.3 | 13.6 | 6.42 |
+| 0.70 | 160 | 53.5 | 17.9 | 4.81 |
+| 0.80 | 107 | 35.7 | 26.3 | 3.21 |
+| 0.90 | 53 | 17.8 | 49.4 | 1.60 |
+| 0.95 | 27 | 8.9 | 62.2 | 0.80 |
+| 1.00 | 0 | 0.0 | 62.2 | 0.00 |
+
+## IQ3_XXS build (the current GSQ-RCO file)
+
+#### AS_IS (ASSUMED (no dump yet): Qwen3.5-35B-A3B-like layout)
+
+- File size estimate: 13.8 GB (experts 12.3, dense 0.76, LM head 0.42)
+- One expert in one layer (gate+up+down): 1.20 MB; active experts per token: 385 MB
+- Read every token besides experts (dense, head, KV at 15000 ctx, recurrent state): 1393 MB
+- Under a 10 GB budget: resident 2.51 GB, expert cache 7.49 GB = 61% of experts; OS page cache may hold ~3.0 GB more
+- GPU time per token with every expert hit: 14.9 ms, ceiling 67 t/s
+- Cold prefill must stream all experts once: 3.5 s at 3.5 GB/s sequential
+
+| expert hit rate | SSD MB/token | SSD ms | decode bound t/s | SSD GB/s needed for 30 t/s |
+|---|---|---|---|---|
+| 0.60 | 154 | 51.4 | 18.7 | 4.62 |
+| 0.70 | 116 | 38.5 | 24.5 | 3.47 |
+| 0.80 | 77 | 25.7 | 35.8 | 2.31 |
+| 0.90 | 39 | 12.8 | 66.3 | 1.16 |
+| 0.95 | 19 | 6.4 | 67.1 | 0.58 |
+| 1.00 | 0 | 0.0 | 67.1 | 0.00 |
+
+## What the tables mean for the goals
+
+- The all-resident decode ceiling is about 60 to 67 t/s for both builds, so GPU bandwidth is not
+  what stands between the engine and 30 t/s. The expert hit rate and the SSD are.
+- For IQ4_XS, 30 t/s needs a hit rate of about 0.82 or better at 3 GB/s, or a faster SSD read
+  path. The 10 GB budget holds about 44% of the IQ4_XS experts in our own cache (61% for
+  IQ3_XXS). The OS page cache, which does not count toward RSS, can hold roughly 3 GB more, so the
+  effective cache is about 60% of IQ4_XS experts.
+- Whether 60% of the experts gives an 82% hit rate depends on how skewed routing is over a real
+  conversation. Round 1's `expert-bench` uses uniform random routing, which is the worst case;
+  round 2 logs real routing from the model and measures the hit rate per cache size.
+- Levers if the hit rate falls short, in order of expected value: (1) lossless speculative
+  decoding with the n-gram table in the second GGUF shard and prompt lookup, which verifies
+  several tokens per pass over the dense weights and reuses expert loads across them; (2)
+  prefetching the next layer's experts from the current hidden state, which hides SSD latency
+  but does not reduce bytes; (3) placing experts in the cache by measured frequency.
+- Decode with the IQ3_XXS file should clear 30 t/s at a hit rate of about 0.75, which the
+  larger cache share makes likely.
+
+## Prefill (cold 15k tokens)
+
+- Compute: about 4.7 GFLOP per token for dense plus active experts (the LM head runs only for
+  the last token), plus about 18 TFLOP total for causal attention over 15k tokens in 10
+  full-attention layers. Total about 89 TFLOP.
+- At an assumed 4 TFLOPS reached by dequantize-then-simdgroup-matrix kernels, that is about 22 s,
+  or about 680 t/s. If the M6 GPU's matrix hardware (Metal tensor operations) is usable, the rate
+  could be 2x to 3x higher. Round 2 measures the matrix throughput directly.
+- I/O: a 15k-token prompt touches nearly every expert, so prefill processes layer by layer and
+  streams each layer's experts once (17 GB for IQ4_XS, about 5 s at 3.5 GB/s), overlapped with
+  compute. I/O is not the bound.
+- Warm TTFT: with the shared prefix kept in the KV cache and the recurrent state checkpointed
+  at the end of the prefix, only the new suffix is computed. A 200-token suffix is expected to
+  take well under 1 s.
+
+## Memory (10 GB peak RSS)
+
+- Resident: dense weights 0.76 GB, LM head 0.42 GB, KV cache at 8 bits for 64k context
+  1.3 GB (only 10 layers have a KV cache), recurrent state 63 MB, workspace 0.6 GB. Total about
+  2.5 GB before the expert cache.
+- Expert cache: the rest of the budget, about 7.5 GB, as fixed slots in one Metal buffer so the
+  GPU addresses experts by slot offset (the GEMV kernels already take per-matrix offsets).
+- The token embedding table is not loaded; one row per token is read from the file.
+
+## Sync points per decode token (to measure in round 2)
+
+- Router top-k must reach the CPU only when an expert misses the cache. Plan: the GPU looks up
+  each selected expert in a slot table; on all hits it proceeds without the CPU. On a miss it
+  signals the CPU through a shared event, the CPU reads the expert from SSD into a free slot,
+  and signals back. Round 1's `metalbench` measures that ping-pong latency.
+- One command buffer per token, with layers encoded ahead. The sampled token is the only
+  required readback when nothing misses.
