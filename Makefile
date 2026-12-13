@@ -1,0 +1,67 @@
+# qe build. macOS: full build incl. Metal tools. Linux: portable parts only (compile checks/tests).
+UNAME := $(shell uname -s)
+CXX ?= clang++
+CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -g
+ifeq ($(UNAME),Darwin)
+  CXXFLAGS += -mcpu=native
+  OBJCXXFLAGS = $(CXXFLAGS) -fobjc-arc
+  FRAMEWORKS = -framework Metal -framework Foundation
+else
+  CXXFLAGS += -march=native
+endif
+LDFLAGS += -lpthread
+
+CORE = src/gguf.cpp src/quant.cpp src/model_info.cpp src/io_pool.cpp
+CORE_OBJ = $(CORE:src/%.cpp=build/%.o)
+SERVER_SRC = src/json.cpp src/http.cpp src/chat.cpp
+SERVER_OBJ = $(SERVER_SRC:src/%.cpp=build/%.o)
+
+PORTABLE = build/qe build/qe-server build/ssdbench build/cpubw build/test_quant
+MAC_ONLY = build/metalbench build/qe-gpu
+
+ifeq ($(UNAME),Darwin)
+all: $(PORTABLE) $(MAC_ONLY)
+else
+all: $(PORTABLE)
+endif
+
+build:
+	mkdir -p build
+
+build/%.o: src/%.cpp src/*.h | build
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+build/qe: build/qe_main.o $(CORE_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+build/qe-server: build/server_main.o $(SERVER_OBJ) $(CORE_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+build/test_quant: tests/test_quant.cpp $(CORE_OBJ)
+	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
+
+build/ssdbench: hwbench/ssdbench.cpp src/io_pool.cpp src/common.h | build
+	$(CXX) $(CXXFLAGS) -Isrc hwbench/ssdbench.cpp src/io_pool.cpp -o $@ $(LDFLAGS)
+
+build/cpubw: hwbench/cpubw.cpp | build
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+
+build/metalbench: hwbench/metalbench.mm | build
+	$(CXX) $(OBJCXXFLAGS) $< -o $@ $(FRAMEWORKS)
+
+build/qe-gpu: src/gpu_test.mm src/metal_kernels.inc $(CORE_OBJ) | build
+	$(CXX) $(OBJCXXFLAGS) -Isrc src/gpu_test.mm $(CORE_OBJ) -o $@ $(FRAMEWORKS) $(LDFLAGS)
+
+# Metal shader source is embedded as a string and compiled at runtime (no Metal toolchain needed)
+src/metal_kernels.inc: src/kernels.metal tools/embed.py
+	python3 tools/embed.py src/kernels.metal QE_METAL_SRC > $@
+
+check: all
+	./build/test_quant
+	python3 tests/test_gguf.py
+	bash tests/test_server.sh
+
+clean:
+	rm -rf build
+
+.PHONY: all check clean

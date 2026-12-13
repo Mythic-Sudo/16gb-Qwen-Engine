@@ -1,0 +1,356 @@
+// qe: command-line front end for inspection, tests and I/O benchmarks. Original code.
+#include "gguf.h"
+#include "io_pool.h"
+#include "model_info.h"
+#include "quant.h"
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <random>
+#include <set>
+#include <vector>
+
+using namespace qe;
+
+static void usage() {
+    std::fprintf(stderr,
+        "usage: qe <command> [args]\n"
+        "  info <model.gguf> [--all-kv]        metadata, tensor families, expert layout\n"
+        "  tensors <model.gguf>                every tensor: name type shape offset bytes\n"
+        "  plan <model.gguf> [--budget-gb 10] [--ctx 65536] [--kv-bits 8]\n"
+        "                                      memory budget split (estimates from header)\n"
+        "  dequant <model.gguf> <tensor> [row] [nrows]   f32 rows to stdout (binary)\n"
+        "  check-tensors <model.gguf>          dequantize sample rows of every tensor, report NaN/Inf\n"
+        "  expert-bench <model.gguf> [--tokens 48] [--threads 1,4,8,16,32] [--cache] [--json f]\n"
+        "                                      random top-k expert reads, + full expert sweep\n");
+}
+
+static std::string arg_after(int argc, char** argv, const char* flag, const char* def) {
+    for (int i = 0; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], flag) == 0) return argv[i + 1];
+    return def;
+}
+static bool has_flag(int argc, char** argv, const char* flag) {
+    for (int i = 0; i < argc; ++i)
+        if (std::strcmp(argv[i], flag) == 0) return true;
+    return false;
+}
+
+static bool open_model(const char* path, GGUFFile& f, ModelLayout& m) {
+    std::string err;
+    if (!f.open(path, &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return false; }
+    if (!m.analyze(f, &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return false; }
+    return true;
+}
+
+static std::string shape_str(const GTensor& t) {
+    std::string s = "[";
+    for (uint32_t d = 0; d < t.n_dims; ++d) s += (d ? ", " : "") + std::to_string(t.ne[d]);
+    return s + "]";
+}
+
+static int cmd_info(int argc, char** argv) {
+    GGUFFile f;
+    ModelLayout m;
+    if (!open_model(argv[2], f, m)) return 1;
+    bool all = has_flag(argc, argv, "--all-kv");
+    std::printf("file: %s\nsize: %s  gguf v%u  tensors %zu  kv %zu  alignment %llu  data_offset %llu\n",
+                f.path.c_str(), human_bytes((double)f.file_size).c_str(), f.version, f.tensors.size(),
+                f.kv.size(), (unsigned long long)f.alignment, (unsigned long long)f.data_offset);
+    std::printf("\n== metadata ==\n");
+    for (auto& kv : f.kv) {
+        bool big = kv.second.type == GVType::ARRAY && kv.second.arr_n > 64;
+        if (big && !all) {
+            std::printf("%s = [array of %llu]\n", kv.first.c_str(), (unsigned long long)kv.second.arr_n);
+            continue;
+        }
+        std::printf("%s = %s\n", kv.first.c_str(), kv.second.to_display(all ? 1u << 30 : 64).c_str());
+    }
+    // tensor families
+    struct Fam { int count = 0; uint64_t bytes = 0; std::set<std::string> types, shapes; };
+    std::map<std::string, Fam> fams;
+    std::map<uint32_t, uint64_t> by_type;
+    for (auto& t : f.tensors) {
+        Fam& fa = fams[family_of(t.name)];
+        fa.count++;
+        fa.bytes += t.nbytes;
+        fa.types.insert(qname(t.type));
+        fa.shapes.insert(shape_str(t));
+        by_type[t.type] += t.nbytes;
+    }
+    std::printf("\n== tensor families (layer number -> *) ==\n");
+    for (auto& kv : fams) {
+        std::string ty, sh;
+        for (auto& x : kv.second.types) ty += (ty.empty() ? "" : "|") + x;
+        int k = 0;
+        for (auto& x : kv.second.shapes) { if (k++ < 3) sh += (sh.empty() ? "" : " ") + x; }
+        if (kv.second.shapes.size() > 3) sh += " ...";
+        std::printf("%-44s n=%-3d %-22s %-12s %s\n", kv.first.c_str(), kv.second.count, ty.c_str(),
+                    human_bytes((double)kv.second.bytes).c_str(), sh.c_str());
+    }
+    std::printf("\n== bytes by type ==\n");
+    for (auto& kv : by_type)
+        std::printf("%-10s %s  (%.4f bpw)\n", qname(kv.first), human_bytes((double)kv.second).c_str(), qbpw(kv.first));
+    std::printf("\n== layout ==\narch %s  layers %lld  experts %lld (top-%lld)  n_embd %lld  vocab %lld  ctx_train %lld\n",
+                m.arch.c_str(), (long long)m.n_layer, (long long)m.n_expert, (long long)m.n_expert_used,
+                (long long)m.n_embd, (long long)m.n_vocab, (long long)m.n_ctx_train);
+    std::printf("routed-expert bytes  %s in %zu MoE layers\n", human_bytes((double)m.expert_total).c_str(), m.moe.size());
+    std::printf("resident bytes       %s (of which lookup tables %s)\n", human_bytes((double)m.resident_total).c_str(),
+                human_bytes((double)m.token_embd_bytes).c_str());
+    if (!m.moe.empty()) {
+        uint64_t mn = UINT64_MAX, mx = 0;
+        for (auto& l : m.moe) { mn = std::min(mn, l.expert_bytes()); mx = std::max(mx, l.expert_bytes()); }
+        std::printf("one expert (all its tensors in one layer): %s .. %s\n", human_bytes((double)mn).c_str(),
+                    human_bytes((double)mx).c_str());
+        std::printf("active expert bytes per token (top-k x layers): %s\n",
+                    human_bytes((double)m.active_expert_bytes_per_token()).c_str());
+        std::printf("resident bytes streamed per token (excl. lookup tables): %s\n",
+                    human_bytes((double)m.resident_streamed_per_token()).c_str());
+        auto& l0 = m.moe.front();
+        std::printf("expert tensors in layer %d:\n", l0.layer);
+        for (auto& e : l0.tensors)
+            std::printf("  %-36s %-8s %s slice %s\n", e.t->name.c_str(), qname(e.t->type), shape_str(*e.t).c_str(),
+                        human_bytes((double)e.slice_bytes).c_str());
+    }
+    return 0;
+}
+
+static int cmd_tensors(int, char** argv) {
+    GGUFFile f;
+    ModelLayout m;
+    if (!open_model(argv[2], f, m)) return 1;
+    std::printf("# name\ttype\tshape\tfile_offset\tbytes\n");
+    for (auto& t : f.tensors)
+        std::printf("%s\t%s\t%s\t%llu\t%llu\n", t.name.c_str(), qname(t.type), shape_str(t).c_str(),
+                    (unsigned long long)t.file_offset, (unsigned long long)t.nbytes);
+    return 0;
+}
+
+// KV cache and recurrent-state sizes are read from metadata when the keys exist. Keys not found
+// are reported, never guessed.
+static int cmd_plan(int argc, char** argv) {
+    GGUFFile f;
+    ModelLayout m;
+    if (!open_model(argv[2], f, m)) return 1;
+    double budget = std::atof(arg_after(argc, argv, "--budget-gb", "10").c_str()) * 1e9;
+    int64_t ctx = std::atoll(arg_after(argc, argv, "--ctx", "65536").c_str());
+    int kv_bits = std::atoi(arg_after(argc, argv, "--kv-bits", "8").c_str());
+    int64_t n_head_kv = f.arch_int("attention.head_count_kv", 0);
+    int64_t key_len = f.arch_int("attention.key_length", 0);
+    int64_t val_len = f.arch_int("attention.value_length", key_len);
+    // full-attention layers: layers that own a K projection tensor
+    int n_full = 0;
+    for (auto& t : f.tensors)
+        if (family_of(t.name) == "blk.*.attn_k.weight") n_full++;
+    double kv_bytes = (double)n_full * ctx * n_head_kv * (key_len + val_len) * kv_bits / 8.0;
+    // recurrent state: report ssm.* metadata verbatim; size computed only from known keys
+    std::printf("full-attention layers (blk.*.attn_k.weight present): %d\n", n_full);
+    std::printf("head_count_kv %lld key_length %lld value_length %lld\n", (long long)n_head_kv, (long long)key_len, (long long)val_len);
+    std::printf("ssm/linear-attention metadata:\n");
+    for (auto& kv : f.kv)
+        if (kv.first.find(".ssm.") != std::string::npos || kv.first.find("linear") != std::string::npos)
+            std::printf("  %s = %s\n", kv.first.c_str(), kv.second.to_display().c_str());
+    double resident = (double)m.resident_total;
+    double workspace = 0.35e9;  // activations, scratch, staging buffers (estimate)
+    double rest = budget - resident - kv_bytes - workspace;
+    std::printf("\nbudget                %8.2f GB\n", budget / 1e9);
+    std::printf("resident weights      %8.2f GB\n", resident / 1e9);
+    std::printf("KV cache %lldk @%d-bit  %8.2f GB\n", (long long)(ctx / 1024), kv_bits, kv_bytes / 1e9);
+    std::printf("workspace (estimate)  %8.2f GB\n", workspace / 1e9);
+    std::printf("left for expert cache %8.2f GB", rest / 1e9);
+    if (!m.moe.empty() && m.expert_total) {
+        double frac = rest / (double)m.expert_total;
+        std::printf("  = %.1f%% of all experts (%.0f expert-slots of avg %s)\n", 100 * frac,
+                    rest / ((double)m.expert_total / ((double)m.moe.size() * m.n_expert)),
+                    human_bytes((double)m.expert_total / ((double)m.moe.size() * m.n_expert)).c_str());
+    } else {
+        std::printf("\n");
+    }
+    return 0;
+}
+
+static int cmd_dequant(int argc, char** argv) {
+    if (argc < 4) { usage(); return 1; }
+    GGUFFile f;
+    std::string err;
+    if (!f.open(argv[2], &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+    const GTensor* t = f.tensor(argv[3]);
+    if (!t) { std::fprintf(stderr, "qe: no tensor %s\n", argv[3]); return 1; }
+    int64_t row = argc > 4 ? std::atoll(argv[4]) : 0;
+    int64_t nrows = argc > 5 ? std::atoll(argv[5]) : 1;
+    if (row < 0 || row + nrows > t->nrows()) { std::fprintf(stderr, "qe: row range out of bounds\n"); return 1; }
+    uint64_t rb = qrow_bytes(t->type, t->ne[0]);
+    const uint8_t* base = f.tensor_data(*t);
+    std::vector<float> out((size_t)t->ne[0]);
+    for (int64_t r = row; r < row + nrows; ++r) {
+        dequant_row(t->type, base + rb * (uint64_t)r, out.data(), t->ne[0]);
+        std::fwrite(out.data(), 4, out.size(), stdout);
+    }
+    return 0;
+}
+
+static int cmd_check_tensors(int, char** argv) {
+    GGUFFile f;
+    ModelLayout m;
+    if (!open_model(argv[2], f, m)) return 1;
+    int bad = 0, unsupported = 0;
+    std::vector<float> buf;
+    for (auto& t : f.tensors) {
+        if (!qtraits(t.type).dequant) {
+            std::printf("UNSUPPORTED %-44s %s\n", t.name.c_str(), qname(t.type));
+            unsupported++;
+            continue;
+        }
+        uint64_t rb = qrow_bytes(t.type, t.ne[0]);
+        const uint8_t* base = f.tensor_data(t);
+        int64_t nr = t.nrows();
+        int64_t picks[5] = {0, nr / 4, nr / 2, (3 * nr) / 4, nr - 1};
+        buf.resize((size_t)t.ne[0]);
+        long nan = 0;
+        double amax = 0, asum = 0;
+        long cnt = 0;
+        for (int64_t r : picks) {
+            dequant_row(t.type, base + rb * (uint64_t)r, buf.data(), t.ne[0]);
+            for (float v : buf) {
+                if (!std::isfinite(v)) { nan++; continue; }
+                amax = std::max(amax, (double)std::fabs(v));
+                asum += std::fabs(v);
+                cnt++;
+            }
+        }
+        bool flag = nan > 0 || amax > 1e4;
+        if (flag) bad++;
+        std::printf("%s %-44s %-8s mean|w| %.5f max|w| %.4f nonfinite %ld\n", flag ? "BAD " : "ok  ", t.name.c_str(),
+                    qname(t.type), cnt ? asum / cnt : 0.0, amax, nan);
+    }
+    std::printf("\nsummary: %zu tensors, %d suspicious, %d unsupported types\n", f.tensors.size(), bad, unsupported);
+    return (bad || unsupported) ? 2 : 0;
+}
+
+static std::vector<int> parse_list(const std::string& s) {
+    std::vector<int> v;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = s.find(',', i);
+        if (j == std::string::npos) j = s.size();
+        v.push_back(std::atoi(s.substr(i, j - i).c_str()));
+        i = j + 1;
+    }
+    return v;
+}
+
+static double pct(std::vector<double> v, double p) {
+    if (v.empty()) return 0;
+    std::sort(v.begin(), v.end());
+    size_t k = (size_t)std::min<double>(v.size() - 1, p * (v.size() - 1) + 0.5);
+    return v[k];
+}
+
+// Reads exactly what a decode step reads on a full cache miss: for every MoE layer, top-k random
+// distinct experts, every expert tensor slice of each. Then a sweep of all expert bytes in large
+// reads (what a layer-major prefill must stream once).
+static int cmd_expert_bench(int argc, char** argv) {
+    GGUFFile f;
+    ModelLayout m;
+    if (!open_model(argv[2], f, m)) return 1;
+    if (m.moe.empty()) { std::fprintf(stderr, "qe: no routed experts found\n"); return 1; }
+    int tokens = std::atoi(arg_after(argc, argv, "--tokens", "48").c_str());
+    std::vector<int> thr = parse_list(arg_after(argc, argv, "--threads", "1,4,8,16,32"));
+    bool cached = has_flag(argc, argv, "--cache");
+    std::string json_path = arg_after(argc, argv, "--json", "");
+    int k = (int)std::max<int64_t>(1, m.n_expert_used);
+    uint64_t max_exp = 0;
+    for (auto& l : m.moe) max_exp = std::max(max_exp, l.expert_bytes());
+    // destination buffers: one layer's worth of top-k experts, page aligned
+    size_t per_layer = (size_t)align_up(max_exp * (uint64_t)k + 65536 * k * 4, 16384);
+    void* dst = nullptr;
+    QE_CHECK(posix_memalign(&dst, 16384, per_layer) == 0, "alloc");
+    std::memset(dst, 0, per_layer);
+    std::mt19937_64 rng(1234);
+    std::string js = "{\"expert_bytes_per_token_miss\": " + std::to_string(m.active_expert_bytes_per_token()) +
+                     ", \"moe_layers\": " + std::to_string(m.moe.size()) + ", \"top_k\": " + std::to_string(k) +
+                     ", \"nocache\": " + (cached ? "false" : "true") + ", \"random\": [";
+    std::printf("expert-bench: %zu MoE layers, top-%d, %s per token on full miss, %s\n", m.moe.size(), k,
+                human_bytes((double)m.active_expert_bytes_per_token()).c_str(), cached ? "page cache ON" : "F_NOCACHE");
+    bool first = true;
+    for (int nt : thr) {
+        IOPool pool(f.path, nt, !cached);
+        std::vector<double> layer_ms;
+        uint64_t bytes = 0;
+        double t0 = now_sec();
+        for (int tok = 0; tok < tokens; ++tok) {
+            for (auto& l : m.moe) {
+                std::set<int> chosen;
+                while ((int)chosen.size() < k) chosen.insert((int)(rng() % (uint64_t)m.n_expert));
+                std::vector<ReadReq> reqs;
+                uint8_t* p = (uint8_t*)dst;
+                for (int e : chosen)
+                    for (auto& et : l.tensors) {
+                        reqs.push_back({et.t->file_offset + et.slice_bytes * (uint64_t)e, et.slice_bytes, p});
+                        p += align_up(et.slice_bytes, 16384);
+                    }
+                double a = now_sec();
+                bytes += pool.read_all(reqs);
+                layer_ms.push_back((now_sec() - a) * 1e3);
+            }
+        }
+        double dt = now_sec() - t0;
+        double gbs = bytes / dt / 1e9;
+        double tok_ms = dt * 1e3 / tokens;
+        std::printf("  threads %2d: %.2f GB/s  %.1f ms/token (all miss)  layer p50 %.2f ms  p99 %.2f ms\n", nt, gbs,
+                    tok_ms, pct(layer_ms, 0.5), pct(layer_ms, 0.99));
+        char b[256];
+        std::snprintf(b, sizeof b, "%s{\"threads\": %d, \"GBps\": %.4f, \"ms_per_token_all_miss\": %.3f, \"layer_p50_ms\": %.4f, \"layer_p99_ms\": %.4f}",
+                      first ? "" : ", ", nt, gbs, tok_ms, pct(layer_ms, 0.5), pct(layer_ms, 0.99));
+        js += b;
+        first = false;
+    }
+    js += "]";
+    // full sweep with large reads, max thread count
+    {
+        int nt = *std::max_element(thr.begin(), thr.end());
+        IOPool pool(f.path, nt, !cached);
+        const uint64_t chunk = 8ull << 20;
+        void* big = nullptr;
+        QE_CHECK(posix_memalign(&big, 16384, (size_t)(chunk * nt)) == 0, "alloc");
+        uint64_t bytes = 0;
+        double t0 = now_sec();
+        std::vector<ReadReq> reqs;
+        auto flush = [&]() { bytes += pool.read_all(reqs); reqs.clear(); };
+        for (auto& l : m.moe)
+            for (auto& et : l.tensors)
+                for (uint64_t o = 0; o < et.t->nbytes; o += chunk) {
+                    uint64_t n = std::min(chunk, et.t->nbytes - o);
+                    reqs.push_back({et.t->file_offset + o, n, (uint8_t*)big + chunk * reqs.size()});
+                    if ((int)reqs.size() == nt) flush();
+                }
+        flush();
+        double dt = now_sec() - t0;
+        std::printf("  sweep of all expert bytes (%s, 8 MiB reads, %d threads): %.2f GB/s, %.2f s\n",
+                    human_bytes((double)bytes).c_str(), nt, bytes / dt / 1e9, dt);
+        char b[256];
+        std::snprintf(b, sizeof b, ", \"sweep\": {\"threads\": %d, \"bytes\": %llu, \"GBps\": %.4f, \"seconds\": %.3f}}", nt,
+                      (unsigned long long)bytes, bytes / dt / 1e9, dt);
+        js += b;
+        std::free(big);
+    }
+    std::free(dst);
+    if (!json_path.empty()) {
+        FILE* jf = std::fopen(json_path.c_str(), "w");
+        if (jf) { std::fputs(js.c_str(), jf); std::fputs("\n", jf); std::fclose(jf); }
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) { usage(); return 1; }
+    std::string c = argv[1];
+    if (c == "info") return cmd_info(argc, argv);
+    if (c == "tensors") return cmd_tensors(argc, argv);
+    if (c == "plan") return cmd_plan(argc, argv);
+    if (c == "dequant") return cmd_dequant(argc, argv);
+    if (c == "check-tensors") return cmd_check_tensors(argc, argv);
+    if (c == "expert-bench") return cmd_expert_bench(argc, argv);
+    usage();
+    return 1;
+}
