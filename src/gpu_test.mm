@@ -8,6 +8,9 @@
 #include "random_blocks.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <functional>
+#include <random>
 #include <set>
 #include <vector>
 
@@ -122,6 +125,287 @@ static int bench_iq4xs_variants(MetalCtx& m, std::mt19937& rng, std::string* js)
 }
 
 
+// ---- decode-layer kernels on real Metal: correctness vs CPU reference, plus timing at 15k context ----
+struct NormArgsH { uint32_t n, nrows; float eps, add; uint32_t has_w, stride; };
+struct AttnArgsH { uint32_t nh, nkv, hd, hdv, T, chunk; float scale; uint32_t q_stride; };
+struct CombArgsH { uint32_t nh, hdv, nch, has_gate, gate_stride; };
+struct KvArgsH { uint32_t nkv, hd, hdv, pos; };
+struct DnArgsH { uint32_t nk, dk, nv, dv, kconv, layout, ba_grouped, vhead_interleave, a_is_log, has_conv_bias; };
+struct TopkArgsH { uint32_t n, k, mode; };
+
+// Encodes `reps` dispatches of one kernel; returns GPU seconds per dispatch.
+static double run_k(MetalCtx& m, const char* name, const std::function<void(id<MTLComputeCommandEncoder>)>& bind,
+                    MTLSize grid, MTLSize tg, bool by_threads, uint32_t tg_mem, int reps) {
+    id<MTLComputePipelineState> p = m.pipe(name);
+    QE_CHECK(p != nil, "no kernel %s", name);
+    id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:p];
+    bind(e);
+    if (tg_mem) [e setThreadgroupMemoryLength:(tg_mem + 15) / 16 * 16 atIndex:0];
+    for (int r = 0; r < reps; ++r) {
+        if (by_threads) [e dispatchThreads:grid threadsPerThreadgroup:tg];
+        else [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    }
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    QE_CHECK(cb.status == MTLCommandBufferStatusCompleted, "%s failed: %s", name,
+             cb.error ? cb.error.localizedDescription.UTF8String : "?");
+    return (cb.GPUEndTime - cb.GPUStartTime) / reps;
+}
+
+static void q8_row_ref(const float* x, int n, int8_t* q, float* s) {
+    float mx = 0;
+    for (int i = 0; i < n; ++i) mx = std::max(mx, std::fabs(x[i]));
+    *s = mx / 127.0f;
+    float inv = *s > 0 ? 1.0f / *s : 0.0f;
+    for (int i = 0; i < n; ++i) q[i] = (int8_t)std::lrint(x[i] * inv);
+}
+
+// Attention: real dims (16 q heads, 2 kv heads, head dim 256, gated). Checks T=300 against the CPU,
+// then times both passes at T=15000 for several chunk sizes. Returns failures.
+static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js) {
+    const uint32_t nh = 16, nkv = 2, hd = 256, hdv = 256, G = nh / nkv;
+    auto rf = [&](float s) { return std::uniform_real_distribution<float>(-s, s)(rng); };
+    int fails = 0;
+    *js += ", \"attention\": [";
+    bool first = true;
+    for (uint32_t T : {300u, 15000u}) {
+        id<MTLBuffer> kc = m.buffer((size_t)T * nkv * hd), vc = m.buffer((size_t)T * nkv * hdv);
+        id<MTLBuffer> ks = m.buffer(4ull * T * nkv), vs = m.buffer(4ull * T * nkv);
+        id<MTLBuffer> kin = m.buffer(4ull * nkv * hd), vin = m.buffer(4ull * nkv * hdv);
+        std::vector<int8_t> rk((size_t)T * nkv * hd), rv((size_t)T * nkv * hdv);
+        std::vector<float> rks(T * nkv), rvs(T * nkv);
+        const uint32_t store_check = std::min<uint32_t>(T, 64);  // the GPU store kernel writes the first rows
+        for (uint32_t t = 0; t < T; ++t) {
+            float* kp = (float*)kin.contents; float* vp = (float*)vin.contents;
+            for (uint32_t i = 0; i < nkv * hd; ++i) kp[i] = rf(2.0f);
+            for (uint32_t i = 0; i < nkv * hdv; ++i) vp[i] = rf(2.0f);
+            for (uint32_t h = 0; h < nkv; ++h) {
+                q8_row_ref(kp + h * hd, hd, &rk[((size_t)t * nkv + h) * hd], &rks[t * nkv + h]);
+                q8_row_ref(vp + h * hdv, hdv, &rv[((size_t)t * nkv + h) * hdv], &rvs[t * nkv + h]);
+            }
+            if (t < store_check) {
+                KvArgsH ka{nkv, hd, hdv, t};
+                run_k(m, "kv_store_q8", [&](id<MTLComputeCommandEncoder> e) {
+                    [e setBuffer:kin offset:0 atIndex:0]; [e setBuffer:vin offset:0 atIndex:1];
+                    [e setBuffer:kc offset:0 atIndex:2]; [e setBuffer:vc offset:0 atIndex:3];
+                    [e setBuffer:ks offset:0 atIndex:4]; [e setBuffer:vs offset:0 atIndex:5];
+                    [e setBytes:&ka length:sizeof ka atIndex:6];
+                }, MTLSizeMake(nkv, 2, 1), MTLSizeMake(32, 1, 1), false, 0, 1);
+            }
+        }
+        bool same = !std::memcmp(kc.contents, rk.data(), (size_t)store_check * nkv * hd) &&
+                    !std::memcmp(vc.contents, rv.data(), (size_t)store_check * nkv * hdv) &&
+                    !std::memcmp(ks.contents, rks.data(), 4ull * store_check * nkv) &&
+                    !std::memcmp(vs.contents, rvs.data(), 4ull * store_check * nkv);
+        if (T == 300) {
+            std::printf("%s kv_store_q8 bit-identical to the CPU quantizer (%u tokens)\n", same ? "ok  " : "FAIL", store_check);
+            fails += !same;
+        }
+        // fill the rest of the cache from the reference
+        std::memcpy(kc.contents, rk.data(), rk.size()); std::memcpy(vc.contents, rv.data(), rv.size());
+        std::memcpy(ks.contents, rks.data(), rks.size() * 4); std::memcpy(vs.contents, rvs.data(), rvs.size() * 4);
+        id<MTLBuffer> q = m.buffer(4ull * nh * 2 * hd), out = m.buffer(4ull * nh * hdv);
+        float* qp = (float*)q.contents;
+        for (uint32_t i = 0; i < nh * 2 * hd; ++i) qp[i] = rf(1.0f);
+        const float scale = 1.0f / std::sqrt((float)hd);
+        std::vector<float> ref(nh * hdv);
+        for (uint32_t h = 0; h < nh; ++h) {
+            uint32_t kh = h / G;
+            std::vector<double> sc(T);
+            double mx = -1e300, L = 0;
+            for (uint32_t t = 0; t < T; ++t) {
+                double s = 0;
+                const int8_t* kr = &rk[((size_t)t * nkv + kh) * hd];
+                for (uint32_t d = 0; d < hd; ++d) s += (double)qp[h * 2 * hd + d] * kr[d];
+                sc[t] = s * rks[t * nkv + kh] * scale;
+                mx = std::max(mx, sc[t]);
+            }
+            for (auto& s : sc) { s = std::exp(s - mx); L += s; }
+            std::vector<double> o(hdv, 0.0);
+            for (uint32_t t = 0; t < T; ++t) {
+                const int8_t* vr = &rv[((size_t)t * nkv + kh) * hdv];
+                double w = sc[t] * rvs[t * nkv + kh];
+                for (uint32_t d = 0; d < hdv; ++d) o[d] += w * vr[d];
+            }
+            for (uint32_t d = 0; d < hdv; ++d) {
+                double g = qp[h * 2 * hd + hd + d];
+                ref[h * hdv + d] = (float)(o[d] / L / (1 + std::exp(-g)));
+            }
+        }
+        for (uint32_t chunk : {32u, 64u, 128u, 256u}) {
+            const uint32_t nch = (T + chunk - 1) / chunk;
+            id<MTLBuffer> po = m.buffer(4ull * nh * nch * hdv), pml = m.buffer(8ull * nh * nch);
+            AttnArgsH aa{nh, nkv, hd, hdv, T, chunk, scale, 2 * hd};
+            CombArgsH ca{nh, hdv, nch, 1, 2 * hd};
+            auto bind1 = [&](id<MTLComputeCommandEncoder> e) {
+                [e setBuffer:q offset:0 atIndex:0]; [e setBuffer:kc offset:0 atIndex:1];
+                [e setBuffer:ks offset:0 atIndex:2]; [e setBuffer:vc offset:0 atIndex:3];
+                [e setBuffer:vs offset:0 atIndex:4]; [e setBuffer:po offset:0 atIndex:5];
+                [e setBuffer:pml offset:0 atIndex:6]; [e setBytes:&aa length:sizeof aa atIndex:7];
+            };
+            auto bind2 = [&](id<MTLComputeCommandEncoder> e) {
+                [e setBuffer:po offset:0 atIndex:0]; [e setBuffer:pml offset:0 atIndex:1];
+                [e setBuffer:q offset:4 * hd atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
+                [e setBytes:&ca length:sizeof ca atIndex:4];
+            };
+            const uint32_t tgm = 4 * (G * hd + G * chunk);
+            run_k(m, "attn_decode_partial", bind1, MTLSizeMake(nkv, nch, 1), MTLSizeMake(32, 1, 1), false, tgm, 1);
+            run_k(m, "attn_combine", bind2, MTLSizeMake(hdv, nh, 1), MTLSizeMake(64, 1, 1), true, 0, 1);
+            double e = max_rel_err((float*)out.contents, ref.data(), ref.size());
+            bool ok = e < 1e-4;
+            fails += !ok;
+            const int reps = T > 1000 ? 20 : 5;
+            double s1 = run_k(m, "attn_decode_partial", bind1, MTLSizeMake(nkv, nch, 1), MTLSizeMake(32, 1, 1), false, tgm, reps);
+            double s2 = run_k(m, "attn_combine", bind2, MTLSizeMake(hdv, nh, 1), MTLSizeMake(64, 1, 1), true, 0, reps);
+            double gbs = ((double)T * nkv * (hd + hdv + 8)) / s1 / 1e9;
+            std::printf("%s attention T=%-5u chunk %-3u rel err %.2e  pass1 %.3f ms (%5.1f GB/s of KV)  pass2 %.3f ms\n",
+                        ok ? "ok  " : "FAIL", T, chunk, e, s1 * 1e3, gbs, s2 * 1e3);
+            char b[256];
+            std::snprintf(b, sizeof b, "%s{\"T\": %u, \"chunk\": %u, \"ok\": %s, \"pass1_ms\": %.4f, \"pass2_ms\": %.4f, \"kv_GBps\": %.2f}",
+                          first ? "" : ", ", T, chunk, ok ? "true" : "false", s1 * 1e3, s2 * 1e3, gbs);
+            *js += b;
+            first = false;
+        }
+    }
+    *js += "]";
+    return fails;
+}
+
+// Delta-net chain at real dims (16 k heads x 128, 32 v heads x 128, conv 4), 4 steps vs the CPU
+// formulas, then the time of one token's chain. Returns failures.
+static int test_decode_deltanet(MetalCtx& m, std::mt19937& rng, std::string* js) {
+    const uint32_t nk = 16, dk = 128, nv = 32, dv = 128, K = 4, ratio = nv / nk;
+    const uint32_t qk = nk * dk, vd = nv * dv, cd = 2 * qk + vd;
+    auto rf = [&](float s) { return std::uniform_real_distribution<float>(-s, s)(rng); };
+    DnArgsH a{nk, dk, nv, dv, K, 0, 0, 1, 0, 1};
+    id<MTLBuffer> x = m.buffer(4ull * cd), z = m.buffer(4ull * vd), st = m.buffer(4ull * (K - 1) * cd);
+    id<MTLBuffer> cw = m.buffer(4ull * cd * K), cb = m.buffer(4ull * cd), y = m.buffer(4ull * cd);
+    id<MTLBuffer> ba = m.buffer(8ull * nv), A = m.buffer(4ull * nv), dt = m.buffer(4ull * nv);
+    id<MTLBuffer> S = m.buffer(4ull * nv * dk * dv), o = m.buffer(4ull * vd), nw = m.buffer(4ull * dv), out = m.buffer(4ull * vd);
+    std::memset(st.contents, 0, st.length); std::memset(S.contents, 0, S.length);
+    float *cwp = (float*)cw.contents, *cbp = (float*)cb.contents, *Ap = (float*)A.contents, *dtp = (float*)dt.contents, *nwp = (float*)nw.contents;
+    for (uint32_t i = 0; i < cd * K; ++i) cwp[i] = rf(0.5f);
+    for (uint32_t i = 0; i < cd; ++i) cbp[i] = rf(0.1f);
+    for (uint32_t h = 0; h < nv; ++h) { Ap[h] = -std::exp(rf(0.5f)); dtp[h] = rf(0.5f); }
+    for (uint32_t i = 0; i < dv; ++i) nwp[i] = 1.0f + rf(0.2f);
+    std::vector<double> rst((K - 1) * cd, 0.0), rS((size_t)nv * dk * dv, 0.0);
+    NormArgsH na{dv, nv, 1e-6f, 0.0f, 1, dv};
+    auto chain = [&](int reps) {
+        double t = 0;
+        t += run_k(m, "dn_conv", [&](id<MTLComputeCommandEncoder> e) {
+            [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:st offset:0 atIndex:1]; [e setBuffer:cw offset:0 atIndex:2];
+            [e setBuffer:cb offset:0 atIndex:3]; [e setBuffer:y offset:0 atIndex:4]; [e setBytes:&a length:sizeof a atIndex:5];
+        }, MTLSizeMake(cd, 1, 1), MTLSizeMake(64, 1, 1), true, 0, reps);
+        t += run_k(m, "dn_qk_norm", [&](id<MTLComputeCommandEncoder> e) {
+            [e setBuffer:y offset:0 atIndex:0]; [e setBytes:&a length:sizeof a atIndex:1];
+        }, MTLSizeMake(2 * nk, 1, 1), MTLSizeMake(32, 1, 1), false, 0, reps);
+        t += run_k(m, "dn_step", [&](id<MTLComputeCommandEncoder> e) {
+            [e setBuffer:y offset:0 atIndex:0]; [e setBuffer:ba offset:0 atIndex:1]; [e setBuffer:A offset:0 atIndex:2];
+            [e setBuffer:dt offset:0 atIndex:3]; [e setBuffer:S offset:0 atIndex:4]; [e setBuffer:o offset:0 atIndex:5];
+            [e setBytes:&a length:sizeof a atIndex:6];
+        }, MTLSizeMake(dv, nv, 1), MTLSizeMake(64, 1, 1), true, 0, reps);
+        t += run_k(m, "rms_norm_gate", [&](id<MTLComputeCommandEncoder> e) {
+            [e setBuffer:o offset:0 atIndex:0]; [e setBuffer:nw offset:0 atIndex:1]; [e setBuffer:z offset:0 atIndex:2];
+            [e setBuffer:out offset:0 atIndex:3]; [e setBytes:&na length:sizeof na atIndex:4];
+        }, MTLSizeMake(nv, 1, 1), MTLSizeMake(32, 1, 1), false, 0, reps);
+        return t;
+    };
+    double worst = 0;
+    for (int step = 0; step < 4; ++step) {
+        float *xp = (float*)x.contents, *zp = (float*)z.contents, *bap = (float*)ba.contents;
+        for (uint32_t i = 0; i < cd; ++i) xp[i] = rf(1.0f);
+        for (uint32_t i = 0; i < vd; ++i) zp[i] = rf(1.0f);
+        for (uint32_t i = 0; i < 2 * nv; ++i) bap[i] = rf(1.0f);
+        chain(1);
+        std::vector<double> ry(cd);
+        for (uint32_t c = 0; c < cd; ++c) {
+            double s = cbp[c];
+            for (uint32_t j = 0; j + 1 < K; ++j) s += cwp[c * K + j] * rst[j * cd + c];
+            s += cwp[c * K + K - 1] * (double)xp[c];
+            ry[c] = s / (1 + std::exp(-s));
+            for (uint32_t j = 0; j + 2 < K; ++j) rst[j * cd + c] = rst[(j + 1) * cd + c];
+            rst[(K - 2) * cd + c] = xp[c];
+        }
+        for (uint32_t r = 0; r < 2 * nk; ++r) {
+            double s = 0;
+            for (uint32_t i = 0; i < dk; ++i) s += ry[r * dk + i] * ry[r * dk + i];
+            double sc = 1 / std::sqrt(s + 1e-6) * (r < nk ? 1 / std::sqrt((double)dk) : 1.0);
+            for (uint32_t i = 0; i < dk; ++i) ry[r * dk + i] *= sc;
+        }
+        std::vector<float> ref(vd);
+        for (uint32_t h = 0; h < nv; ++h) {
+            uint32_t kh = h / ratio;
+            double g = Ap[h] * std::log1p(std::exp((double)bap[nv + h] + dtp[h])), eg = std::exp(g);
+            double beta = 1 / (1 + std::exp(-(double)bap[h]));
+            std::vector<double> oh(dv);
+            for (uint32_t j = 0; j < dv; ++j) {
+                double kv = 0, acc = 0;
+                for (uint32_t i = 0; i < dk; ++i) kv += rS[((size_t)h * dk + i) * dv + j] * eg * ry[qk + kh * dk + i];
+                double delta = beta * (ry[2 * qk + h * dv + j] - kv);
+                for (uint32_t i = 0; i < dk; ++i) {
+                    double& s = rS[((size_t)h * dk + i) * dv + j];
+                    s = s * eg + ry[qk + kh * dk + i] * delta;
+                    acc += s * ry[kh * dk + i];
+                }
+                oh[j] = acc;
+            }
+            double ss = 0;
+            for (double v : oh) ss += v * v;
+            double sc = 1 / std::sqrt(ss / dv + 1e-6);
+            for (uint32_t j = 0; j < dv; ++j) {
+                double zz = zp[h * dv + j];
+                ref[h * dv + j] = (float)(oh[j] * sc * nwp[j] * zz / (1 + std::exp(-zz)));
+            }
+        }
+        worst = std::max(worst, max_rel_err((float*)out.contents, ref.data(), vd));
+    }
+    bool ok = worst < 1e-4;
+    double ms = chain(50) * 1e3;
+    std::printf("%s delta-net chain, real dims, 4 steps rel err %.2e  %.3f ms per layer (conv+norm+step+gate)\n",
+                ok ? "ok  " : "FAIL", worst, ms);
+    char b[160];
+    std::snprintf(b, sizeof b, ", \"deltanet\": {\"ok\": %s, \"ms_per_layer\": %.4f}", ok ? "true" : "false", ms);
+    *js += b;
+    return !ok;
+}
+
+static int test_router_topk(MetalCtx& m, std::mt19937& rng) {
+    int fails = 0;
+    const uint32_t n = 256, k = 8;
+    id<MTLBuffer> lg = m.buffer(4 * n), ids = m.buffer(4 * k), w = m.buffer(4 * k);
+    for (uint32_t mode = 0; mode < 3; ++mode) {
+        float* lp = (float*)lg.contents;
+        for (uint32_t i = 0; i < n; ++i) lp[i] = std::uniform_real_distribution<float>(-3, 3)(rng);
+        lp[7] = lp[11] = lp[200] = 4.0f;  // exact ties
+        TopkArgsH ta{n, k, mode};
+        run_k(m, "router_topk", [&](id<MTLComputeCommandEncoder> e) {
+            [e setBuffer:lg offset:0 atIndex:0]; [e setBuffer:ids offset:0 atIndex:1];
+            [e setBuffer:w offset:0 atIndex:2]; [e setBytes:&ta length:sizeof ta atIndex:3];
+        }, MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1), false, 0, 1);
+        std::vector<double> p(n);
+        double mx = 4.0, s = 0;
+        for (uint32_t e = 0; e < n; ++e) { p[e] = mode == 2 ? 1 / (1 + std::exp(-(double)lp[e])) : std::exp(lp[e] - mx); s += p[e]; }
+        if (mode != 2) for (auto& v : p) v /= s;
+        std::vector<int> idx(n);
+        for (uint32_t e = 0; e < n; ++e) idx[e] = (int)e;
+        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return p[a] > p[b]; });
+        double tot = 0, err = 0;
+        bool ok = true;
+        for (uint32_t r = 0; r < k; ++r) tot += p[idx[r]];
+        for (uint32_t r = 0; r < k; ++r) {
+            ok = ok && ((int*)ids.contents)[r] == idx[r];
+            err = std::max(err, std::fabs(((float*)w.contents)[r] - (mode == 1 ? p[idx[r]] : p[idx[r]] / tot)));
+        }
+        ok = ok && err < 1e-5;
+        std::printf("%s router_topk mode %u (256 experts, ties) weight err %.1e\n", ok ? "ok  " : "FAIL", mode, err);
+        fails += !ok;
+    }
+    return fails;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2 || std::strcmp(argv[1], "test") != 0) {
@@ -213,6 +497,11 @@ int main(int argc, char** argv) {
         }
 
         fails += bench_iq4xs_variants(m, rng, &js);
+
+        std::printf("\n== decode-layer kernels: attention, delta-net, router ==\n");
+        fails += test_router_topk(m, rng);
+        fails += test_decode_deltanet(m, rng, &js);
+        fails += test_decode_attention(m, rng, &js);
 
         // model tensors: one tensor (or expert slice) per quant type present
         if (!model.empty()) {
