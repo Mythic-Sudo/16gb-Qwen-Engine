@@ -72,6 +72,7 @@ public:
     int nslots() const { return pol_.nslots(); }
     // offsets of each part inside a slot
     const std::vector<uint64_t>& part_offsets(int layer) const { return part_off_[layer]; }
+    int max_prefetch_queue = 2;
     uint64_t loads = 0, prefetches_issued = 0, prefetch_hits = 0, bytes_read = 0;
 
 private:

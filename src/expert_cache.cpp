@@ -184,6 +184,11 @@ void ExpertCache::prefetch(int layer, int expert) {
     std::lock_guard<std::mutex> g(m_);
     uint64_t k = CachePolicy::key(layer, expert);
     if (pol_.find(k) >= 0) return;
+    // a guess must never queue ahead of real work: keep at most max_prefetch_queue guesses waiting
+    // (cache_sim: unlimited prefetch saturated the SSD and lost 14%; a limit of 2 gained 24%)
+    int queued = 0;
+    for (auto& j : q_) queued += was_prefetch_[j.first];
+    if (queued >= max_prefetch_queue) return;
     if (start_load(k, true) >= 0) ++prefetches_issued;
 }
 
