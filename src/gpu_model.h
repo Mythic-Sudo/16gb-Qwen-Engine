@@ -32,7 +32,8 @@ protected:
     void forward_batch(const int32_t* toks, int n, int pos0) override;
     void reset_state() override;
     void restore(const Snapshot& s) override;
-    void take_snapshot() override;
+    Snapshot capture() override;
+    void forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) override;
 
 private:
     struct W {  // a weight in the resident arena
@@ -70,7 +71,7 @@ private:
     void attn_mid(int il, int pos, View q, View k, View v, View o, View cs);
     void delta_mid(int il, View proj, View z, View ba, View out);
     // prefill: one prompt chunk through every layer, each layer over all tokens of the chunk
-    void prefill_chunk(const int32_t* toks, int nt, int pos0);
+    void prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<int32_t>* am = nullptr, bool want_logits = false);
     void gemm(const W& w, const DBuf& x, uint32_t xs, const DBuf& y, uint64_t yoff, uint32_t ys, int nt);
     void gemm_raw(uint32_t type, const DBuf& wbuf, View offs, View grp, View xi, View yi, int ngroups, uint32_t nrows, uint32_t ncols,
                   uint64_t row_bytes, uint32_t xs, uint32_t ys, View x, View y);
@@ -99,7 +100,9 @@ private:
     // prefill workspace (rows of the prompt chunk)
     int pchunk_ = 0;
     DBuf PX_, PA_, PB_, PT_, PQ_, PK_, PV_, PO_, PCS_, PPROJ_, PZ_, PBA_, PO2_, PRL_, PIDS_, PWTS_, PSG_;
-    DBuf PHG_, PHU_, PHS_, PYS_, IDN_, GD_, XT_, XP_, GRP_, GOFF_;  // experts pinned until the device has used them
+    DBuf PHG_, PHU_, PHS_, PYS_, IDN_, GD_, XT_, XP_, GRP_, GOFF_;
+    DBuf PLG_;           // logits rows of a verify pass (speculative decoding)
+    int plg_rows_ = 0;  // experts pinned until the device has used them
 };
 
 }  // namespace qe

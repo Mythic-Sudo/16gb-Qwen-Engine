@@ -15,6 +15,7 @@ public:
     std::string token_bytes(int32_t id) const;  // raw UTF-8 bytes of one token
     std::string decode(const std::vector<int32_t>& ids) const;
     bool is_eog(int32_t id) const;
+    bool is_special(int32_t id) const;  // one of the special tokens parsed from text (<|im_start|> and the like)
     int32_t find(const std::string& token_text) const;  // -1 if absent
     size_t vocab_size() const { return tokens_.size(); }
     std::string pre_type;  // tokenizer.ggml.pre

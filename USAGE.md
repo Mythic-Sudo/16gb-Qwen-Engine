@@ -39,6 +39,16 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 4 run (one command, supersedes round 3)
+
+    ./run_round4.sh /path/to/model.gguf
+
+Everything round 3 did, plus speculative decoding measured on and off (`--spec 0`, `4`, `8`) on a
+"rewrite this file" prompt, short and after ~15k tokens of context, with the generated ids
+compared, and reference ids checked both with drafts on and off. Plain decode speeds (depth
+series, cache sweep) run with `--spec 0` so they stay comparable with round 2. Packs
+`results/round4_<host>_<time>.tar.gz`. `QUICK=1` for a short run.
+
 ## Round 3 run (one command, supersedes round 2)
 
     ./run_round3.sh /path/to/model.gguf
@@ -61,6 +71,11 @@ prompt (cold, then warm). Packs `results/round3_<host>_<time>.tar.gz`. `QUICK=1`
   Larger chunks read each expert fewer times but use more memory (about 0.2 GB per 1024 tokens,
   subtracted from the automatic cache size). `0` restores the token-by-token prefill. The same
   flag works on `qe-server`.
+- `--spec K` (default 4, on `qe run` and `qe-server`): greedy decode proposes up to K draft
+  tokens by prompt lookup (the most recent earlier match of the last 3, then 2 tokens) and checks
+  them in one pass; only drafts equal to the greedy token are kept, so the output is the same as
+  `--spec 0`. Sampling with temperature above 0 does not use drafts. `qe run --logits` turns
+  drafts off (it needs every step's logits). `--spec 0` turns it off.
 - `build/qe-shim run ... --gpu-shim` runs the same kernels on CPU threads (tests only, slow).
 
 ## Tools

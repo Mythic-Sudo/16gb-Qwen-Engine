@@ -198,6 +198,7 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         else tok = be.sample(sp);
         if (be.is_eog(tok)) { finish = "stop"; break; }
         if (n_gen == 0) t_first = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        be.set_feed_room(max_tokens - n_gen - 1);  // feeds left after this one
         be.feed(tok);
         ++n_gen;
         bytes_pending += be.token_text(tok);
@@ -310,6 +311,7 @@ int main(int argc, char** argv) {
     bool gpu = false;
 #endif
     copt.expert_cache_gb = -1;  // automatic size from --mem-budget-gb
+    copt.spec_k = 4;            // prompt-lookup speculative decoding for greedy requests (--spec 0: off)
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -331,8 +333,9 @@ int main(int argc, char** argv) {
         else if (a == "--attn-chunk") gopt.attn_chunk = std::atoi(next().c_str());
         else if (a == "--gemv-sg") gopt.gemv_sg = std::atoi(next().c_str());
         else if (a == "--prefill-chunk") gopt.prefill_chunk = std::atoi(next().c_str());
+        else if (a == "--spec") copt.spec_k = std::atoi(next().c_str());
         else if (a == "--no-prefetch") copt.prefetch = false;
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-prefetch]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--spec 4] [--no-prefetch]\n", a.c_str()); return 1; }
     }
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
     std::unique_ptr<Backend> be;

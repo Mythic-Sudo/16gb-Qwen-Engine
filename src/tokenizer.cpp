@@ -250,4 +250,9 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
     return r;
 }
 
+bool Tokenizer::is_special(int32_t id) const {
+    for (auto& sp : specials_) if (sp.second == id) return true;
+    return false;
+}
+
 }  // namespace qe

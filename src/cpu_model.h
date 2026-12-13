@@ -22,6 +22,7 @@ struct CpuOptions {
     double mem_budget_gb = 10;    // peak RSS target used by the automatic cache size
     bool prefetch = true;         // with the slot cache: predict next layer's experts
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
+    int spec_k = 0;               // greedy decode: up to this many draft tokens from prompt lookup (0 = off)
 };
 
 struct ForwardStats {
@@ -30,6 +31,8 @@ struct ForwardStats {
     // next-layer prediction quality (with trace_routing): ids of the real top-k found in the guess's top-k / top-(k+4)
     uint64_t pred_hit_k = 0, pred_hit_k12 = 0, pred_total = 0;
     double seconds = 0;
+    // speculative decoding: verify passes, draft tokens proposed, draft tokens accepted, re-runs after a rejection
+    uint64_t spec_passes = 0, spec_drafted = 0, spec_accepted = 0, spec_reruns = 0;
 };
 
 class CpuModel : public Backend {
@@ -45,6 +48,7 @@ public:
     PrefillStats prefill(const std::vector<int32_t>& tokens) override;
     int32_t sample(const SampleParams& p) override;
     void feed(int32_t tok) override;
+    void set_feed_room(int n) override { spec_room = n; }
 
     const std::vector<float>& logits() const { return logits_; }
     const ArchConfig& arch() const { return cfg_; }
@@ -56,6 +60,11 @@ public:
     // device workspace the automatic expert cache size must leave room for (after cfg_ is known)
     virtual double extra_workspace_bytes() const { return 0; }
     ForwardStats stats;
+    // speculative decoding: the caller sets how many more tokens it will feed after the next one
+    // (drafts never run past it, so the state ends where the caller's output ends)
+    int spec_room = 1 << 30;
+    // test aid: drafts are read from this token list (index = position) instead of prompt lookup
+    std::vector<int32_t> draft_oracle;
     // per-layer routing trace (expert ids chosen), appended when trace_routing is set
     bool trace_routing = false;
     std::vector<std::vector<int32_t>> routing_trace;  // one entry per (token, moe layer)
@@ -80,6 +89,11 @@ protected:
     // prompt tokens whose logits are not needed (all but the last): the device path runs them
     // layer-major in chunks; the default runs them one by one
     virtual void forward_batch(const int32_t* toks, int n, int pos0);
+    // run n tokens from pos0 with logits for every one; argmax (first max) after each goes to am
+    // (if not null), and logits_ ends as the logits after the last token
+    virtual void forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am);
+    std::vector<int32_t> draft(int32_t next, int k) const;  // prompt lookup over cur_ + next
+    void spec_rewind(size_t consumed);                      // drop unread accepted drafts
     virtual void reset_state();  // zero the recurrent state (no reusable prefix)
     void attn_full(int il, const float* a, int pos, float* out);
     void delta_net(int il, const float* a, float* out);
@@ -95,7 +109,8 @@ protected:
     void ple_begin(int32_t tok, const float* x);
     void ple_apply(int il, float* res, int rows);
     virtual void restore(const Snapshot& s);
-    virtual void take_snapshot();
+    virtual Snapshot capture();  // recurrent state at cur_.size()
+    void take_snapshot();
 
     CpuOptions opt_;
     GGUFFile file_;
@@ -118,6 +133,13 @@ protected:
     int pred_layer_ = -1;
     std::vector<int> pred_ids_;
     std::vector<float> ple_inputs_;  // per-layer inputs of the current token (PLE)
+    // speculative decoding state: accepted drafts not yet returned by sample(), the state before
+    // the verify pass (at spec_save_.pos) and the tokens after it that are in the state
+    std::vector<int32_t> pending_, spec_seq_;
+    size_t consumed_ = 0;
+    Snapshot spec_save_;
+    bool spec_valid_ = false, greedy_ = true;
+    int spec_cur_k_ = 0;
 };
 
 }  // namespace qe

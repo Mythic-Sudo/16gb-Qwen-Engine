@@ -32,6 +32,9 @@ public:
     virtual PrefillStats prefill(const std::vector<int32_t>& tokens) = 0;
     virtual int32_t sample(const SampleParams& p) = 0;  // from current logits
     virtual void feed(int32_t tok) = 0;                 // append one token, compute next logits
+    // how many more tokens the caller will feed after the next one (lets an engine that decodes
+    // ahead stop where the caller's output stops); optional
+    virtual void set_feed_room(int) {}
 };
 
 }  // namespace qe

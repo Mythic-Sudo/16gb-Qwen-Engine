@@ -113,6 +113,31 @@ Failures this round:
 - A build check grepped for "error" and missed a Python AssertionError; the edit had applied,
   but the check is now done by listing the functions.
 
+## Round 4 (speculative decoding, still no Mac numbers)
+
+| # | change | measured on | result | kept |
+|---|---|---|---|---|
+| 38 | prompt-lookup speculative decoding: drafts from the last earlier match of the last 3 (then 2) tokens, up to K (default 4, adapts down after a miss); one verify pass runs the fed token and the drafts with logits for each (on the device: the layer-major path, so each expert is read once for the whole pass); accepted drafts are handed out by `sample()`/`feed()` without more compute; on a rejection the recurrent state is restored and only the accepted tokens are run again | toy models, CPU engine and the shim (also with a 1-slot cache and the token-by-token prefill) | with drafts from a corrupted copy of the plain output (every 7th token wrong): 28 of 41 drafts accepted, 4 re-runs, ids identical to `--spec 0`, follow-up prefix reuse identical; prompt lookup on a repeating prompt: ids identical | yes, default `--spec 4` |
+| 39 | prefill also checkpoints the state before the last special token near the end of the prompt (the assistant header) | toy model through the server and `bench.sh` | warm request reused 0 tokens before (the next turn re-renders the reply and diverged before the last prompt token); now 1672 of ~1690; warm TTFT 4.40 s to 0.31 s on the toy model | yes |
+| 40 | n-gram/draft tensors or keys in the model files (the second shard) are listed at load | toy model (none present) | prints nothing on the toy model | yes; the data is not used until a dump shows its format |
+| 41 | `run_round4.sh`: round 3 plus `--spec 0/4/8` on a rewrite-a-file prompt, short and after ~15k tokens, ids compared; reference ids with and without drafts | dry run on Linux | see HANDOFF | yes |
+
+Not measured yet: the speedup. Expected (estimate, not measured): on prompts that copy text
+(edits, code rewrites) acceptance is high and each verify pass of 5 tokens costs about the same
+expert reads as one token when the experts overlap; on free text few drafts are proposed and the
+cost is near zero. On Metal the verify pass uses the grouped GEMM while plain decode uses the
+fast IQ4_XS GEMV; they round differently, so at near-ties the ids could differ from `--spec 0`.
+Round 4 measures this (`spec_summary.txt`, `check_ref_metal*.txt`).
+
+Failures this round:
+- The first toy test expected prompt lookup to find drafts in a random toy model's output; it
+  rarely repeats, so 0 to 4 drafts were proposed. Added `--draft-oracle` (drafts from a given
+  list) to test acceptance and rejection at every position.
+- With every 5th oracle token wrong, the wrong tokens always landed on the fed token, never on a
+  draft, so nothing was rejected after the first pass. Changed to every 7th.
+- A variable named `nv` shadowed the delta-net head count in the new logits code; the compiler
+  caught the type clash, and a second use was fixed by reading the code.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

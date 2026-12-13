@@ -227,6 +227,10 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
             ws += (double)b->bytes;
         std::fprintf(stderr, "gpu: layer-major prefill in chunks of %d tokens, workspace %.2f GB at most\n", pchunk_, ws / 1e9);
     }
+    if (pchunk_ > 1 && o.spec_k > 0) {
+        plg_rows_ = std::min(pchunk_, o.spec_k + 1);
+        PLG_ = dev_->alloc((size_t)plg_rows_ * output_.rows * 4);
+    }
     std::fprintf(stderr, "gpu: %s, resident weights %.2f GB, state at n_ctx %d: %.2f GB\n", dev_->name().c_str(), arena_bytes_ / 1e9,
                  nctx, state_bytes_ / 1e9);
     return true;
@@ -677,7 +681,15 @@ void GpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
     for (int i = 0; i < n; i += pchunk_) prefill_chunk(toks + i, std::min(pchunk_, n - i), pos0 + i);
 }
 
-void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0) {
+void GpuModel::forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) {
+    if (n < 2 || n > plg_rows_ || n > pchunk_ || cfg_.hc_n > 1 || ple_on() || trace_routing) {
+        CpuModel::forward_multi(toks, n, pos0, am);
+        return;
+    }
+    prefill_chunk(toks, n, pos0, am, true);
+}
+
+void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<int32_t>* am, bool want_logits) {
     const ArchConfig& c = cfg_;
     const int d = c.n_embd;
     // the device is idle here (every chunk and token ends with a flush): host writes are safe
@@ -735,8 +747,24 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0) {
         moe_batch(il, nt);
         add(PX_, PT_, nt * d);
     }
+    const uint32_t nvoc = (uint32_t)output_.rows;
+    if (want_logits) {
+        norm_rows(PX_, 0, out_norm_, PA_, 0, d, nt, d, c.norm_plus_one);
+        gemm(output_, PA_, d, PLG_, 0, nvoc, nt);
+    }
     flush();
     stats.tokens += (uint64_t)nt;
+    if (want_logits) {
+        const float* lg = PLG_.as<float>();
+        if (am) {
+            am->clear();
+            for (int t = 0; t < nt; ++t) {
+                const float* r = lg + (size_t)t * nvoc;
+                am->push_back((int32_t)(std::max_element(r, r + nvoc) - r));
+            }
+        }
+        logits_.assign(lg + (size_t)(nt - 1) * nvoc, lg + (size_t)nt * nvoc);
+    }
 }
 
 // feed-forward of a prompt chunk: PB_ (normed input rows) -> PT_
@@ -930,18 +958,16 @@ void GpuModel::reset_state() {
     }
 }
 
-void GpuModel::take_snapshot() {
+CpuModel::Snapshot GpuModel::capture() {
     Snapshot s;
     s.pos = (int)cur_.size();
-    for (auto& o : snaps_) if (o.pos == s.pos) return;
     s.delta.resize(cfg_.n_layer);
     for (int il = 0; il < cfg_.n_layer; ++il) {
         if (!S_[il].host) continue;
         s.delta[il].conv.assign(conv_[il].as<float>(), conv_[il].as<float>() + conv_[il].bytes / 4);
         s.delta[il].S.assign(S_[il].as<float>(), S_[il].as<float>() + S_[il].bytes / 4);
     }
-    snaps_.push_back(std::move(s));
-    if ((int)snaps_.size() > opt_.max_snapshots) snaps_.erase(snaps_.begin());
+    return s;
 }
 
 void GpuModel::restore(const Snapshot& s) {

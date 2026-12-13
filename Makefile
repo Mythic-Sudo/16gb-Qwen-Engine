@@ -101,6 +101,7 @@ check: all build/test_msl_logic build/test_msl_exec
 	$(PYTHON) tests/test_tokenizer.py
 	$(PYTHON) tests/test_cpu_model.py
 	$(PYTHON) tests/test_gpu_glue.py
+	$(PYTHON) tests/test_spec.py
 	bash tests/test_server.sh
 
 clean:

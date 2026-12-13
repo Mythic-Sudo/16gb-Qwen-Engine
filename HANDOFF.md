@@ -1,7 +1,8 @@
 # HANDOFF
 
-State after round 3 (2026-12-13, iterations 0 to 37). Round 3 is packaged and waits for a run on
-the Mac (`./run_round3.sh model.gguf`, supersedes round 2). Read this first when picking the work up.
+State after round 4 (2026-12-13, iterations 0 to 41). Round 4 is packaged and waits for a run on
+the Mac (`./run_round4.sh model.gguf`, supersedes rounds 2 and 3). Work stopped for the night on
+the user's request (credit limits). Read this first when picking the work up.
 
 ## Where things are
 
@@ -48,6 +49,20 @@ the Mac (`./run_round3.sh model.gguf`, supersedes round 2). Read this first when
 3. Token embedding rows by pread instead of mmap (smaller RSS).
 4. Shim adapter for the fast IQ4_XS GEMV, so the toy tests cover it (Metal covers it in `qe-gpu test`).
 5. Repack tool: one read per expert (simulated +2.5%).
+
+## Round 4 (`./run_round4.sh model.gguf`)
+
+Round 3 plus speculative decoding on and off (`spec_summary.txt`: decode t/s, acceptance, ids
+compared with `--spec 0`) and reference ids with and without drafts. If ids differ with drafts
+on Metal, first try `--no-fast-iq4xs` (same kernel family on both paths); if they still differ,
+turn drafts off by default (`--spec 0` in `qe-server`) and compare logits of the verify pass and
+plain decode on the first differing step.
+
+Speculative decoding code: `CpuModel::feed`, `sample`, `draft`, `spec_rewind`, `forward_multi`
+(CPU default) and `GpuModel::forward_multi` (verify pass through `prefill_chunk` with logits).
+The n-gram table in the second shard is not used yet; `qe run` lists any n-gram/draft tensors
+or keys at load, and `dump.txt` shows the rest. Next: read that table as a second draft source
+when prompt lookup finds nothing.
 
 ## Round 3 (`./run_round3.sh model.gguf`)
 

@@ -40,6 +40,11 @@ library. Python is used for tooling and tests only.
   prompt lookup decoding literature; the n-gram table ships with the model's second shard.
 - Layer-major prefill (each layer's experts loaded once for the whole prompt): common practice in
   offloading engines.
+- Verify drafts in one pass and keep the longest prefix equal to the greedy tokens (lossless):
+  speculative decoding papers (Leviathan et al. 2023; Chen et al. 2023); drafts by looking up the
+  last tokens earlier in the context: prompt lookup decoding (Saxena, 2023).
+- Checkpoint the state before the chat's assistant header so the next turn reuses the prompt:
+  prefix caching practice, adapted to recurrent state.
 - Group a chunk's (token, expert) pairs by expert and run one grouped matrix product per expert:
   MoE grouped-GEMM practice (for example MegaBlocks).
 - Checkpoint the linear-attention recurrent state at the end of a shared prefix for warm reuse:

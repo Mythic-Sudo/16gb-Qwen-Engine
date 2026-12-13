@@ -31,6 +31,16 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
     if (!cfg_.load(file_, m, err)) return false;
     if (!tok_.load(file_, err)) return false;
     std::fprintf(stderr, "%s", cfg_.summary().c_str());
+    {   // n-gram / draft data shipped with the model (for example in the second shard): reported, not
+        // used yet. Its format is unknown until a dump shows it; drafts come from prompt lookup.
+        auto lower = [](std::string x) { for (char& ch : x) ch = (char)std::tolower((unsigned char)ch); return x; };
+        auto hit = [&](const std::string& n) { std::string l = lower(n); return l.find("ngram") != std::string::npos ||
+            l.find("n_gram") != std::string::npos || l.find("draft") != std::string::npos || l.find("lookup") != std::string::npos; };
+        int nt = 0, nk = 0;
+        for (auto& t : file_.tensors) if (hit(t.name)) { if (nt++ < 8) std::fprintf(stderr, "n-gram/draft tensor: %s\n", t.name.c_str()); }
+        for (auto& kv : file_.kv) if (hit(kv.first)) { if (nk++ < 8) std::fprintf(stderr, "n-gram/draft key: %s\n", kv.first.c_str()); }
+        if (nt || nk) std::fprintf(stderr, "model carries n-gram/draft data (%d tensors, %d keys): not used yet, drafts come from prompt lookup\n", nt, nk);
+    }
     if (!cfg_.unmapped.empty() && !o.allow_unmapped) {
         *err = std::to_string(cfg_.unmapped.size()) +
                " tensors are not used by any role in the tensor map (listed above). The math for them is not implemented or "
@@ -634,12 +644,16 @@ void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
 }
 
 // ---------------------------------------------------------------- state, prefix reuse, sampling
-void CpuModel::take_snapshot() {
+CpuModel::Snapshot CpuModel::capture() {
     Snapshot s;
     s.pos = (int)cur_.size();
     s.delta = ds_;
-    for (auto& o : snaps_) if (o.pos == s.pos) return;
-    snaps_.push_back(std::move(s));
+    return s;
+}
+
+void CpuModel::take_snapshot() {
+    for (auto& o : snaps_) if (o.pos == (int)cur_.size()) return;
+    snaps_.push_back(capture());
     if ((int)snaps_.size() > opt_.max_snapshots) snaps_.erase(snaps_.begin());
 }
 
@@ -656,6 +670,8 @@ void CpuModel::restore(const Snapshot& s) {
 PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     PrefillStats ps;
     ps.prompt_tokens = (int)tokens.size();
+    pending_.clear();
+    consumed_ = 0;
     double t0 = now_sec();
     QE_CHECK(!tokens.empty(), "empty prompt");
     QE_CHECK((int)tokens.size() <= opt_.n_ctx, "prompt longer than the context (%d)", opt_.n_ctx);
@@ -668,8 +684,10 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
         int best = -1;
         for (int i = 0; i < (int)snaps_.size(); ++i)
             if ((size_t)snaps_[i].pos <= limit && (best < 0 || snaps_[i].pos > snaps_[best].pos)) best = i;
-        // every snapshot must still describe a prefix of the old token list
-        if (best >= 0) restore(snaps_[best]);
+        // every snapshot must still describe a prefix of the old token list; the state saved before
+        // the last speculative verify pass counts too (generation that ran past the caller's output)
+        if (spec_valid_ && (size_t)spec_save_.pos <= limit && (best < 0 || spec_save_.pos > snaps_[best].pos)) restore(spec_save_);
+        else if (best >= 0) restore(snaps_[best]);
         else {
             reset_state();
             cur_.clear();
@@ -680,7 +698,19 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     ps.reused_tokens = (int)cur_.size();
     const size_t last = tokens.size() - 1;
     if (cur_.size() < last) {
-        const size_t i0 = cur_.size();
+        size_t i0 = cur_.size();
+        // also checkpoint before the last special token near the end (the start of the assistant
+        // header in a chat prompt): the next turn re-renders this turn's reply and can diverge
+        // right after it, before the last prompt token
+        size_t sp = last;
+        for (size_t i = last; i-- > i0 + 1 && i + 64 > last;)
+            if (tok_.is_special(tokens[i])) { sp = i; break; }
+        if (sp < last) {
+            forward_batch(tokens.data() + i0, (int)(sp - i0), (int)i0);
+            cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + sp);
+            take_snapshot();
+            i0 = sp;
+        }
         forward_batch(tokens.data() + i0, (int)(last - i0), (int)i0);
         cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + last);
     }
@@ -689,6 +719,8 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     take_snapshot();
     forward(tokens[last], (int)last, true);
     cur_.push_back(tokens[last]);
+    spec_valid_ = false;
+    spec_cur_k_ = opt_.spec_k;
     ps.seconds = now_sec() - t0;
     return ps;
 }
@@ -699,13 +731,106 @@ void CpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
 
 bool CpuModel::fake_past(int, int32_t) { return false; }  // the CPU reference grows its KV per token
 
+void CpuModel::forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) {
+    if (am) am->clear();
+    for (int i = 0; i < n; ++i) {
+        forward(toks[i], pos0 + i, am != nullptr || i == n - 1);
+        if (am) am->push_back((int32_t)(std::max_element(logits_.begin(), logits_.end()) - logits_.begin()));
+    }
+}
+
+// prompt lookup: find the most recent earlier occurrence of the last 3 (then 2) tokens of
+// cur_ + next and propose the tokens that followed it
+std::vector<int32_t> CpuModel::draft(int32_t next, int k) const {
+    std::vector<int32_t> out;
+    if (k <= 0) return out;
+    const size_t L = cur_.size() + 1;
+    if (!draft_oracle.empty()) {
+        for (size_t j = L; j < draft_oracle.size() && (int)out.size() < k; ++j) out.push_back(draft_oracle[j]);
+        return out;
+    }
+    auto at = [&](size_t i) { return i + 1 == L ? next : cur_[i]; };
+    const size_t lookback = 1 << 16;
+    for (size_t N = 3; N >= 2 && out.empty(); --N) {
+        if (L < N + 1) continue;
+        const size_t lo = L > lookback + N ? L - lookback - N : 0;
+        for (size_t i = L - N; i-- > lo;) {  // candidate start i < L - N: at least one token follows
+            size_t m = 0;
+            while (m < N && at(i + m) == at(L - N + m)) ++m;
+            if (m < N) continue;
+            for (size_t j = i + N; j < L && (int)out.size() < k; ++j) out.push_back(at(j));
+            break;
+        }
+    }
+    return out;
+}
+
+void CpuModel::spec_rewind(size_t consumed) {
+    // state = spec_save_ + spec_seq_[0 .. 1 + consumed): the fed token and the drafts read so far
+    restore(spec_save_);
+    const int n = (int)(1 + consumed);
+    forward_multi(spec_seq_.data(), n, spec_save_.pos, nullptr);
+    cur_.insert(cur_.end(), spec_seq_.begin(), spec_seq_.begin() + n);
+    spec_seq_.resize((size_t)n);
+    pending_.clear();
+    consumed_ = 0;
+    ++stats.spec_reruns;
+}
+
 void CpuModel::feed(int32_t tok) {
+    if (consumed_ < pending_.size()) {
+        // accepted drafts: the state already holds them, unless the caller feeds something else
+        if (tok == pending_[consumed_]) {
+            if (++consumed_ == pending_.size()) { pending_.clear(); consumed_ = 0; }
+            return;
+        }
+        spec_rewind(consumed_);
+    }
     QE_CHECK((int)cur_.size() < opt_.n_ctx, "context full");
-    forward(tok, (int)cur_.size(), true);
-    cur_.push_back(tok);
+    const int room = std::min({spec_room, spec_cur_k_, opt_.n_ctx - (int)cur_.size() - 1});
+    std::vector<int32_t> d = greedy_ && opt_.spec_k > 0 ? draft(tok, room) : std::vector<int32_t>();
+    if (d.empty()) {
+        forward(tok, (int)cur_.size(), true);
+        cur_.push_back(tok);
+        return;
+    }
+    // verify: run tok and the drafts in one pass; draft j is right if it equals the greedy token
+    // after the tokens before it. Output is identical to plain greedy decode by construction.
+    spec_save_ = capture();
+    spec_valid_ = true;
+    spec_seq_.assign(1, tok);
+    spec_seq_.insert(spec_seq_.end(), d.begin(), d.end());
+    std::vector<int32_t> am;
+    const int p0 = (int)cur_.size();
+    forward_multi(spec_seq_.data(), (int)spec_seq_.size(), p0, &am);
+    size_t j = 0;
+    while (j < d.size() && d[j] == am[j]) ++j;
+    if (std::getenv("QE_SPEC_DEBUG")) { std::fprintf(stderr, "spec p0 %d tok %d:", p0, tok); for (size_t q = 0; q < d.size(); ++q) std::fprintf(stderr, " %d/%d", d[q], am[q]); std::fprintf(stderr, " -> %zu\n", j); }
+    ++stats.spec_passes;
+    stats.spec_drafted += d.size();
+    stats.spec_accepted += j;
+    if (j == d.size()) {
+        cur_.insert(cur_.end(), spec_seq_.begin(), spec_seq_.end());
+        spec_cur_k_ = std::min(opt_.spec_k, spec_cur_k_ + 1);
+    } else {
+        // the state holds rejected drafts: go back and run only tok and the accepted ones
+        restore(spec_save_);
+        spec_seq_.resize(1 + j);
+        forward_multi(spec_seq_.data(), (int)spec_seq_.size(), p0, nullptr);
+        cur_.insert(cur_.end(), spec_seq_.begin(), spec_seq_.end());
+        ++stats.spec_reruns;
+        if (j == 0) spec_cur_k_ = std::max(1, spec_cur_k_ / 2);
+    }
+    pending_.assign(d.begin(), d.begin() + (long)j);
+    consumed_ = 0;
 }
 
 int32_t CpuModel::sample(const SampleParams& p) {
+    greedy_ = p.temperature <= 0;
+    if (consumed_ < pending_.size()) {
+        if (greedy_) return pending_[consumed_];
+        spec_rewind(consumed_);  // sampling: drafts only apply to greedy decode
+    }
     const std::vector<float>& l = logits_;
     if (p.temperature <= 0) return (int32_t)(std::max_element(l.begin(), l.end()) - l.begin());  // first max
     if (rng_seed_ != p.seed) { rng_.seed(p.seed); rng_seed_ = p.seed; }
