@@ -121,6 +121,20 @@ uses a different recipe, run `./run_round1.sh` on it and the real numbers replac
 - Expert cache: the rest of the budget, about 7.5 GB, as fixed slots in one Metal buffer so the
   GPU addresses experts by slot offset (the GEMV kernels already take per-matrix offsets).
 - The token embedding table is not loaded; one row per token is read from the file.
+- The KV cache is sized for 64k but only pages that hold tokens count toward RSS: at the 15k
+  working size it is about 0.3 GB, not 1.3 GB. The GPU path allocates it in growing chunks so a
+  15k conversation never pays for 64k (planned; expected 1 GB less RSS at 15k).
+- With a 10 GB peak RSS target, the expert cache gets about 6.5 GB at 15k context, not 7.5 GB.
+  `tools/round1b_sim.py` sizes the cache this way for 9, 9.5 and 10 GB targets.
+- Delta-net state: 30 layers x 32 heads x 128 x 128 floats = 63 MB, read and written every token.
+  At an assumed 120 GB/s that is about 1 ms per token (3% of the budget at 30 t/s). Keeping it
+  in f32 is required for token-exact output.
+
+## Decode attention at 15k context
+
+- 10 full-attention layers x 15k tokens x 2 kv heads x (256 + 256) bytes = 154 MB of 8-bit K/V
+  per token. The split-K kernel reads each K/V row once for all 8 query heads of its kv head.
+  At an assumed 100 GB/s effective that is 1.5 ms per token. `qe-gpu test` times it at 15k.
 
 ## Sync points per decode token (to measure in round 2)
 

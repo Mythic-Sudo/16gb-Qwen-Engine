@@ -43,6 +43,21 @@ library. Python is used for tooling and tests only.
 - Checkpoint the linear-attention recurrent state at the end of a shared prefix for warm reuse:
   standard prefix caching applied to recurrent state.
 - One simdgroup per few rows with simd_sum reductions for quantized GEMV: general Metal practice.
+- Split-K decode attention (keys split into chunks, partial softmax per chunk, log-sum-exp merge):
+  Flash-Decoding (Dao et al., 2023).
+- Serve all query heads of a kv head from one K/V read in decode attention: grouped-query
+  attention (Ainslie et al., 2023) and its common decode kernels.
+- LRFU replacement (one decayed score combining recency and frequency): Lee et al., "LRFU: A
+  spectrum of policies that subsumes LRU and LFU" (IEEE Trans. Computers, 2001).
+- Predict the next MoE layer's experts by applying its router to the current input:
+  Pre-gated MoE (Hwang et al., 2024) and AdapMoE-style expert prefetching.
+- Gated delta rule for the linear-attention layers: Gated Delta Networks (Yang et al., 2024).
+  The engine follows the formulas, written independently.
+- Hyper-connections (several residual streams mixed by static and dynamic weights): Zhu et al.,
+  "Hyper-Connections" (2024). The exact form in this model is assumed until the dump arrives.
+- Per-layer embedding rows (PLE): Gemma 3n model description. Form assumed until the dump.
+- Run GPU kernels on CPU threads with emulated simdgroups to test them without a GPU: general
+  practice (GPU emulators); the shim here is written from scratch.
 - Byte-level BPE with a regex pre-tokenizer: GPT-2 tokenizer design; the split pattern is the
   Qwen2 pre-tokenizer specification.
 

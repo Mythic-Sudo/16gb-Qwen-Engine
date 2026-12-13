@@ -20,6 +20,16 @@ Optional: start your reference server (MoEShift or llama-server) with the same m
 `REF_URL=http://127.0.0.1:<port>` (and `REF_PID=<its pid>` for its peak RSS). The run then
 also collects reference token ids and benchmarks that server with the same client.
 
+## Round 1b run (one command)
+
+    ./run_round1b.sh /path/to/model.gguf          # or the -00001-of-0000N.gguf file of a split model
+
+Runs the CPU reference engine on the real model for the first time, checks its token ids against
+round 1's reference files (found in `results/round1_*/ref`, or set `REF_URL` to a running
+reference server), records a routing trace, replays it through the cache simulator with this
+Mac's SSD numbers, and times the GPU decode kernels. Packs `results/round1b_<host>_<time>.tar.gz`.
+About 20 to 60 minutes; `QUICK=1` for a shorter run.
+
 ## Tools
 
     build/qe info <model.gguf> [--all-kv]       metadata, tensor families, expert layout
@@ -29,7 +39,14 @@ also collects reference token ids and benchmarks that server with the same clien
     build/qe tokenize <model.gguf> [-|text]     token ids (JSON); --pieces shows pre-tokens
     build/qe detokenize <model.gguf> ids...     bytes of tokens
     build/qe expert-bench <model.gguf> [--cache] random expert reads from SSD
-    build/qe-gpu test [model.gguf]              Metal kernels: correctness and GB/s per format
+    build/qe-gpu test [model.gguf]              Metal kernels: correctness and speed (GEMV, attention, delta-net)
+    build/qe arch <model.gguf> [--map file]     layer description; lists unmapped tensors (exit 2)
+    build/qe run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--expert-cache-gb G]
+                 [--trace routing.txt] [--json out.json] [--logits out.f32] [--f32-kv] [--no-prefetch]
+                                                CPU reference engine, greedy; the correctness oracle
+    python3 tests/check_ref.py --model M --ref DIR   token ids vs reference files
+    build/cache_sim [--trace routing.txt] ...   expert cache simulator (results are simulated)
+    python3 tools/round1b_sim.py --dump d.json --run r.json --trace t.txt [--ssd s.json]
     build/metalbench, build/ssdbench <file>, build/cpubw    hardware probes (--json out)
     python3 tools/gguf_dump.py <model.gguf> [--json out]    header dump, no dependencies
     python3 tools/limits.py [--dump d.json] [--hw dir] [--quant IQ4_XS] --md   limits
@@ -46,8 +63,8 @@ Request fields: `messages`, `stream`, `max_tokens` / `max_completion_tokens`, `t
 `chat_template_kwargs.enable_thinking`. Reasoning streams as `reasoning_content`. The last chunk
 carries `usage` (with `prompt_tokens_details.cached_tokens`) and `timings`.
 
-Round 1 ships the server with the stub backend only; `-m` without `--stub` says the model
-backend arrives in a later round.
+`-m` runs the CPU reference engine (correct but slow; the GPU backend comes in round 2). Extra
+flags: `--threads N`, `--expert-cache-gb G`, `--ctx N`, `--f32-kv`, `--map file`.
 
 ## Benchmark
 

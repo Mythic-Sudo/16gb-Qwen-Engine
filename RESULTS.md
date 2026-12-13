@@ -35,6 +35,12 @@ Labels: **verified** (checked here), **measured here** (Linux container CPU, not
 | 16 | more guesses per layer (12 instead of 8), lookahead 2 layers | simulator | **simulated**: 15.9 and 17.5 t/s vs 18.1; worse | rejected |
 | 17 | one read per expert (repacked file) instead of gate/up/down | simulator | **simulated**: +2.5% | yes, needs a repack tool |
 | 18 | OS file cache as a second level (pread without F_NOCACHE) | simulator, 2 GB | **simulated**: 0% hits. It is inclusive and smaller than our cache, so it only holds what we already have | rejected |
+| 19 | Metal decode-layer kernels: strided RMSNorm, gated RMSNorm, RoPE (NeoX and adjacent), 8-bit KV store, split-K decode attention (one threadgroup per kv head and key chunk serves all 8 query heads, so K/V are read once), log-sum-exp combine with output gate, delta-net unpack/conv/qk-norm/step, router top-k | the kernels run unchanged on CPU threads (thread-per-GPU-thread shim with real simdgroup barriers) against plain double-precision math at real head sizes: 300-token attention with GQA 8, 3 delta-net layouts over 5 steps, router ties for 3 modes | **verified (CPU threads)**: max relative error 4.6e-7; KV quantization bit-identical; tie order matches. A deliberate 1% change to the attention scale fails the test | yes |
+| 20 | `qe-gpu test` runs those kernels on real Metal: correctness vs the CPU, attention timed at 15k context for key chunks 32 to 256, delta-net chain time per layer | Objective-C++ check against stub headers | builds; correctness and timing come from the Mac (round 1b) | yes, pending numbers |
+| 21 | GGUF split files: all shards opened as one offset space (mmap per shard, expert reads span shards) | toy model written as 3 split files, CPU engine with the expert cache | **verified**: identical logits and tokens to the single file | yes |
+| 22 | `qe run --trace` also measures next-layer expert prediction recall (this layer's input through the next router, top-k and top-k+4 guesses) | toy model | works; the real recall replaces the simulator's assumed 0.7 to 0.9 | yes |
+| 23 | `tools/round1b_sim.py`: replays the real trace with the Mac's SSD numbers and real recall, sizing the cache for 9, 9.5 and 10 GB peak RSS (resident tensors, 15k KV and 0.6 GB overhead subtracted) | dry run on the toy model | runs; real numbers from round 1b | yes |
+| 24 | `run_round1b.sh`: one command for the steps above plus a token-id check against round 1's reference files | dry run on Linux with the toy model | all steps run | yes |
 
 ### Simulated decode speed (t/s) by routing statistics
 
@@ -74,5 +80,9 @@ statistics. IQ4_XS clears 30 t/s only with strongly skewed routing (alpha 1.2) o
 - The SSD benchmark crashed on files under 64 MiB. It now refuses them with a message.
 - A repeated chat prompt reused 0 tokens: the only state checkpoint sat after the last prompt token,
   past the reusable point. Moved it to just before the last token.
+- The threaded Metal shim defined `thread` as a macro before `<thread>` was used, which broke
+  the build. Moved the address-space macros after the shim's own code.
+- Without split-file support the engine would have read only the first shard of a split model.
+  Found while writing the round 1b script; fixed in iteration 21.
 - A prefetch-queue limit of 1<<30 overflowed when multiplied by reads per expert, which disabled
   prefetch silently in the simulator. Fixed.
