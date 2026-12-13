@@ -483,31 +483,95 @@ void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
 }
 
 // ---------------------------------------------------------------- one token through the model
+// per-layer embeddings, gemma3n-style (assumption): inputs_l = (norm_l(P x0 / sqrt(d)) + E[tok]_l * sqrt(p)) / sqrt(2)
+bool CpuModel::ple_on() const { return cfg_.ple_dim > 0 && cfg_.gt("ple_embd"); }
+
+void CpuModel::ple_begin(int32_t tok, const float* x) {
+    const int d = cfg_.n_embd, pd = cfg_.ple_dim, nl = cfg_.n_layer;
+    ple_inputs_.assign((size_t)nl * pd, 0.f);
+    const GTensor* pe = cfg_.gt("ple_embd");
+    std::vector<float> e((size_t)nl * pd), pr((size_t)nl * pd);
+    dequant_row(pe->type, file_.tensor_data(*pe) + (uint64_t)tok * qrow_bytes(pe->type, pe->ne[0]), e.data(), (int64_t)nl * pd);
+    if (const GTensor* pm = cfg_.gt("ple_model_proj")) matvec(pm, 0, (int64_t)nl * pd, x, pr.data());
+    const float s1 = 1.0f / std::sqrt((float)d), s2 = std::sqrt((float)pd), s3 = 1.0f / std::sqrt(2.0f);
+    for (int l = 0; l < nl; ++l) {
+        float* p = &pr[(size_t)l * pd];
+        for (int i = 0; i < pd; ++i) p[i] *= s1;
+        rmsnorm(p, cfg_.gt("ple_proj_norm"), p, pd, cfg_.norm_plus_one);
+        for (int i = 0; i < pd; ++i) ple_inputs_[(size_t)l * pd + i] = (p[i] + e[(size_t)l * pd + i] * s2) * s3;
+    }
+}
+
+// adds layer il's per-layer embedding contribution to every residual row (rows x d)
+void CpuModel::ple_apply(int il, float* res, int rows) {
+    const LayerDesc& L = cfg_.layers[il];
+    if (!L.has("ple_gate") || !L.has("ple_proj")) return;
+    const int d = cfg_.n_embd, pd = cfg_.ple_dim;
+    std::vector<float> g((size_t)pd), p((size_t)d);
+    matvec(L.get("ple_gate"), 0, pd, res, g.data());
+    for (int i = 0; i < pd; ++i) g[i] = gelu_tanh(g[i]) * ple_inputs_[(size_t)il * pd + i];
+    matvec(L.get("ple_proj"), 0, d, g.data(), p.data());
+    rmsnorm(p.data(), L.get("ple_post_norm"), p.data(), d, cfg_.norm_plus_one);
+    for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < d; ++i) res[(size_t)r * d + i] += p[i];
+}
+
+// Hyper-connection sublayer wrapper (assumed form, after the Hyper-Connections paper).
+// static: (n+1) x (n+1) row-major, row 0 = [unused, beta_1..n], row 1+i = [alpha_m_i, alpha_r_i,1..n]
+// dyn (optional): d -> n+2 rows; per residual row i, from RMSNorm(H_i):
+//   [alpha_m_i, alpha_r_i,*] += s0 * tanh(W[0..n] h), beta_i += s1 * tanh(W[n+1] h)
+// sublayer input = sum_i alpha_m_i H_i; after it: H'_i = sum_j alpha_r_j,i H_j + beta_i * out
+void CpuModel::hc_pre(const LayerDesc& L, const char* pre, const std::vector<float>& H, HcCoef& co, float* in) {
+    const int n = cfg_.hc_n, d = cfg_.n_embd;
+    std::string ps(pre);
+    const std::vector<float>& S = vec(L.get((ps + "_static").c_str()));
+    const int m = n + 1;
+    co.wa.assign((size_t)n, 0.f);
+    co.wr.assign((size_t)n * n, 0.f);
+    co.wb.assign((size_t)n, 0.f);
+    for (int i = 0; i < n; ++i) {
+        co.wb[i] = S[1 + i];
+        co.wa[i] = S[(size_t)(1 + i) * m];
+        for (int j = 0; j < n; ++j) co.wr[(size_t)i * n + j] = S[(size_t)(1 + i) * m + 1 + j];
+    }
+    if (cfg_.hc_mode == "dynamic_tanh" && L.has((ps + "_dyn").c_str())) {
+        const GTensor* W = L.get((ps + "_dyn").c_str());
+        const std::vector<float>& sc = vec(L.get((ps + "_scale").c_str()));
+        std::vector<float> hn((size_t)d), dyn((size_t)(n + 2));
+        for (int i = 0; i < n; ++i) {
+            rmsnorm(&H[(size_t)i * d], L.get((ps + "_norm").c_str()), hn.data(), d, false);
+            matvec(W, 0, n + 2, hn.data(), dyn.data());
+            co.wa[i] += sc[0] * std::tanh(dyn[0]);
+            for (int j = 0; j < n; ++j) co.wr[(size_t)i * n + j] += sc[0] * std::tanh(dyn[1 + j]);
+            co.wb[i] += sc[1] * std::tanh(dyn[n + 1]);
+        }
+    }
+    std::fill(in, in + d, 0.f);
+    for (int i = 0; i < n; ++i)
+        for (int k2 = 0; k2 < d; ++k2) in[k2] += co.wa[i] * H[(size_t)i * d + k2];
+}
+
+void CpuModel::hc_post(std::vector<float>& H, const HcCoef& co, const float* out) {
+    const int n = cfg_.hc_n, d = cfg_.n_embd;
+    std::vector<float> nh((size_t)n * d, 0.f);
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+            float w = co.wr[(size_t)j * n + i];
+            if (w == 0) continue;
+            for (int k2 = 0; k2 < d; ++k2) nh[(size_t)i * d + k2] += w * H[(size_t)j * d + k2];
+        }
+    for (int i = 0; i < n; ++i)
+        for (int k2 = 0; k2 < d; ++k2) nh[(size_t)i * d + k2] += co.wb[i] * out[k2];
+    H.swap(nh);
+}
+
 void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
     const int d = cfg_.n_embd;
     const GTensor* te = cfg_.gt("tok_embd");
-    std::vector<float> x((size_t)d), a((size_t)d), t((size_t)d), bvec((size_t)d);
+    std::vector<float> x((size_t)d), a((size_t)d), t((size_t)d), bvec((size_t)d), in((size_t)d);
     dequant_row(te->type, file_.tensor_data(*te) + (uint64_t)tok * qrow_bytes(te->type, te->ne[0]), x.data(), d);
-
-    // per-layer embeddings, gemma3n-style (assumption): inputs_l = (norm_l(P x0 / sqrt(d)) + E[tok]_l * sqrt(p)) / sqrt(2)
-    const int pd = cfg_.ple_dim;
-    const bool ple = pd > 0 && cfg_.gt("ple_embd");
-    if (ple) {
-        const int nl = cfg_.n_layer;
-        ple_inputs_.assign((size_t)nl * pd, 0.f);
-        const GTensor* pe = cfg_.gt("ple_embd");
-        std::vector<float> e((size_t)nl * pd), pr((size_t)nl * pd);
-        dequant_row(pe->type, file_.tensor_data(*pe) + (uint64_t)tok * qrow_bytes(pe->type, pe->ne[0]), e.data(), (int64_t)nl * pd);
-        if (const GTensor* pm = cfg_.gt("ple_model_proj")) matvec(pm, 0, (int64_t)nl * pd, x.data(), pr.data());
-        const float s1 = 1.0f / std::sqrt((float)d), s2 = std::sqrt((float)pd), s3 = 1.0f / std::sqrt(2.0f);
-        for (int l = 0; l < nl; ++l) {
-            float* p = &pr[(size_t)l * pd];
-            for (int i = 0; i < pd; ++i) p[i] *= s1;
-            rmsnorm(p, cfg_.gt("ple_proj_norm"), p, pd, cfg_.norm_plus_one);
-            for (int i = 0; i < pd; ++i) ple_inputs_[(size_t)l * pd + i] = (p[i] + e[(size_t)l * pd + i] * s2) * s3;
-        }
-    }
-
+    const bool ple = ple_on();
+    if (ple) ple_begin(tok, x.data());
     // hyper-connections (assumed form, see load()): residual kept as n copies H[n][d]
     const int n = cfg_.hc_n;
     std::vector<float> H;
@@ -515,79 +579,25 @@ void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
         H.assign((size_t)n * d, 0.f);
         for (int r = 0; r < n; ++r) std::memcpy(&H[(size_t)r * d], x.data(), (size_t)d * 4);
     }
-    // Hyper-connection sublayer wrapper (assumed form, after the Hyper-Connections paper).
-    // static: (n+1) x (n+1) row-major, row 0 = [unused, beta_1..n], row 1+i = [alpha_m_i, alpha_r_i,1..n]
-    // dyn (optional): d -> n+2 rows; per residual row i, from RMSNorm(H_i):
-    //   [alpha_m_i, alpha_r_i,*] += s0 * tanh(W[0..n] h), beta_i += s1 * tanh(W[n+1] h)
-    // sublayer input = sum_i alpha_m_i H_i; after it: H'_i = sum_j alpha_r_j,i H_j + beta_i * out
-    auto hc_pre = [&](const LayerDesc& L, const char* pre, std::vector<float>& wa, std::vector<float>& wr,
-                      std::vector<float>& wb) {
-        std::string ps(pre);
-        const std::vector<float>& S = vec(L.get((ps + "_static").c_str()));
-        const int m = n + 1;
-        wa.assign((size_t)n, 0.f);
-        wr.assign((size_t)n * n, 0.f);
-        wb.assign((size_t)n, 0.f);
-        for (int i = 0; i < n; ++i) {
-            wb[i] = S[1 + i];
-            wa[i] = S[(size_t)(1 + i) * m];
-            for (int j = 0; j < n; ++j) wr[(size_t)i * n + j] = S[(size_t)(1 + i) * m + 1 + j];
-        }
-        if (cfg_.hc_mode == "dynamic_tanh" && L.has((ps + "_dyn").c_str())) {
-            const GTensor* W = L.get((ps + "_dyn").c_str());
-            const std::vector<float>& sc = vec(L.get((ps + "_scale").c_str()));
-            std::vector<float> hn((size_t)d), dyn((size_t)(n + 2));
-            for (int i = 0; i < n; ++i) {
-                rmsnorm(&H[(size_t)i * d], L.get((ps + "_norm").c_str()), hn.data(), d, false);
-                matvec(W, 0, n + 2, hn.data(), dyn.data());
-                wa[i] += sc[0] * std::tanh(dyn[0]);
-                for (int j = 0; j < n; ++j) wr[(size_t)i * n + j] += sc[0] * std::tanh(dyn[1 + j]);
-                wb[i] += sc[1] * std::tanh(dyn[n + 1]);
-            }
-        }
-        std::vector<float> in((size_t)d, 0.f);
-        for (int i = 0; i < n; ++i)
-            for (int k2 = 0; k2 < d; ++k2) in[k2] += wa[i] * H[(size_t)i * d + k2];
-        return in;
-    };
-    auto hc_post = [&](const std::vector<float>& wr, const std::vector<float>& wb, const float* out) {
-        std::vector<float> nh((size_t)n * d, 0.f);
-        for (int j = 0; j < n; ++j)
-            for (int i = 0; i < n; ++i) {
-                float w = wr[(size_t)j * n + i];
-                if (w == 0) continue;
-                for (int k2 = 0; k2 < d; ++k2) nh[(size_t)i * d + k2] += w * H[(size_t)j * d + k2];
-            }
-        for (int i = 0; i < n; ++i)
-            for (int k2 = 0; k2 < d; ++k2) nh[(size_t)i * d + k2] += wb[i] * out[k2];
-        H.swap(nh);
-    };
-
+    HcCoef co;
     for (int il = 0; il < cfg_.n_layer; ++il) {
         const LayerDesc& L = cfg_.layers[il];
-        std::vector<float> wa, wr, wb, in;
         const float* xin = x.data();
-        if (n > 1) { in = hc_pre(L, "hc_attn", wa, wr, wb); xin = in.data(); }
+        if (n > 1) { hc_pre(L, "hc_attn", H, co, in.data()); xin = in.data(); }
         rmsnorm(xin, L.get("attn_norm"), a.data(), d, cfg_.norm_plus_one);
         if (L.kind == LayerKind::FULL_ATTN) attn_full(il, a.data(), pos, t.data());
         else delta_net(il, a.data(), t.data());
-        if (n > 1) hc_post(wr, wb, t.data());
+        if (n > 1) hc_post(H, co, t.data());
         else for (int i = 0; i < d; ++i) x[i] += t[i];
-        if (n > 1) { in = hc_pre(L, "hc_ffn", wa, wr, wb); xin = in.data(); }
+        if (n > 1) { hc_pre(L, "hc_ffn", H, co, in.data()); xin = in.data(); }
         else xin = x.data();
         rmsnorm(xin, L.get("ffn_norm"), bvec.data(), d, cfg_.norm_plus_one);
         ffn(il, bvec.data(), t.data(), bvec.data());
-        if (n > 1) hc_post(wr, wb, t.data());
+        if (n > 1) hc_post(H, co, t.data());
         else for (int i = 0; i < d; ++i) x[i] += t[i];
-        if (ple && L.has("ple_gate") && L.has("ple_proj")) {
-            const float* xr = n > 1 ? &H[0] : x.data();
-            std::vector<float> g((size_t)pd), p((size_t)d);
-            matvec(L.get("ple_gate"), 0, pd, xr, g.data());
-            for (int i = 0; i < pd; ++i) g[i] = gelu_tanh(g[i]) * ple_inputs_[(size_t)il * pd + i];
-            matvec(L.get("ple_proj"), 0, d, g.data(), p.data());
-            rmsnorm(p.data(), L.get("ple_post_norm"), p.data(), d, cfg_.norm_plus_one);
-            if (n > 1) for (int r = 0; r < n; ++r) for (int i = 0; i < d; ++i) H[(size_t)r * d + i] += p[i];
-            else for (int i = 0; i < d; ++i) x[i] += p[i];
+        if (ple) {
+            if (n > 1) ple_apply(il, H.data(), n);
+            else ple_apply(il, x.data(), 1);
         }
     }
     if (n > 1) {  // collapse the n copies (sum; assumption)

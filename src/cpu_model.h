@@ -78,6 +78,12 @@ protected:
     void matvec_ptr(uint32_t type, const uint8_t* base, uint64_t row_bytes, int64_t rows, int64_t cols, const float* x, float* y);
     const std::vector<float>& vec(const GTensor* t);
     void rmsnorm(const float* x, const GTensor* w, float* y, int n, bool plus_one);
+    struct HcCoef { std::vector<float> wa, wr, wb; };
+    void hc_pre(const LayerDesc& L, const char* pre, const std::vector<float>& H, HcCoef& co, float* in);
+    void hc_post(std::vector<float>& H, const HcCoef& co, const float* out);
+    bool ple_on() const;
+    void ple_begin(int32_t tok, const float* x);
+    void ple_apply(int il, float* res, int rows);
     virtual void restore(const Snapshot& s);
     virtual void take_snapshot();
 

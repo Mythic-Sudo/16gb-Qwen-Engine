@@ -62,10 +62,9 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     dev_ = dev;
     gopt_ = g;
     const ArchConfig& c = cfg_;
-    if (c.hc_n > 1 || (c.ple_dim > 0 && c.gt("ple_embd"))) {
-        *err = "GPU path: hyper-connections and per-layer embeddings are not on the device yet (use the CPU engine)";
-        return false;
-    }
+    if (c.hc_n > 1 || ple_on())
+        std::fprintf(stderr, "gpu: hyper-connection / per-layer-embedding math runs on the CPU between device steps "
+                             "(extra syncs per layer until the real forms are known)\n");
     if (!o.kv_q8) { *err = "GPU path needs the 8-bit KV cache"; return false; }
     if (c.n_head_kv > 0 && c.n_head / c.n_head_kv > 16) { *err = "GPU attention supports at most 16 query heads per KV head"; return false; }
     // the CPU state is not used on this path
@@ -552,16 +551,45 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
             cs[rd / 2 + i] = (float)std::sin(th);
         }
     }
+    const int n = c.hc_n;
+    const bool ple = ple_on();
+    if (ple) ple_begin(tok, x_.as<float>());
+    std::vector<float> H;
+    HcCoef co;
+    if (n > 1) {
+        H.assign((size_t)n * d, 0.f);
+        for (int r = 0; r < n; ++r) std::memcpy(&H[(size_t)r * d], x_.host, (size_t)d * 4);
+    }
     for (int il = 0; il < c.n_layer; ++il) {
         const LayerDesc& L = c.layers[il];
         const LayerW& w = lw_[il];
+        // with hyper-connections the residual rows live on the host; x_ carries the mixed sublayer input
+        if (n > 1) hc_pre(L, "hc_attn", H, co, x_.as<float>());
         norm_rows(x_, 0, w.attn_norm, a_, 0, d, 1, d, c.norm_plus_one);
         if (L.kind == LayerKind::FULL_ATTN) attn_layer(il, pos);
         else delta_layer(il);
-        add(x_, t_, d);
+        if (n > 1) {
+            flush();
+            hc_post(H, co, t_.as<float>());
+            hc_pre(L, "hc_ffn", H, co, x_.as<float>());
+        } else {
+            add(x_, t_, d);
+        }
         norm_rows(x_, 0, w.ffn_norm, b_, 0, d, 1, d, c.norm_plus_one);
         ffn_layer(il);
-        add(x_, t_, d);
+        if (n > 1) {
+            flush();
+            hc_post(H, co, t_.as<float>());
+            if (ple) ple_apply(il, H.data(), n);
+        } else {
+            add(x_, t_, d);
+            if (ple) { flush(); ple_apply(il, x_.as<float>(), 1); }
+        }
+    }
+    if (n > 1) {  // collapse the n copies (sum, as the CPU path)
+        float* x = x_.as<float>();
+        std::fill(x, x + d, 0.f);
+        for (int r = 0; r < n; ++r) for (int i = 0; i < d; ++i) x[i] += H[(size_t)r * d + i];
     }
     if (want_logits) {
         norm_rows(x_, 0, out_norm_, a_, 0, d, 1, d, c.norm_plus_one);
