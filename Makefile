@@ -49,8 +49,8 @@ build/cpubw: hwbench/cpubw.cpp | build
 build/metalbench: hwbench/metalbench.mm | build
 	$(CXX) $(OBJCXXFLAGS) $< -o $@ $(FRAMEWORKS)
 
-build/qe-gpu: src/gpu_test.mm src/metal_kernels.inc $(CORE_OBJ) | build
-	$(CXX) $(OBJCXXFLAGS) -Isrc src/gpu_test.mm $(CORE_OBJ) -o $@ $(FRAMEWORKS) $(LDFLAGS)
+build/qe-gpu: src/gpu_test.mm src/metal_ctx.mm src/metal_kernels.inc src/*.h $(CORE_OBJ) | build
+	$(CXX) $(OBJCXXFLAGS) -Isrc src/gpu_test.mm src/metal_ctx.mm $(CORE_OBJ) -o $@ $(FRAMEWORKS) $(LDFLAGS)
 
 # Metal shader source is embedded as a string and compiled at runtime (no Metal toolchain needed)
 src/metal_kernels.inc: src/kernels.metal tools/embed.py

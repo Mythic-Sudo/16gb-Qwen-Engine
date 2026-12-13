@@ -1,0 +1,47 @@
+// Original code.
+#include "metal_ctx.h"
+#include "quant.h"
+#include "metal_kernels.inc"
+#include <cctype>
+
+namespace qe {
+
+bool MetalCtx::init(std::string* err) {
+    dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { *err = "no Metal device"; return false; }
+    queue = [dev newCommandQueue];
+    std::string src;
+    for (const char* part : QE_METAL_SRC_PARTS) src += part;
+    NSError* e = nil;
+    lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:nil error:&e];
+    if (!lib) {
+        *err = std::string("Metal compile failed: ") + (e ? e.localizedDescription.UTF8String : "?");
+        return false;
+    }
+    return true;
+}
+
+id<MTLComputePipelineState> MetalCtx::pipe(const std::string& name) {
+    auto it = pipes.find(name);
+    if (it != pipes.end()) return it->second;
+    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+    if (!fn) return nil;
+    NSError* e = nil;
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&e];
+    pipes[name] = p;
+    return p;
+}
+
+id<MTLBuffer> MetalCtx::buffer(size_t bytes) {
+    return [dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared];
+}
+
+std::string gemv_kernel_name(uint32_t type) {
+    const char* n = qname(type);
+    if (!n || !qtraits(type).dequant) return "";
+    std::string s = "gemv_";
+    for (const char* p = n; *p; ++p) s += (char)std::tolower((unsigned char)*p);
+    return s;
+}
+
+}  // namespace qe
