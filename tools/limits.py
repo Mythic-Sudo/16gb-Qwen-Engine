@@ -28,7 +28,8 @@ ASSUMED_ARCH = {  # labeled assumption: Qwen3.5-35B-A3B-like layout
     "file_types": {"experts": "IQ3_XXS", "dense": "IQ4_XS", "head": "Q6_K", "embd": "Q4_K"},
 }
 ASSUMED_HW = {"gpu_read_GBps": 150.0, "cpu_read_GBps": 110.0, "ssd_rand_1M_GBps": 3.0, "ssd_seq_GBps": 3.5,
-              "dispatch_gpu_us": 2.0, "event_pingpong_us": 30.0, "working_set_GB": 11.0, "memsize_GB": 16.0}
+              "dispatch_gpu_us": 2.0, "event_pingpong_us": 30.0, "working_set_GB": 11.0, "memsize_GB": 16.0,
+              "matrix_TFLOPS": 8.0}
 
 
 def assumed_params(a):
@@ -111,6 +112,9 @@ def load_hw(d):
         return hw, src
     try:
         m = json.load(open(os.path.join(d, "metalbench.json")))
+        peaks = [m.get(k, -1) for k in ("mma_f16_TFLOPS", "mma_f32_TFLOPS", "fma_TFLOPS")]
+        if max(peaks) > 0:
+            hw["matrix_TFLOPS"], src["matrix_TFLOPS"] = max(peaks), "measured"
         for k in ("gpu_read_GBps", "dispatch_gpu_us", "event_pingpong_us"):
             if k in m:
                 hw[k], src[k] = float(m[k]), "measured"
@@ -196,6 +200,12 @@ def main():
         rows.append({"hit_rate": hit, "miss_MB_per_tok": miss_bytes / 1e6, "ssd_ms": t_ssd * 1e3,
                      "decode_tps_bound": 1 / t, "ssd_GBps_needed_for_30tps": miss_bytes * 30 / 1e9})
     prefill_stream = total_experts / (hw["ssd_seq_GBps"] * 1e9)
+    # prefill compute: 2 FLOP per active weight (no LM head except the last token) + causal attention
+    active_params = params["dense"] + expert_one_params * k_used * n_layer
+    attn_flops = 2 * 2 * 4096 * ctx * ctx / 2 * n_full  # assumes q heads x head dim = 4096
+    prefill_flops = 2 * active_params * ctx + attn_flops
+    eff = 0.5  # share of peak reached by dequantize + matrix kernels (assumption)
+    prefill_s = max(prefill_flops / (hw["matrix_TFLOPS"] * 1e12 * eff), prefill_stream)
     res = {
         "quant": quant, "arch_source": arch_src, "hw_source": hw_src, "hw": hw,
         "bytes_GB": {k: v / 1e9 for k, v in b.items()},
@@ -211,6 +221,7 @@ def main():
         "decode_tps_ceiling_all_resident": 1 / (t_gpu + dispatch),
         "decode_by_hit_rate": rows,
         "prefill_layer_major_expert_stream_s": prefill_stream,
+        "prefill_TFLOP": prefill_flops / 1e12, "prefill_s_est": prefill_s, "prefill_tps_est": ctx / prefill_s,
         "notes": notes + ["Decode needs ~1 hit rate row: measured hit rate replaces the table in round 2.",
                           "Lossless speculative decoding (n-gram table / prompt lookup) can add tokens per weight pass; not counted here."],
     }
@@ -223,7 +234,8 @@ def main():
         print(f"- Read every token besides experts (dense, head, KV at {ctx} ctx, recurrent state): {res['resident_MB_per_token']:.0f} MB")
         print(f"- Under a {budget/1e9:.0f} GB budget: resident {res['resident_GB']:.2f} GB, expert cache {res['expert_cache_GB']:.2f} GB = {100*cache_frac:.0f}% of experts; OS page cache may hold ~{res['os_page_cache_extra_GB']:.1f} GB more")
         print(f"- GPU time per token with every expert hit: {res['gpu_ms_per_token_all_hits']:.1f} ms, ceiling {res['decode_tps_ceiling_all_resident']:.0f} t/s")
-        print(f"- Cold prefill must stream all experts once: {prefill_stream:.1f} s at {hw['ssd_seq_GBps']:.1f} GB/s sequential\n")
+        print(f"- Cold prefill must stream all experts once: {prefill_stream:.1f} s at {hw['ssd_seq_GBps']:.1f} GB/s sequential")
+        print(f"- Cold prefill of {ctx} tokens: {prefill_flops/1e12:.0f} TFLOP; at half of {hw['matrix_TFLOPS']:.1f} TFLOPS peak about {prefill_s:.0f} s, {ctx/prefill_s:.0f} t/s\n")
         print("| expert hit rate | SSD MB/token | SSD ms | decode bound t/s | SSD GB/s needed for 30 t/s |")
         print("|---|---|---|---|---|")
         for r in rows:

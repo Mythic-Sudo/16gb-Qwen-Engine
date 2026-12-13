@@ -33,6 +33,43 @@ static double median(std::vector<double> v) {
     return v.empty() ? 0 : v[v.size() / 2];
 }
 
+// Compute peaks for the prefill estimate, compiled separately so a compile problem here cannot
+// take the bandwidth probes down with it.
+static const char* PEAK_SRC = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void fma_peak(device float* o [[buffer(0)]], constant uint& iters [[buffer(1)]],
+                     uint id [[thread_position_in_grid]]) {
+    float4 a0 = float4(float(id) * 1e-7f), a1 = a0 + 1e-3f, a2 = a0 + 2e-3f, a3 = a0 + 3e-3f;
+    const float4 b = float4(0.999f), c = float4(1e-4f);
+    for (uint i = 0; i < iters; ++i) {
+        a0 = fma(a0, b, c); a1 = fma(a1, b, c); a2 = fma(a2, b, c); a3 = fma(a3, b, c);
+        a0 = fma(a0, b, c); a1 = fma(a1, b, c); a2 = fma(a2, b, c); a3 = fma(a3, b, c);
+    }
+    o[id] = dot(a0 + a1 + a2 + a3, float4(1.0f));
+}
+template <typename T>
+kernel void mma_peak(device T* o [[buffer(0)]], constant uint& iters [[buffer(1)]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]],
+                     uint sgs [[simdgroups_per_threadgroup]]) {
+    simdgroup_matrix<T, 8, 8> a = simdgroup_matrix<T, 8, 8>(T(0.5));
+    simdgroup_matrix<T, 8, 8> b = simdgroup_matrix<T, 8, 8>(T(0.25));
+    simdgroup_matrix<T, 8, 8> c0 = simdgroup_matrix<T, 8, 8>(T(0)), c1 = c0, c2 = c0, c3 = c0;
+    for (uint i = 0; i < iters; ++i) {
+        simdgroup_multiply_accumulate(c0, a, b, c0);
+        simdgroup_multiply_accumulate(c1, a, b, c1);
+        simdgroup_multiply_accumulate(c2, a, b, c2);
+        simdgroup_multiply_accumulate(c3, a, b, c3);
+    }
+    simdgroup_matrix<T, 8, 8> r;
+    simdgroup_multiply_accumulate(r, c0, c1, c2);
+    simdgroup_multiply_accumulate(r, r, c3, c0);
+    simdgroup_store(r, o + ulong(tg * sgs + sg) * 64, 8);
+}
+template [[host_name("mma_peak_f16")]] kernel void mma_peak<half>(device half*, constant uint&, uint, uint, uint);
+template [[host_name("mma_peak_f32")]] kernel void mma_peak<float>(device float*, constant uint&, uint, uint, uint);
+)MSL";
+
 static const char* KSRC = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -186,6 +223,48 @@ int main(int argc, char** argv) {
         }
         printf("shared-event ping-pong %.1f us median (CPU signal -> GPU kernel -> CPU sees GPU signal)\n", ev_us);
 
+        // --- compute peaks (for the prefill estimate)
+        double fma_tflops = -1, mma16_tflops = -1, mma32_tflops = -1;
+        {
+            NSError* perr = nil;
+            id<MTLLibrary> plib = [dev newLibraryWithSource:[NSString stringWithUTF8String:PEAK_SRC] options:nil error:&perr];
+            if (!plib) {
+                printf("compute peak kernels did not compile: %s\n", perr ? perr.localizedDescription.UTF8String : "?");
+            } else {
+                auto timed = [&](const char* name, uint32_t iters, NSUInteger groups, NSUInteger tpg, size_t out_bytes) -> double {
+                    id<MTLFunction> fn = [plib newFunctionWithName:[NSString stringWithUTF8String:name]];
+                    if (!fn) return -1;
+                    id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&perr];
+                    if (!ps) return -1;
+                    id<MTLBuffer> ob = [dev newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
+                    double best = 1e30;
+                    for (int rep = 0; rep < 4; ++rep) {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                        [e setComputePipelineState:ps];
+                        [e setBuffer:ob offset:0 atIndex:0];
+                        [e setBytes:&iters length:4 atIndex:1];
+                        [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                        [e endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+                        best = std::min(best, cb.GPUEndTime - cb.GPUStartTime);
+                    }
+                    return best;
+                };
+                const NSUInteger G = 1024, T = 256;
+                double t = timed("fma_peak", 4096, G, T, G * T * 4);
+                if (t > 0) fma_tflops = (double)G * T * 4096 * 8 * 4 * 2 / t / 1e12;
+                t = timed("mma_peak_f16", 2048, G, T, G * (T / 32) * 64 * 2);
+                if (t > 0) mma16_tflops = (double)G * (T / 32) * 2048 * 4 * 1024 / t / 1e12;
+                t = timed("mma_peak_f32", 2048, G, T, G * (T / 32) * 64 * 4);
+                if (t > 0) mma32_tflops = (double)G * (T / 32) * 2048 * 4 * 1024 / t / 1e12;
+                printf("compute peaks          fp32 FMA %.2f TFLOPS, simdgroup matrix f16 %.2f, f32 %.2f TFLOPS\n",
+                       fma_tflops, mma16_tflops, mma32_tflops);
+            }
+        }
+
         if (!json.empty()) {
             FILE* f = fopen(json.c_str(), "w");
             if (f) {
@@ -193,11 +272,11 @@ int main(int argc, char** argv) {
                         "{\"device\": \"%s\", \"memsize\": %lld, \"wired_limit_mb\": %lld, \"recommendedMaxWorkingSetSize\": %llu, "
                         "\"maxBufferLength\": %llu, \"gpu_read_GBps\": %.3f, \"gpu_copy_GBps\": %.3f, \"cmdbuf_roundtrip_us\": %.3f, "
                         "\"dispatch_encode_us\": %.4f, \"dispatch_gpu_us\": %.4f, \"event_pingpong_us\": %.3f, "
-                        "\"pcores\": %lld, \"ecores\": %lld}\n",
+                        "\"pcores\": %lld, \"ecores\": %lld, \"fma_TFLOPS\": %.3f, \"mma_f16_TFLOPS\": %.3f, \"mma_f32_TFLOPS\": %.3f}\n",
                         dev.name.UTF8String, memsize, sysctl_ll("iogpu.wired_limit_mb"),
                         (unsigned long long)dev.recommendedMaxWorkingSetSize, (unsigned long long)dev.maxBufferLength,
                         best_read, best_copy, cb_rt, enc_us, gpu_us_per, ev_us, sysctl_ll("hw.perflevel0.physicalcpu"),
-                        sysctl_ll("hw.perflevel1.physicalcpu"));
+                        sysctl_ll("hw.perflevel1.physicalcpu"), fma_tflops, mma16_tflops, mma32_tflops);
                 fclose(f);
             }
         }

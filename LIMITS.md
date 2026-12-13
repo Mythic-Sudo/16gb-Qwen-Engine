@@ -47,6 +47,7 @@ uses a different recipe, run `./run_round1.sh` on it and the real numbers replac
 - Under a 10 GB budget: resident 2.51 GB, expert cache 7.49 GB = 44% of experts; OS page cache may hold ~3.0 GB more
 - GPU time per token with every expert hit: 16.1 ms, ceiling 62 t/s
 - Cold prefill must stream all experts once: 4.9 s at 3.5 GB/s sequential
+- Cold prefill of 15000 tokens: 92 TFLOP; at half of 8.0 TFLOPS peak about 23 s, 656 t/s
 
 | expert hit rate | SSD MB/token | SSD ms | decode bound t/s | SSD GB/s needed for 30 t/s |
 |---|---|---|---|---|
@@ -67,6 +68,7 @@ uses a different recipe, run `./run_round1.sh` on it and the real numbers replac
 - Under a 10 GB budget: resident 2.51 GB, expert cache 7.49 GB = 61% of experts; OS page cache may hold ~3.0 GB more
 - GPU time per token with every expert hit: 14.9 ms, ceiling 67 t/s
 - Cold prefill must stream all experts once: 3.5 s at 3.5 GB/s sequential
+- Cold prefill of 15000 tokens: 92 TFLOP; at half of 8.0 TFLOPS peak about 23 s, 656 t/s
 
 | expert hit rate | SSD MB/token | SSD ms | decode bound t/s | SSD GB/s needed for 30 t/s |
 |---|---|---|---|---|
@@ -101,8 +103,8 @@ uses a different recipe, run `./run_round1.sh` on it and the real numbers replac
 - Compute: about 4.7 GFLOP per token for dense plus active experts (the LM head runs only for
   the last token), plus about 18 TFLOP total for causal attention over 15k tokens in 10
   full-attention layers. Total about 89 TFLOP.
-- At an assumed 4 TFLOPS reached by dequantize-then-simdgroup-matrix kernels, that is about 22 s,
-  or about 680 t/s. If the M6 GPU's matrix hardware (Metal tensor operations) is usable, the rate
+- At an assumed 4 TFLOPS reached (half of an assumed 8 TFLOPS matrix peak), that is about 22 s,
+  or about 650 to 680 t/s. Round 1 measures the matrix peak (`metalbench`). If the M6 GPU's matrix hardware (Metal tensor operations) is usable, the rate
   could be 2x to 3x higher. Round 2 measures the matrix throughput directly.
 - I/O: a 15k-token prompt touches nearly every expert, so prefill processes layer by layer and
   streams each layer's experts once (17 GB for IQ4_XS, about 5 s at 3.5 GB/s), overlapped with
