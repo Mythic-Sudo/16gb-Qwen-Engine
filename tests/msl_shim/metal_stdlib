@@ -5,12 +5,14 @@
 // kernels can run on the CPU and be compared with reference math.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -22,39 +24,99 @@ struct uint2 { uint x, y; };
 
 #ifdef QE_SHIM_THREADS
 namespace qe_shim {
-struct Barrier {
+struct Barrier {  // generation barrier: spin (yielding) first, then sleep
     std::mutex m;
     std::condition_variable cv;
-    int n, waiting = 0;
-    unsigned gen = 0;
+    int n;
+    std::atomic<int> waiting{0};
+    std::atomic<unsigned> gen{0};
     explicit Barrier(int n_) : n(n_) {}
     void wait() {
+        const unsigned g = gen.load(std::memory_order_acquire);
+        if (waiting.fetch_add(1, std::memory_order_acq_rel) + 1 == n) {
+            waiting.store(0, std::memory_order_relaxed);
+            { std::lock_guard<std::mutex> l(m); gen.fetch_add(1, std::memory_order_acq_rel); }
+            cv.notify_all();
+            return;
+        }
+        for (int i = 0; i < 64; ++i) {
+            if (gen.load(std::memory_order_acquire) != g) return;
+            std::this_thread::yield();
+        }
         std::unique_lock<std::mutex> l(m);
-        unsigned g = gen;
-        if (++waiting == n) { waiting = 0; ++gen; cv.notify_all(); }
-        else cv.wait(l, [&] { return gen != g; });
+        cv.wait(l, [&] { return gen.load(std::memory_order_acquire) != g; });
     }
 };
 struct Simd { Barrier bar{32}; float f[32]; uint u[32]; };
 struct Ctx { Simd* sg; Barrier* tg; uint lane; };
 inline thread_local Ctx* ctx = nullptr;
-// Runs a grid of threadgroups; body(tg_pos, tid_in_tg, lane, simdgroup_index)
+// Persistent workers (creating 128 OS threads per dispatch dominated the run time).
+struct Pool {
+    std::mutex m;
+    std::condition_variable cv, done_cv;
+    std::vector<std::thread> th;
+    const std::function<void(uint)>* job = nullptr;
+    uint n_active = 0, remaining = 0;
+    unsigned gen = 0;
+    bool quit = false;
+    static Pool& get() { static Pool p; return p; }
+    ~Pool() {
+        { std::lock_guard<std::mutex> l(m); quit = true; ++gen; }
+        cv.notify_all();
+        for (auto& t : th) t.join();
+    }
+    void run(uint n, const std::function<void(uint)>& f) {
+        std::unique_lock<std::mutex> l(m);
+        while (th.size() < n) {
+            uint id = (uint)th.size();
+            th.emplace_back([this, id] {
+                unsigned seen = 0;
+                for (;;) {
+                    const std::function<void(uint)>* j;
+                    {
+                        std::unique_lock<std::mutex> lk(m);
+                        cv.wait(lk, [&] { return gen != seen; });
+                        seen = gen;
+                        if (quit) return;
+                        if (id >= n_active) continue;
+                        j = job;
+                    }
+                    (*j)(id);
+                    std::lock_guard<std::mutex> lk(m);
+                    if (--remaining == 0) done_cv.notify_all();
+                }
+            });
+        }
+        job = &f;
+        n_active = n;
+        remaining = n;
+        ++gen;
+        cv.notify_all();
+        done_cv.wait(l, [&] { return remaining == 0; });
+    }
+};
+// Runs a grid of threadgroups; body(tg_pos, tid_in_tg, lane, simdgroup_index). One OS thread
+// per GPU thread of a threadgroup; each walks every threadgroup in order, with its own barrier
+// and simdgroup state per threadgroup (threads of different simdgroups may be at different
+// threadgroups at the same moment, which is fine because threadgroups are independent).
 inline void dispatch(uint3 groups, uint tg_threads, const std::function<void(uint3, uint, uint, uint)>& body) {
-    for (uint z = 0; z < groups.z; ++z)
-        for (uint y = 0; y < groups.y; ++y)
-            for (uint x = 0; x < groups.x; ++x) {
-                Barrier tgb((int)tg_threads);
-                std::vector<Simd> sgs((tg_threads + 31) / 32);
-                std::vector<std::thread> th;
-                for (uint t = 0; t < tg_threads; ++t)
-                    th.emplace_back([&, t] {
-                        Ctx c{&sgs[t / 32], &tgb, t % 32};
-                        ctx = &c;
-                        body(uint3{x, y, z}, t, t % 32, t / 32);
-                        ctx = nullptr;
-                    });
-                for (auto& t : th) t.join();
-            }
+    struct Group { Barrier tg; std::vector<Simd> sgs; Group(uint n) : tg((int)n), sgs((n + 31) / 32) {} };
+    const size_t ng = (size_t)groups.x * groups.y * groups.z;
+    std::vector<std::unique_ptr<Group>> gs(ng);
+    for (auto& g : gs) g.reset(new Group(tg_threads));
+    auto work = [&](uint t) {
+        size_t i = 0;
+        for (uint z = 0; z < groups.z; ++z)
+            for (uint y = 0; y < groups.y; ++y)
+                for (uint x = 0; x < groups.x; ++x, ++i) {
+                    Group& g = *gs[i];
+                    Ctx c{&g.sgs[t / 32], &g.tg, t % 32};
+                    ctx = &c;
+                    body(uint3{x, y, z}, t, t % 32, t / 32);
+                    ctx = nullptr;
+                }
+    };
+    Pool::get().run(tg_threads, work);
 }
 }  // namespace qe_shim
 #endif

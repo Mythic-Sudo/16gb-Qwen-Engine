@@ -733,3 +733,42 @@ kernel void add_scaled(device float* x [[buffer(0)]], device const float* y [[bu
                        constant float& s [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     x[i] += y[i] * s;
 }
+
+// ================================================================ forward-pass glue kernels
+struct SwArgs { uint ff; uint gstride; uint n; };  // n = matrices * ff
+// y[j*ff + r] = silu(g[j*gstride + r]) * u[j*gstride + r]  (gate/up per expert, separate or fused rows)
+kernel void swiglu_s(device const float* g [[buffer(0)]], device const float* u [[buffer(1)]],
+                     device float* y [[buffer(2)]], constant SwArgs& a [[buffer(3)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    const uint j = i / a.ff, r = i - j * a.ff;
+    const float v = g[ulong(j) * a.gstride + r];
+    y[i] = v / (1.0f + exp(-v)) * u[ulong(j) * a.gstride + r];
+}
+
+struct MixArgs { uint d; uint k; uint accumulate; };
+// out[i] (+)= sum_j w[j] * ys[j*d + i], experts summed in index order (same order as the CPU path)
+kernel void moe_combine(device const float* ys [[buffer(0)]], device const float* w [[buffer(1)]],
+                        device float* out [[buffer(2)]], constant MixArgs& a [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i >= a.d) return;
+    float s = a.accumulate ? out[i] : 0.0f;
+    for (uint j = 0; j < a.k; ++j) s += w[j] * ys[ulong(j) * a.d + i];
+    out[i] = s;
+}
+
+// x[i] += y[i] * sigmoid(s[0])   (shared-expert gate computed on the device)
+kernel void add_sig(device float* x [[buffer(0)]], device const float* y [[buffer(1)]],
+                    device const float* s [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    x[i] += y[i] * (1.0f / (1.0f + exp(-s[0])));
+}
+
+// x[i] *= s
+kernel void scale_f32(device float* x [[buffer(0)]], constant float& s [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    x[i] *= s;
+}
+
+// y[i] = x[i]
+kernel void copy_f32(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    y[i] = x[i];
+}

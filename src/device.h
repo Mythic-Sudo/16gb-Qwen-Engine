@@ -1,0 +1,57 @@
+// A small compute-device interface so one forward-pass implementation can drive Metal on the Mac
+// and, for tests on any machine, the same kernel source run on CPU threads (tests/msl_shim).
+// Buffers are always CPU-visible (Apple unified memory). Original code.
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace qe {
+
+struct DBuf {
+    void* host = nullptr;  // CPU address of the contents
+    size_t bytes = 0;
+    void* native = nullptr;  // id<MTLBuffer> on Metal (retained by the device)
+    template <class T> T* as() const { return (T*)host; }
+};
+
+struct KArg {
+    const DBuf* buf = nullptr;  // buffer argument (nullptr: inline bytes)
+    uint64_t off = 0;
+    std::vector<uint8_t> bytes;
+};
+
+struct Launch {
+    std::string fn;  // kernel function name
+    std::vector<KArg> args;  // in [[buffer(i)]] order
+    uint32_t grid[3] = {1, 1, 1};
+    uint32_t tg[3] = {32, 1, 1};
+    bool by_threads = false;  // grid counts threads (dispatchThreads) instead of threadgroups
+    uint32_t tg_mem = 0;      // bytes of [[threadgroup(0)]] memory
+};
+
+class Device {
+public:
+    virtual ~Device() = default;
+    virtual std::string name() const = 0;
+    virtual DBuf alloc(size_t bytes) = 0;                   // zero-filled
+    virtual DBuf wrap(const void* p, size_t bytes) = 0;     // no-copy view of page-aligned host memory
+    virtual void launch(const Launch& l) = 0;               // queued in order
+    virtual void flush() = 0;                               // run everything queued, wait
+    virtual bool has_kernel(const std::string& k) const = 0;
+};
+
+// helpers to build argument lists
+inline KArg B(const DBuf& b, uint64_t off = 0) { KArg a; a.buf = &b; a.off = off; return a; }
+template <class T> inline KArg V(const T& v) {
+    KArg a;
+    a.bytes.resize(sizeof(T));
+    std::memcpy(a.bytes.data(), &v, sizeof(T));
+    return a;
+}
+
+Device* make_metal_device(std::string* err);  // nullptr where Metal is unavailable
+Device* make_shim_device();                     // tests only (CPU threads, slow)
+
+}  // namespace qe

@@ -14,12 +14,13 @@ else
 endif
 LDFLAGS += -lpthread
 
-CORE = src/gguf.cpp src/quant.cpp src/model_info.cpp src/io_pool.cpp src/tokenizer.cpp src/arch.cpp src/expert_cache.cpp src/cpu_model.cpp
+CORE = src/gguf.cpp src/quant.cpp src/model_info.cpp src/io_pool.cpp src/tokenizer.cpp src/arch.cpp src/expert_cache.cpp src/cpu_model.cpp \
+       src/gpu_model.cpp src/device_stubs.cpp
 CORE_OBJ = $(CORE:src/%.cpp=build/%.o)
 SERVER_SRC = src/json.cpp src/http.cpp src/chat.cpp
 SERVER_OBJ = $(SERVER_SRC:src/%.cpp=build/%.o)
 
-PORTABLE = build/qe build/qe-server build/ssdbench build/cpubw build/test_quant
+PORTABLE = build/qe build/qe-server build/ssdbench build/cpubw build/test_quant build/qe-shim
 MAC_ONLY = build/metalbench build/qe-gpu
 
 ifeq ($(UNAME),Darwin)
@@ -34,7 +35,27 @@ build:
 build/%.o: src/%.cpp src/*.h | build
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-build/qe: build/qe_main.o $(CORE_OBJ)
+ifeq ($(UNAME),Darwin)
+DEVICE_OBJ = build/metal_device.o build/metal_ctx.o
+DEVICE_LIBS = $(FRAMEWORKS)
+build/metal_device.o: src/metal_device.mm src/metal_ctx.h src/device.h | build
+	$(CXX) $(OBJCXXFLAGS) -Isrc -c $< -o $@
+build/metal_ctx.o: src/metal_ctx.mm src/metal_ctx.h src/metal_kernels.inc | build
+	$(CXX) $(OBJCXXFLAGS) -Isrc -c $< -o $@
+else
+DEVICE_OBJ =
+DEVICE_LIBS =
+endif
+
+build/qe: build/qe_main.o $(CORE_OBJ) $(DEVICE_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS) $(DEVICE_LIBS)
+
+# kernels.metal compiled as C++ and run on CPU threads: the device forward pass testable anywhere
+build/shim_device.o: tests/shim_device.cpp src/kernels.metal src/iq_tables.inc src/device.h tests/msl_shim/metal_stdlib tests/msl_check.sh | build
+	bash tests/msl_check.sh
+	clang++ -O2 -std=c++17 -Wno-unknown-attributes -Itests/msl_shim -Isrc -Ibuild -c tests/shim_device.cpp -o $@
+
+build/qe-shim: build/qe_main.o $(CORE_OBJ) build/shim_device.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
 build/qe-server: build/server_main.o $(SERVER_OBJ) $(CORE_OBJ)

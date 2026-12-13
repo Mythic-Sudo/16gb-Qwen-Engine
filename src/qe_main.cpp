@@ -6,6 +6,7 @@
 #include "quant.h"
 #include "tokenizer.h"
 #include "cpu_model.h"
+#include "gpu_model.h"
 #include <iostream>
 #include <iterator>
 #include <algorithm>
@@ -35,6 +36,7 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs]   (device forward pass)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
 }
 
@@ -416,9 +418,26 @@ static int cmd_run(int argc, char** argv) {
     o.expert_cache_gb = std::atof(arg_after(argc, argv, "--expert-cache-gb", "0").c_str());
     o.prefetch = !has_flag(argc, argv, "--no-prefetch");
     o.n_ctx = std::atoi(arg_after(argc, argv, "--ctx", "65536").c_str());
-    CpuModel M;
     std::string err;
-    if (!M.load(argv[2], o, &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+    // --gpu: Metal; --gpu-shim: the same kernels on CPU threads (tests; build/qe-shim only)
+    std::unique_ptr<Device> dev;
+    std::unique_ptr<CpuModel> model;
+    const bool use_gpu = has_flag(argc, argv, "--gpu"), use_shim = has_flag(argc, argv, "--gpu-shim");
+    if (use_gpu || use_shim) {
+        dev.reset(use_shim ? make_shim_device() : make_metal_device(&err));
+        if (!dev) { std::fprintf(stderr, "qe: no device (%s)\n", use_shim ? "this binary has no shim device; use build/qe-shim" : err.c_str()); return 1; }
+        GpuOptions go;
+        go.attn_chunk = std::atoi(arg_after(argc, argv, "--attn-chunk", "64").c_str());
+        go.fast_iq4xs = !has_flag(argc, argv, "--no-fast-iq4xs");
+        go.gemv_sg = std::atoi(arg_after(argc, argv, "--gemv-sg", use_shim ? "1" : "4").c_str());
+        auto* g = new GpuModel();
+        model.reset(g);
+        if (!g->load_gpu(argv[2], o, go, dev.get(), &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+    } else {
+        model.reset(new CpuModel());
+        if (!model->load(argv[2], o, &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+    }
+    CpuModel& M = *model;
     std::vector<int32_t> ids;
     std::string idstr = arg_after(argc, argv, "--ids", "");
     if (!idstr.empty()) {
@@ -514,8 +533,9 @@ static int cmd_run(int argc, char** argv) {
             const double rss_gb = ru.ru_maxrss * 1024.0 / 1e9;  // KiB on Linux
 #endif
             std::fprintf(jf, "],\"prefill_tps\":%.3f,\"decode_tps\":%.3f,\"pred_recall_k\":%.4f,\"pred_recall_k4\":%.4f,"
-                             "\"moe_layers\":%d,\"n_expert\":%d,\"topk\":%d,\"peak_rss_gb\":%.3f,\"backend\":\"cpu-reference\"}\n",
-                         pf, dc, rec_k, rec_k4, moe_layers, M.arch().n_expert, M.arch().n_expert_used, rss_gb);
+                             "\"moe_layers\":%d,\"n_expert\":%d,\"topk\":%d,\"peak_rss_gb\":%.3f,\"backend\":\"%s\",\"syncs_per_token\":%.2f}\n",
+                         pf, dc, rec_k, rec_k4, moe_layers, M.arch().n_expert, M.arch().n_expert_used, rss_gb, M.name().c_str(),
+                         use_gpu || use_shim ? (double)((GpuModel&)M).syncs / std::max<uint64_t>(1, M.stats.tokens) : 0.0);
             std::fclose(jf);
         }
     }

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <numeric>
+#include <sys/mman.h>
 
 namespace qe {
 
@@ -16,7 +17,10 @@ static inline float sigm(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 static inline float softplus(float x) { return x > 20.f ? x : std::log1p(std::exp(x)); }
 static inline float gelu_tanh(float x) { return 0.5f * x * (1.0f + std::tanh(0.7978845608f * (x + 0.044715f * x * x * x))); }
 
-CpuModel::~CpuModel() = default;
+CpuModel::~CpuModel() {
+    ecache_.reset();
+    if (ecache_mem_) munmap(ecache_mem_, ecache_bytes_);
+}
 
 bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* err) {
     opt_ = o;
@@ -80,10 +84,14 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
         }
         int nslots = (int)(o.expert_cache_gb * 1e9 / (double)slot);
         QE_CHECK(nslots >= 2 * cfg_.n_expert_used, "expert cache too small");
-        static std::vector<uint8_t> mem;  // one engine per process
-        mem.assign((size_t)nslots * slot, 0);
+        // page-aligned anonymous memory: pages are committed only when a slot is first filled, and
+        // the GPU path wraps the same memory as one Metal buffer without a copy
+        ecache_bytes_ = ((size_t)nslots * slot + 16383) & ~(size_t)16383;
+        void* mem = mmap(nullptr, ecache_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        QE_CHECK(mem != MAP_FAILED, "cannot reserve %.2f GB for the expert cache", ecache_bytes_ / 1e9);
+        ecache_mem_ = (uint8_t*)mem;
         QE_CHECK(files_.open(file_.shard_paths(), true), "cannot open %s for expert streaming", path.c_str());
-        ecache_.reset(new ExpertCache(&files_, parts, mem.data(), nslots, slot, 8, CachePolicy::LRFU, 0.02));
+        ecache_.reset(new ExpertCache(&files_, parts, ecache_mem_, nslots, slot, 8, CachePolicy::LRFU, 0.02));
         std::fprintf(stderr, "expert cache: %d slots of %.2f MB (%.2f GB)\n", nslots, slot / 1e6, nslots * slot / 1e9);
     }
     return true;
@@ -604,6 +612,10 @@ void CpuModel::take_snapshot() {
     if ((int)snaps_.size() > opt_.max_snapshots) snaps_.erase(snaps_.begin());
 }
 
+void CpuModel::reset_state() {
+    for (auto& s : ds_) { std::fill(s.conv.begin(), s.conv.end(), 0.f); std::fill(s.S.begin(), s.S.end(), 0.f); }
+}
+
 void CpuModel::restore(const Snapshot& s) {
     ds_ = s.delta;
     cur_.resize((size_t)s.pos);
@@ -628,7 +640,7 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
         // every snapshot must still describe a prefix of the old token list
         if (best >= 0) restore(snaps_[best]);
         else {
-            for (auto& s : ds_) { std::fill(s.conv.begin(), s.conv.end(), 0.f); std::fill(s.S.begin(), s.S.end(), 0.f); }
+            reset_state();
             cur_.clear();
         }
     }

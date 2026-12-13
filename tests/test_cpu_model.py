@@ -15,6 +15,8 @@ sys.path.insert(0, HERE)
 from gguf_writer import write_gguf  # noqa: E402
 
 QE = os.environ.get("QE", os.path.join(HERE, "..", "build", "qe"))
+# same engine with the device forward pass running kernels.metal on CPU threads
+QE_SHIM = os.environ.get("QE_SHIM", os.path.join(HERE, "..", "build", "qe-shim"))
 ARCH = "qwen4exp"
 
 # toy sizes
@@ -264,11 +266,15 @@ def main():
         n = 12
         for kv_q8, extra, split in ((False, [], False), (True, [], False), (True, ["--expert-cache-gb", "0.0001"], False),
                                     (True, ["--expert-cache-gb", "0.0001", "--no-prefetch"], False),
-                                    (True, ["--expert-cache-gb", "0.0001"], True)):
+                                    (True, ["--expert-cache-gb", "0.0001"], True),
+                                    (True, ["--gpu-shim"], False),
+                                    (True, ["--gpu-shim", "--expert-cache-gb", "0.0001"], True)):
+            if "--gpu-shim" in extra and not os.path.exists(QE_SHIM):
+                print("test_cpu_model: gpu-shim configurations SKIP (no build/qe-shim)"); continue
             lp = os.path.join(tmp, "logits.f32")
             # follow-ups: (a) continue past the generation, (b) diverge right after the prompt,
             # (c) diverge inside the prompt (no checkpoint fits: full recompute)
-            cmd = [QE, "run", split_paths[0] if split else path, "--ids", ",".join(map(str, prompt)), "-n", str(n), "--threads", "3", "--logits", lp]
+            cmd = [QE_SHIM if "--gpu-shim" in extra else QE, "run", split_paths[0] if split else path, "--ids", ",".join(map(str, prompt)), "-n", str(n), "--threads", "3", "--logits", lp]
             if not kv_q8:
                 cmd.append("--f32-kv")
             cmd += extra + os.environ.get("QE_RUN_ARGS", "").split()
@@ -305,7 +311,7 @@ def main():
             want_reuse = [len(prompt) + len(out1) - 1, len(prompt) - 1, 0]
             ok_reuse = reused == want_reuse
             print("test_cpu_model: %-5s kv=%s %-24s logits rel err %.2e (tol %.0e), greedy mismatches %d, reused %s (want %s) %s"
-                  % (variant, "q8 " if kv_q8 else "f32", " ".join(extra[::-1][-2:][::-1]) + (" no-prefetch" if "--no-prefetch" in extra else "") + (" 3 split files" if split else ""), worst, tol, argmax_bad, reused, want_reuse,
+                  % (variant, "q8 " if kv_q8 else "f32", ("gpu-shim " if "--gpu-shim" in extra else "") + " ".join([x for x in extra if x != "--gpu-shim"][::-1][-2:][::-1]) + (" no-prefetch" if "--no-prefetch" in extra else "") + (" 3 split files" if split else ""), worst, tol, argmax_bad, reused, want_reuse,
                      "OK" if ok and ok_reuse else "FAIL"))
             fails += not (ok and ok_reuse)
     return 1 if fails else 0

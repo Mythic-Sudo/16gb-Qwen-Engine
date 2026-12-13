@@ -53,7 +53,7 @@ public:
     bool trace_routing = false;
     std::vector<std::vector<int32_t>> routing_trace;  // one entry per (token, moe layer)
 
-private:
+protected:
     struct KVLayer {
         std::vector<int8_t> k8, v8;
         std::vector<float> ks, vs;   // scales per (token, kv head)
@@ -69,7 +69,8 @@ private:
         std::vector<float> hc;  // unused for now (hyper-connection state is per token)
     };
 
-    void forward(int32_t tok, int pos, bool want_logits);
+    virtual void forward(int32_t tok, int pos, bool want_logits);
+    virtual void reset_state();  // zero the recurrent state (no reusable prefix)
     void attn_full(int il, const float* a, int pos, float* out);
     void delta_net(int il, const float* a, float* out);
     void ffn(int il, const float* b, float* out, const float* next_in);
@@ -77,8 +78,8 @@ private:
     void matvec_ptr(uint32_t type, const uint8_t* base, uint64_t row_bytes, int64_t rows, int64_t cols, const float* x, float* y);
     const std::vector<float>& vec(const GTensor* t);
     void rmsnorm(const float* x, const GTensor* w, float* y, int n, bool plus_one);
-    void restore(const Snapshot& s);
-    void take_snapshot();
+    virtual void restore(const Snapshot& s);
+    virtual void take_snapshot();
 
     CpuOptions opt_;
     GGUFFile file_;
@@ -96,6 +97,8 @@ private:
     uint64_t rng_seed_ = ~0ull;
     FileSet files_;  // declared before the cache, which reads through it
     std::unique_ptr<ExpertCache> ecache_;
+    uint8_t* ecache_mem_ = nullptr;
+    size_t ecache_bytes_ = 0;
     int pred_layer_ = -1;
     std::vector<int> pred_ids_;
     std::vector<float> ple_inputs_;  // per-layer inputs of the current token (PLE)
