@@ -304,7 +304,12 @@ int main(int argc, char** argv) {
     bool stub = false;
     CpuOptions copt;
     GpuOptions gopt;
+#ifdef __APPLE__
+    bool gpu = true;   // Metal by default on the Mac; --cpu selects the CPU reference engine
+#else
     bool gpu = false;
+#endif
+    copt.expert_cache_gb = -1;  // automatic size from --mem-budget-gb
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -319,13 +324,14 @@ int main(int argc, char** argv) {
         else if (a == "--map") copt.map_path = next();
         else if (a == "--allow-unmapped") copt.allow_unmapped = true;
         else if (a == "--f32-kv") copt.kv_q8 = false;
-        else if (a == "--expert-cache-gb") copt.expert_cache_gb = std::atof(next().c_str());
+        else if (a == "--expert-cache-gb") { std::string v = next(); copt.expert_cache_gb = v == "auto" ? -1.0 : std::atof(v.c_str()); }
+        else if (a == "--mem-budget-gb") copt.mem_budget_gb = std::atof(next().c_str());
         else if (a == "--gpu") gpu = true;
         else if (a == "--cpu") gpu = false;
         else if (a == "--attn-chunk") gopt.attn_chunk = std::atoi(next().c_str());
         else if (a == "--gemv-sg") gopt.gemv_sg = std::atoi(next().c_str());
         else if (a == "--no-prefetch") copt.prefetch = false;
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G] [--gpu] [--attn-chunk N] [--gemv-sg N] [--no-prefetch]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--no-prefetch]\n", a.c_str()); return 1; }
     }
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
     std::unique_ptr<Backend> be;

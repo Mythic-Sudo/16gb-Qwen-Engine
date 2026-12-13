@@ -30,6 +30,26 @@ reference server), records a routing trace, replays it through the cache simulat
 Mac's SSD numbers, and times the GPU decode kernels. Packs `results/round1b_<host>_<time>.tar.gz`.
 About 20 to 60 minutes; `QUICK=1` for a shorter run.
 
+## Round 2 run (one command, supersedes round 1b)
+
+    ./run_round2.sh /path/to/model.gguf          # or the -00001-of-0000N.gguf file of a split model
+
+Everything round 1b did, plus the Metal forward pass: toy-model checks on Metal, the first real
+Metal run compared with the CPU engine, reference ids on Metal, decode t/s at depths 0 to 15k with
+peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
+table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
+
+## Device (Metal) path
+
+    build/qe run model.gguf -p "text" -n 64 --gpu [--expert-cache-gb auto|G] [--mem-budget-gb 10]
+        [--fake-past N] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--json out.json]
+
+- `--expert-cache-gb auto` (default with `--gpu`) sizes the expert cache from the memory budget
+  and prints the plan. A number sets it directly.
+- `--fake-past N` starts at depth N with random KV contents, to time decode at long context
+  without a long prefill. The generated text is meaningless with it.
+- `build/qe-shim run ... --gpu-shim` runs the same kernels on CPU threads (tests only, slow).
+
 ## Tools
 
     build/qe info <model.gguf> [--all-kv]       metadata, tensor families, expert layout
@@ -54,6 +74,8 @@ About 20 to 60 minutes; `QUICK=1` for a shorter run.
 ## Server
 
     build/qe-server -m <model.gguf> [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local]
+        [--mem-budget-gb 10] [--expert-cache-gb auto|G] [--ctx 65536] [--cpu]
+    (Metal by default on the Mac; --cpu selects the slow CPU reference engine)
     build/qe-server --stub [--port 8095]     protocol-only backend for client testing
 
 Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE or not).
@@ -63,8 +85,7 @@ Request fields: `messages`, `stream`, `max_tokens` / `max_completion_tokens`, `t
 `chat_template_kwargs.enable_thinking`. Reasoning streams as `reasoning_content`. The last chunk
 carries `usage` (with `prompt_tokens_details.cached_tokens`) and `timings`.
 
-`-m` runs the CPU reference engine (correct but slow; the GPU backend comes in round 2). Extra
-flags: `--threads N`, `--expert-cache-gb G`, `--ctx N`, `--f32-kv`, `--map file`.
+`-m` runs the Metal engine on the Mac (`--cpu` for the reference engine). Extra flags: `--threads N`, `--expert-cache-gb G`, `--ctx N`, `--f32-kv`, `--map file`.
 
 ## Benchmark
 

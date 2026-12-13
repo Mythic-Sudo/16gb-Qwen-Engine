@@ -138,6 +138,13 @@ uses a different recipe, run `./run_round1.sh` on it and the real numbers replac
 
 ## Sync points per decode token (to measure in round 2)
 
+As built in round 2: one host round trip per MoE layer (40) plus one per token, so 41 per token
+without hyper-connections and about 120 with the host-side HC glue. At an expected 0.1 to 0.2 ms
+per round trip (estimate, not measured) that is 4 to 8 ms per token, which alone caps decode
+near 120 to 250 t/s without HC and 40 to 80 t/s with HC. Round 2's `syncs_per_token` and decode
+numbers decide whether the plan below is needed first or HC moves to the device first.
+
+
 - Router top-k must reach the CPU only when an expert misses the cache. Plan: the GPU looks up
   each selected expert in a slot table; on all hits it proceeds without the CPU. On a miss it
   signals the CPU through a shared event, the CPU reads the expert from SSD into a free slot,

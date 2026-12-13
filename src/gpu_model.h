@@ -22,6 +22,7 @@ public:
     std::string name() const override { return "gpu:" + dev_->name(); }
     uint64_t resident_bytes() const { return arena_bytes_; }
     uint64_t state_bytes() const { return state_bytes_; }
+    bool fake_past(int n, int32_t tok) override;
     uint64_t syncs = 0;  // device round trips (flushes) so far
 
 protected:

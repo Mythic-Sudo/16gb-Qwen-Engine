@@ -5,6 +5,7 @@
 // expert ids, makes sure those experts sit in the slot cache, and writes their slot offsets for
 // the expert GEMVs. Everything else (norms, attention, delta-net, shared expert) stays queued.
 #include "gpu_model.h"
+#include <random>
 #include "io_pool.h"
 #include "quant.h"
 #include <algorithm>
@@ -604,6 +605,26 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
 }
 
 // ---------------------------------------------------------------- state
+bool GpuModel::fake_past(int n, int32_t tok) {
+    if (n <= 0 || n >= opt_.n_ctx) return false;
+    std::mt19937 r(7);
+    for (int il = 0; il < cfg_.n_layer; ++il) {
+        if (!kc_[il].host) continue;
+        // only the first n positions matter; fill them so attention reads real bytes
+        const int nkv = cfg_.n_head_kv;
+        const size_t kb = kc_[il].bytes / opt_.n_ctx * n, vb = vc_[il].bytes / opt_.n_ctx * n;
+        uint8_t* k = kc_[il].as<uint8_t>(); uint8_t* v = vc_[il].as<uint8_t>();
+        for (size_t i = 0; i < kb; ++i) k[i] = (uint8_t)r();
+        for (size_t i = 0; i < vb; ++i) v[i] = (uint8_t)r();
+        float* ks = ks_[il].as<float>(); float* vs = vs_[il].as<float>();
+        for (size_t i = 0; i < (size_t)n * nkv; ++i) ks[i] = vs[i] = 0.01f;
+    }
+    reset_state();
+    snaps_.clear();
+    cur_.assign(n, tok);
+    return true;
+}
+
 void GpuModel::reset_state() {
     for (int il = 0; il < cfg_.n_layer; ++il) {
         if (conv_[il].host) std::memset(conv_[il].host, 0, conv_[il].bytes);

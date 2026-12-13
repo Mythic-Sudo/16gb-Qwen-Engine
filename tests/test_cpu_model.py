@@ -268,9 +268,13 @@ def main():
                                     (True, ["--expert-cache-gb", "0.0001", "--no-prefetch"], False),
                                     (True, ["--expert-cache-gb", "0.0001"], True),
                                     (True, ["--gpu-shim"], False),
-                                    (True, ["--gpu-shim", "--expert-cache-gb", "0.0001"], True)):
+                                    (True, ["--gpu-shim", "--expert-cache-gb", "0.0001"], True),
+                                    (True, ["--gpu"], False),
+                                    (True, ["--gpu", "--expert-cache-gb", "0.0001"], True)):
             if "--gpu-shim" in extra and not os.path.exists(QE_SHIM):
                 print("test_cpu_model: gpu-shim configurations SKIP (no build/qe-shim)"); continue
+            if "--gpu" in extra and sys.platform != "darwin":
+                continue  # Metal only on the Mac
             lp = os.path.join(tmp, "logits.f32")
             # follow-ups: (a) continue past the generation, (b) diverge right after the prompt,
             # (c) diverge inside the prompt (no checkpoint fits: full recompute)
@@ -279,6 +283,8 @@ def main():
                 cmd.append("--f32-kv")
             cmd += extra + os.environ.get("QE_RUN_ARGS", "").split()
             r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            if r.returncode != 0 and "--gpu" in extra and "no device" in r.stderr:
+                print("test_cpu_model: metal configuration SKIP (%s)" % r.stderr.strip().splitlines()[-1]); continue
             if r.returncode != 0:
                 print("qe run failed:\n", r.stderr[-3000:]); return 1
             out1 = [int(t) for t in r.stdout.splitlines()[0].strip("[]").split(",")]
@@ -292,7 +298,7 @@ def main():
             lines = r.stdout.splitlines()
             outs = [[int(t) for t in ln.strip("[]").split(",")] for ln in lines]
             got = np.fromfile(lp, dtype=np.float32).reshape(-1, V)
-            reused = [int(ln.split("reused ")[1]) for ln in r.stderr.splitlines() if "reused" in ln]
+            reused = [int(ln.split("reused ")[1]) for ln in r.stderr.splitlines() if ln.startswith("follow-up prompt")]
             ref = Ref(np, W, variant, kv_q8)
             gi = 0
             worst = 0.0
@@ -311,7 +317,7 @@ def main():
             want_reuse = [len(prompt) + len(out1) - 1, len(prompt) - 1, 0]
             ok_reuse = reused == want_reuse
             print("test_cpu_model: %-5s kv=%s %-24s logits rel err %.2e (tol %.0e), greedy mismatches %d, reused %s (want %s) %s"
-                  % (variant, "q8 " if kv_q8 else "f32", ("gpu-shim " if "--gpu-shim" in extra else "") + " ".join([x for x in extra if x != "--gpu-shim"][::-1][-2:][::-1]) + (" no-prefetch" if "--no-prefetch" in extra else "") + (" 3 split files" if split else ""), worst, tol, argmax_bad, reused, want_reuse,
+                  % (variant, "q8 " if kv_q8 else "f32", ("gpu-shim " if "--gpu-shim" in extra else "metal " if "--gpu" in extra else "") + " ".join([x for x in extra if x not in ("--gpu-shim", "--gpu")][::-1][-2:][::-1]) + (" no-prefetch" if "--no-prefetch" in extra else "") + (" 3 split files" if split else ""), worst, tol, argmax_bad, reused, want_reuse,
                      "OK" if ok and ok_reuse else "FAIL"))
             fails += not (ok and ok_reuse)
     return 1 if fails else 0

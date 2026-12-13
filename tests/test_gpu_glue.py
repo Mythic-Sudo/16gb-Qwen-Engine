@@ -56,19 +56,24 @@ def main():
         write_gguf(path, kv, T)
         prompt = ",".join(str(int(t)) for t in rng.integers(0, 256, 17))
         outs, logits = [], []
-        for exe, extra in ((QE, []), (QE_SHIM, ["--gpu-shim"])):
+        devs = [(QE_SHIM, ["--gpu-shim"])] + ([(QE, ["--gpu"])] if sys.platform == "darwin" else [])
+        for exe, extra in [(QE, [])] + devs:
             lp = os.path.join(tmp, "l.f32")
             cmd = [exe, "run", path, "--ids", prompt, "-n", "8", "--threads", "2", "--logits", lp, "--ids2", prompt + ",5,6,7"] + extra
             res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            if res.returncode != 0 and "--gpu" in extra and "no device" in res.stderr:
+                print("test_gpu_glue: metal SKIP (no Metal device)"); continue
             if res.returncode != 0:
-                print("test_gpu_glue: run failed:\n", res.stderr[-2000:]); return 1
-            outs.append(res.stdout.split())
+                print("test_gpu_glue: run failed (%s):\n" % " ".join(extra), res.stderr[-2000:]); return 1
+            outs.append((extra, res.stdout.split()))
             logits.append(np.fromfile(lp, dtype=np.float32))
-        err = np.abs(logits[0] - logits[1]).max() / (np.abs(logits[0]).max() + 1e-9)
-        ok = outs[0] == outs[1] and err < 2e-3 and logits[0].size == logits[1].size
-        print("test_gpu_glue: hc=%s ple=%s device vs CPU logits rel err %.2e, greedy ids %s %s"
-              % (hc, ple, err, "same" if outs[0] == outs[1] else "DIFFER", "OK" if ok else "FAIL"))
-        fails += not ok
+        for i in range(1, len(outs)):
+            err = np.abs(logits[0] - logits[i]).max() / (np.abs(logits[0]).max() + 1e-9) if logits[0].size == logits[i].size else 1.0
+            same = outs[0][1] == outs[i][1]
+            ok = same and err < 2e-3
+            print("test_gpu_glue: hc=%s ple=%s %s vs CPU logits rel err %.2e, greedy ids %s %s"
+                  % (hc, ple, "metal" if "--gpu" in outs[i][0] else "shim", err, "same" if same else "DIFFER", "OK" if ok else "FAIL"))
+            fails += not ok
     return 1 if fails else 0
 
 

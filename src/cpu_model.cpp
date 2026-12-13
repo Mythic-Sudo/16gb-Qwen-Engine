@@ -2,6 +2,7 @@
 // forms of hyper-connections and per-layer embeddings are assumptions until the real GGUF is seen
 // (the loader refuses to run if their tensors have shapes these forms do not expect).
 #include "cpu_model.h"
+#include "model_info.h"
 #include "io_pool.h"
 #include "quant.h"
 #include <algorithm>
@@ -65,7 +66,26 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
             ds_[L.il].conv.assign((size_t)(cfg_.ssm_conv - 1) * conv_dim, 0.f);
             ds_[L.il].S.assign((size_t)cfg_.ssm_nv * cfg_.ssm_dk * cfg_.ssm_dv, 0.f);
         }
-    if (o.expert_cache_gb > 0) {
+    if (o.expert_cache_gb < 0) {
+        // automatic size: what is left of the memory budget after the resident weights, the 8-bit
+        // KV cache at full context, the recurrent state and a workspace allowance (estimates)
+        ModelLayout ml;
+        std::string e2;
+        double resident = 0;
+        if (ml.analyze(file_, &e2)) resident = (double)(ml.resident_total - ml.token_embd_bytes);
+        double kv = 0, st = 0;
+        for (auto& L : cfg_.layers) {
+            if (L.kind == LayerKind::FULL_ATTN) kv += (double)o.n_ctx * cfg_.n_head_kv * (cfg_.hd_k + cfg_.hd_v + 8);
+            else st += ((double)(cfg_.ssm_conv - 1) * conv_dim + (double)cfg_.ssm_nv * cfg_.ssm_dk * cfg_.ssm_dv) * 4;
+        }
+        const double work = 0.6e9 + (double)cfg_.n_vocab * 4 * 2;  // activations, logits, staging, process (estimate)
+        const double left = o.mem_budget_gb * 1e9 - resident * 1.02 - kv - st - work;
+        opt_.expert_cache_gb = std::max(0.5, left / 1e9);
+        std::fprintf(stderr, "memory plan (budget %.1f GB): resident %.2f GB, KV at %d tokens %.2f GB, recurrent state %.2f GB, "
+                             "workspace %.2f GB -> expert cache %.2f GB\n", o.mem_budget_gb, resident / 1e9, o.n_ctx, kv / 1e9,
+                     st / 1e9, work / 1e9, opt_.expert_cache_gb);
+    }
+    if (opt_.expert_cache_gb > 0) {
         // slot cache: parts per (layer, expert) in the order gate, up, (gate_up), down
         std::vector<std::vector<std::vector<ExpertPart>>> parts(cfg_.n_layer);
         uint64_t slot = 0;
@@ -82,7 +102,7 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
             }
             slot = std::max(slot, sz);
         }
-        int nslots = (int)(o.expert_cache_gb * 1e9 / (double)slot);
+        int nslots = (int)(opt_.expert_cache_gb * 1e9 / (double)slot);
         QE_CHECK(nslots >= 2 * cfg_.n_expert_used, "expert cache too small");
         // page-aligned anonymous memory: pages are committed only when a slot is first filled, and
         // the GPU path wraps the same memory as one Metal buffer without a copy
@@ -667,6 +687,8 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     ps.seconds = now_sec() - t0;
     return ps;
 }
+
+bool CpuModel::fake_past(int, int32_t) { return false; }  // the CPU reference grows its KV per token
 
 void CpuModel::feed(int32_t tok) {
     QE_CHECK((int)cur_.size() < opt_.n_ctx, "context full");

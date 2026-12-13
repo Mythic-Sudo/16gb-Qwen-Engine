@@ -34,9 +34,10 @@ static void usage() {
         "  detokenize <model.gguf> id id ...   raw bytes of the tokens to stdout\n"
         "  arch <model.gguf> [--map file]      resolved layer description and unmapped tensors\n"
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
-        "      [--allow-unmapped] [--expert-cache-gb G] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
+        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
         "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs]   (device forward pass)\n"
+        "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
 }
 
@@ -415,7 +416,12 @@ static int cmd_run(int argc, char** argv) {
     o.kv_q8 = !has_flag(argc, argv, "--f32-kv");
     o.map_path = arg_after(argc, argv, "--map", "");
     o.allow_unmapped = has_flag(argc, argv, "--allow-unmapped");
-    o.expert_cache_gb = std::atof(arg_after(argc, argv, "--expert-cache-gb", "0").c_str());
+    {   // --expert-cache-gb G | auto (default: auto on the device path, mmap on the CPU reference)
+        const bool dev_path = has_flag(argc, argv, "--gpu") || has_flag(argc, argv, "--gpu-shim");
+        const std::string ec = arg_after(argc, argv, "--expert-cache-gb", dev_path ? "auto" : "0");
+        o.expert_cache_gb = ec == "auto" ? -1.0 : std::atof(ec.c_str());
+        o.mem_budget_gb = std::atof(arg_after(argc, argv, "--mem-budget-gb", "10").c_str());
+    }
     o.prefetch = !has_flag(argc, argv, "--no-prefetch");
     o.n_ctx = std::atoi(arg_after(argc, argv, "--ctx", "65536").c_str());
     std::string err;
@@ -451,6 +457,13 @@ static int cmd_run(int argc, char** argv) {
         ids = M.tokenize(arg_after(argc, argv, "-p", "Hello"));
     }
     const int n = std::atoi(arg_after(argc, argv, "-n", "32").c_str());
+    // --fake-past N: start as if N tokens were already in context (random KV), to time decode at depth
+    const int fake = std::atoi(arg_after(argc, argv, "--fake-past", "0").c_str());
+    if (fake > 0) {
+        const int32_t ft = ids.empty() ? 0 : ids[0];
+        if (!M.fake_past(fake, ft)) { std::fprintf(stderr, "qe: --fake-past needs --gpu and N below --ctx\n"); return 1; }
+        ids.insert(ids.begin(), (size_t)fake, ft);
+    }
     M.trace_routing = has_flag(argc, argv, "--trace");
     std::string lp = arg_after(argc, argv, "--logits", "");
     FILE* lf = lp.empty() ? nullptr : std::fopen(lp.c_str(), "wb");
@@ -491,9 +504,9 @@ static int cmd_run(int argc, char** argv) {
     std::string text;
     for (int32_t t : out) text += M.token_text(t);
     std::fprintf(stderr, "text: %s\n", text.c_str());
-    const double pf = ps.prompt_tokens / std::max(1e-9, tpf), dc = (out.size() > 1 ? (out.size() - 1) / std::max(1e-9, tdc) : 0);
-    std::fprintf(stderr, "prefill %d tok in %.2fs (%.1f t/s), decode %zu tok (%.2f t/s), expert hits %llu misses %llu\n",
-                 ps.prompt_tokens, tpf, pf, out.size(), dc, (unsigned long long)M.stats.expert_hits,
+    const double pf = (ps.prompt_tokens - ps.reused_tokens) / std::max(1e-9, tpf), dc = (out.size() > 1 ? (out.size() - 1) / std::max(1e-9, tdc) : 0);
+    std::fprintf(stderr, "prefill %d tok (reused %d) in %.2fs (%.1f t/s), decode %zu tok (%.2f t/s), expert hits %llu misses %llu\n",
+                 ps.prompt_tokens - ps.reused_tokens, ps.reused_tokens, tpf, pf, out.size(), dc, (unsigned long long)M.stats.expert_hits,
                  (unsigned long long)M.stats.expert_misses);
     const double rec_k = M.stats.pred_total ? (double)M.stats.pred_hit_k / M.stats.pred_total : 0;
     const double rec_k4 = M.stats.pred_total ? (double)M.stats.pred_hit_k12 / M.stats.pred_total : 0;
@@ -520,7 +533,7 @@ static int cmd_run(int argc, char** argv) {
         FILE* jf = std::fopen(jp.c_str(), "w");
         if (jf) {
             std::fprintf(jf, "{\"prompt\":[");
-            for (size_t i = 0; i < ids.size(); ++i) std::fprintf(jf, "%s%d", i ? "," : "", ids[i]);
+            for (size_t i = fake; i < ids.size(); ++i) std::fprintf(jf, "%s%d", i > (size_t)fake ? "," : "", ids[i]);
             std::fprintf(jf, "],\"output\":[");
             for (size_t i = 0; i < out.size(); ++i) std::fprintf(jf, "%s%d", i ? "," : "", out[i]);
             int moe_layers = 0;
@@ -533,9 +546,11 @@ static int cmd_run(int argc, char** argv) {
             const double rss_gb = ru.ru_maxrss * 1024.0 / 1e9;  // KiB on Linux
 #endif
             std::fprintf(jf, "],\"prefill_tps\":%.3f,\"decode_tps\":%.3f,\"pred_recall_k\":%.4f,\"pred_recall_k4\":%.4f,"
-                             "\"moe_layers\":%d,\"n_expert\":%d,\"topk\":%d,\"peak_rss_gb\":%.3f,\"backend\":\"%s\",\"syncs_per_token\":%.2f}\n",
+                             "\"moe_layers\":%d,\"n_expert\":%d,\"topk\":%d,\"peak_rss_gb\":%.3f,\"backend\":\"%s\",\"syncs_per_token\":%.2f,"
+                             "\"fake_past\":%d,\"prefill_tokens_run\":%d,\"prefill_seconds\":%.4f,\"decode_seconds\":%.4f}\n",
                          pf, dc, rec_k, rec_k4, moe_layers, M.arch().n_expert, M.arch().n_expert_used, rss_gb, M.name().c_str(),
-                         use_gpu || use_shim ? (double)((GpuModel&)M).syncs / std::max<uint64_t>(1, M.stats.tokens) : 0.0);
+                         use_gpu || use_shim ? (double)((GpuModel&)M).syncs / std::max<uint64_t>(1, M.stats.tokens) : 0.0,
+                         fake, ps.prompt_tokens - ps.reused_tokens, tpf, tdc);
             std::fclose(jf);
         }
     }

@@ -61,6 +61,13 @@ library. Python is used for tooling and tests only.
 - Byte-level BPE with a regex pre-tokenizer: GPT-2 tokenizer design; the split pattern is the
   Qwen2 pre-tokenizer specification.
 
+- Wrapping page-aligned host memory as a Metal buffer without a copy (newBufferWithBytesNoCopy):
+  Apple's Metal documentation on unified memory.
+- Synthetic-context decode timing (fill the KV cache with random bytes, time decode at depth):
+  a common benchmarking practice; no code taken.
+- Sizing the expert cache from a peak memory budget after fixed costs: the same idea as
+  llama.cpp's and MLX's memory planning in spirit; the formula here is this repo's own.
+
 ## Assumptions (to be checked against the round 1 dump)
 
 - The chat template is ChatML with `<think>` blocks and Qwen3-style `<tool_call>` text.

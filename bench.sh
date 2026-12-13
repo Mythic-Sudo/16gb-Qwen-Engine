@@ -4,7 +4,7 @@
 #   ./bench.sh                         start ./build/qe-server with $QE_MODEL, bench it, stop it
 #   URL=http://127.0.0.1:8080 PID=1234 ./bench.sh   bench a server that is already running
 #                                      (MoEShift, llama-server, or this engine); PID enables peak RSS
-# Options via environment: PROMPT_TOKENS (15000), GEN (256), RUNS (2), PORT (8095), OUT (results/bench_<time>.json)
+# Options via environment: SERVER_ARGS (extra qe-server flags), PROMPT_TOKENS (15000), GEN (256), RUNS (2), PORT (8095), OUT (results/bench_<time>.json)
 set -eu
 cd "$(dirname "$0")"
 PORT=${PORT:-8095}
@@ -14,7 +14,7 @@ STARTED=""
 if [ -z "${URL:-}" ]; then
   : "${QE_MODEL:?set QE_MODEL=/path/to/model-00001-of-00002.gguf, or URL= for a running server}"
   make -s build/qe-server
-  ./build/qe-server -m "$QE_MODEL" --port "$PORT" >results/bench_server.log 2>&1 &
+  ./build/qe-server -m "$QE_MODEL" --port "$PORT" ${SERVER_ARGS:-} >results/bench_server.log 2>&1 &
   STARTED=$!
   PID=$STARTED
   URL="http://127.0.0.1:$PORT"

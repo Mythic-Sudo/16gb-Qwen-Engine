@@ -1,6 +1,7 @@
 # HANDOFF
 
-State after round 1b (2026-12-13, iterations 0 to 24). Read this first when picking the work up.
+State after round 2 (2026-12-13, iterations 0 to 32). Work paused on the user's request to save
+their plan limits; round 2 is packaged and waits for a run on the Mac. Read this first when picking the work up.
 
 ## Where things are
 
@@ -29,32 +30,40 @@ State after round 1b (2026-12-13, iterations 0 to 24). Read this first when pick
   8-bit KV store, split-K attention, delta-net, router top-k). Decode-layer kernels run on CPU
   threads through `tests/msl_shim` and match double-precision math within 5e-7.
 
-## What does not exist yet
+- Device forward pass (`src/gpu_model.*`, `src/metal_device.mm`, `src/device.h`): the whole decode
+  step runs on Metal; the host only reads router ids once per MoE layer to fill cache slots and
+  prefetch. HC/PLE glue runs on the host between device steps. Verified on toy models through the
+  CPU-thread shim (`build/qe-shim`); never run on Metal yet.
+- `qe-server` uses Metal by default on the Mac. Expert cache size is automatic from a 10 GB budget.
 
-- The GPU forward pass that chains those kernels per token (round 2). Plan:
-  1. One command buffer per token; expert slot table on the GPU; CPU involved only on a miss.
-  2. Layer-major prefill: the whole prompt goes through one layer before the next, so each
-     layer's experts are read from SSD once per prompt. Batched GEMM kernels with simdgroup
-     matrices for prefill; chunked delta-rule scan for the delta-net layers.
-  3. Compare every layer's output against `qe run --logits` on the CPU oracle.
-- Hyper-connections and PLE are implemented from assumed formulas and refuse to run if shapes
-  differ; the round 1 dump decides.
-- A repack tool that stores each expert's gate/up/down together (simulated +2.5%).
+## What does not exist yet (in priority order)
 
-## Round 1b (`./run_round1b.sh model.gguf`)
+1. Layer-major batched prefill on the device. Prefill today is token by token (decode path), far
+   from 600 t/s. Plan: process a chunk of the prompt (for example 512 tokens) through one layer
+   before the next, so each layer's experts are read once per chunk; batched GEMM with simdgroup
+   matrices; group tokens by expert; chunked delta-rule scan for delta-net layers; attention with
+   query tiles over the 8-bit KV. Check it against `qe run --gpu` logits on toy models.
+2. Fewer syncs per token: keep a slot table on the device and only sync on a miss; encode the
+   next layers ahead. Move HC/PLE glue onto the device once the real forms are known.
+3. Token embedding rows by pread instead of mmap (smaller RSS).
+4. Shim adapter for the fast IQ4_XS GEMV, so the toy tests cover it (Metal covers it in `qe-gpu test`).
+5. Repack tool: one read per expert (simulated +2.5%).
 
-Produces, per model: `arch.txt` (unmapped tensors), a first real forward pass, a token-id check
-against round 1's reference files, a routing trace with real next-layer prediction recall, the
-simulator replay of that trace at 9 to 10 GB RSS, and GPU timings of the decode kernels.
+## Round 2 (`./run_round2.sh model.gguf`)
 
-## Next steps once round 1b results arrive
+Supersedes round 1b. Produces a summary table (`summary.txt`): Metal vs CPU ids, reference id
+checks, decode t/s and peak RSS at depths 0 to 15k, cache sweep at 15k, a real 2k prompt, routing
+recall and the cache simulation, and server TTFT.
 
-1. `arch.txt`: map any unmapped tensors in `tensor_map.def`, fix assumed HC/PLE forms.
-2. `check_ref.txt`: if ids differ, use `qe run --logits` on the shortest failing prompt and
-   compare against the reference server's logits (n_probs) to find the first wrong layer.
-3. `sim.txt`: real hit rates decide IQ4_XS feasibility under 10 GB and the cache policy.
-4. `gpu_test.txt`: choose the attention chunk size; fix any kernel that fails on Metal.
-5. Write the GPU forward pass (above) and measure decode and prefill with `bench.sh`.
+## Next steps once round 2 results arrive
+
+1. `check.txt`: the Metal toy checks must pass; if not, the failing kernel is named there.
+2. `model1/arch.txt`: map unmapped tensors, fix assumed HC/PLE forms.
+3. `metal_vs_cpu.txt` and `check_ref_*.txt`: if ids differ, compare `--logits` of the two engines
+   on the shortest failing prompt to find the first wrong layer.
+4. `summary.txt`: decode at 15k and `syncs_per_token` decide between sync reduction (step 2 above)
+   and expert I/O work; the cache sweep and `sim.txt` decide the IQ4_XS cache size under 10 GB.
+5. Then layer-major prefill (step 1 above), measured with `bench.sh`.
 
 ## Open assumptions
 

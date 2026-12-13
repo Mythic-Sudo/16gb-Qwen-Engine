@@ -71,6 +71,29 @@ statistics. IQ4_XS clears 30 t/s only with strongly skewed routing (alpha 1.2) o
 10 GB RSS goal, and good prefetch. The full grid (rho 0.2/0.35/0.5) is in
 `results/sim/sweep_default.jsonl`.
 
+## Round 2 (device forward pass, still no Mac numbers)
+
+| # | change | how checked | result | kept |
+|---|---|---|---|---|
+| 25 | `Device` interface (`src/device.h`): one kernel source runs on Metal (`src/metal_device.mm`) or on CPU threads through the shim (`build/qe-shim`, tests only) | toy models | builds on both | yes |
+| 26 | `GpuModel`: the whole decode step on the device. Resident weights in one page-aligned arena wrapped as one Metal buffer without a copy; expert cache memory wrapped the same way; one host round trip per MoE layer (router ids, cache slots, prefetch from the next layer's router run on the device) plus one per token | toy GGUFs vs the numpy model and the CPU engine, with expert cache, 3 split files and prefix reuse | **verified (CPU threads)**: logits rel err 1.3e-4 / 1.7e-4 (tol 2e-3), 0 greedy mismatches, prefix reuse identical | yes |
+| 27 | Hyper-connection and per-layer-embedding glue runs on the host between device steps (CPU code shared) | toy models with HC, PLE and both, device vs CPU | **verified (CPU threads)**: 7.5e-5, 1.9e-5, 6.2e-7, same ids | yes, costs about 2 extra syncs per layer with HC |
+| 28 | `qe-server` on the device path; Metal by default on the Mac | server protocol test | passes | yes |
+| 29 | shim speed: persistent worker pool, spin-then-block barrier, serial path for kernels with no barriers | toy decode | 1.6 s/token to 0.07 s/token (test time only) | yes |
+| 30 | `--fake-past N`: start at depth N with random KV contents, so decode at 15k is timed without a 15k prefill | toy model | works; output text is meaningless by design | yes |
+| 31 | automatic expert cache size: budget (10 GB) minus resident weights, 8-bit KV at full context, recurrent state and a 0.6 GB workspace (estimate) | toy model | prints the plan at load | yes, default on the device path and the server |
+| 32 | `run_round2.sh`: Metal toy checks, Metal vs CPU ids, reference ids on Metal, decode at 0/1k/4k/8k/15k depth with peak RSS, cache sweep 3/5/7 GB, real 2k prompt, routing trace and simulation, server TTFT | dry run on Linux with the toy model | every step runs; Metal steps report "no device" on Linux as expected | yes |
+
+Not measured yet: everything on Metal. Expected decode speed and RSS stay as in the round 1b
+simulation tables until round 2 results arrive.
+
+Failures this round:
+- Spawning threads per threadgroup in the shim cost 1.6 s per toy token; replaced by a pool.
+- One simdgroup per GEMV threadgroup in the shim made it slower (19 s per token), so the shim
+  keeps 4.
+- Changing the `qe run` progress line broke a test that parsed it; the test now reads only the
+  follow-up lines.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

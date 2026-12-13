@@ -18,7 +18,8 @@ struct CpuOptions {
     bool kv_q8 = true;            // 8-bit KV cache (per token-head scale); false = f32
     std::string map_path;         // tensor map override
     bool allow_unmapped = false;
-    double expert_cache_gb = 0;   // 0: experts read through mmap; >0: own slot cache with pread
+    double expert_cache_gb = 0;   // 0: experts read through mmap; >0: own slot cache with pread; <0: size it from mem_budget_gb
+    double mem_budget_gb = 10;    // peak RSS target used by the automatic cache size
     bool prefetch = true;         // with the slot cache: predict next layer's experts
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
 };
@@ -48,6 +49,10 @@ public:
     const std::vector<float>& logits() const { return logits_; }
     const ArchConfig& arch() const { return cfg_; }
     Tokenizer& tokenizer() { return tok_; }
+    // benchmark aid: pretend n tokens (all `tok`) are already in the context, with random KV contents
+    // and the recurrent state left as is. Decode speed at depth n can then be measured without a
+    // long prefill. Output is meaningless. Returns false where the backend has no support.
+    virtual bool fake_past(int n, int32_t tok);
     ForwardStats stats;
     // per-layer routing trace (expert ids chosen), appended when trace_routing is set
     bool trace_routing = false;
