@@ -9,6 +9,7 @@
 #include "io_pool.h"
 #include "quant.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -27,6 +28,8 @@ struct DnArgsH { uint32_t nk, dk, nv, dv, kconv, layout, ba_grouped, vhead_inter
 struct TopkArgsH { uint32_t n, k, mode; };
 struct SwArgsH { uint32_t ff, gstride, n; };
 struct MixArgsH { uint32_t d, k, accumulate; };
+struct SeqArgsH { uint32_t nt, x_stride, y_stride, pos0; };
+struct CombSeqH { uint32_t nt, T0, chunk, nchs, gate_tok_stride, out_tok_stride; };
 static_assert(sizeof(GemvArgsH) == 32, "GemvArgs layout");
 static_assert(sizeof(DnArgsH) == 40, "DnArgs layout");
 
@@ -221,9 +224,21 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         IDN_ = dev_->alloc(PK * 4); GD_ = dev_->alloc(16); XT_ = dev_->alloc(PK * 4); XP_ = dev_->alloc(PK * 4);
         GRP_ = dev_->alloc((size_t)E * 8 + 8); GOFF_ = dev_->alloc((size_t)3 * E * 8 + 8);
         for (size_t i = 0; i < PK; ++i) IDN_.as<uint32_t>()[i] = (uint32_t)i;
+        if (g.seq_kernels) {
+            if (conv_dim > 0) PDX_ = dev_->alloc(P * (size_t)conv_dim * 4 + 4);
+            if (nh > 0 && hdv > 0) {
+                const size_t maxch = (size_t)(nctx + seq_chunk_ - 1) / seq_chunk_;
+                const size_t per_tok = (size_t)nh * maxch * hdv * 4;
+                size_t po_cap = (size_t)32 << 20;
+                if (const char* e = std::getenv("QE_ATTN_PARTIAL_BYTES")) po_cap = (size_t)std::atoll(e);  // test hook
+                const size_t po_bytes = std::max(per_tok, std::min(P * per_tok, po_cap));
+                PPO_ = dev_->alloc(po_bytes);
+                PPML_ = dev_->alloc(po_bytes / (size_t)hdv * 2 + 8);
+            }
+        }
         double ws = 0;
         for (const DBuf* b : {&PX_, &PA_, &PB_, &PT_, &PQ_, &PK_, &PV_, &PO_, &PCS_, &PPROJ_, &PZ_, &PBA_, &PO2_, &PRL_, &PIDS_, &PWTS_,
-                              &PSG_, &PHG_, &PHU_, &PHS_, &PYS_, &IDN_, &XT_, &XP_})
+                              &PSG_, &PHG_, &PHU_, &PHS_, &PYS_, &IDN_, &XT_, &XP_, &PDX_, &PPO_, &PPML_})
             ws += (double)b->bytes;
         std::fprintf(stderr, "gpu: layer-major prefill in chunks of %d tokens, workspace %.2f GB at most\n", pchunk_, ws / 1e9);
     }
@@ -460,6 +475,153 @@ void GpuModel::delta_mid(int il, View proj, View z, View ba, View out) {
         l.grid[0] = (uint32_t)nv;
         dev_->launch(l);
     }
+}
+
+// Delta-net middle part for a whole prompt chunk: PPROJ_ (projection rows, prow floats each), PZ_,
+// PBA_ -> PO2_ (gated, normed output rows). Five launches per layer instead of five per token.
+bool GpuModel::delta_seq(int il, int nt, uint32_t prow) {
+    const LayerW& w = lw_[il];
+    const ArchConfig& c = cfg_;
+    const int nk = c.ssm_nk, nv = c.ssm_nv, dk = c.ssm_dk, dv = c.ssm_dv, K = c.ssm_conv;
+    if (!gopt_.seq_kernels || !PDX_.host || K > 9 || (32 + 2) * dk * 4 > 28 * 1024) return false;
+    const uint32_t conv_dim = (uint32_t)(2 * nk * dk + nv * dv), vd = (uint32_t)(nv * dv);
+    DnArgsH da{(uint32_t)nk, (uint32_t)dk, (uint32_t)nv, (uint32_t)dv, (uint32_t)K, 0, c.ba_grouped ? 1u : 0u,
+               c.vhead_interleave ? 1u : 0u, c.ssm_a_is_log ? 1u : 0u, w.conv_b ? 1u : 0u};
+    if (!w.ba) da.ba_grouped = 0;
+    const DBuf* xb = &PPROJ_;
+    uint32_t xs = prow;
+    if (w.qkvz || c.qkv_grouped) {
+        Launch l;
+        l.fn = "dn_unpack_seq";
+        DnArgsH u = da;
+        u.layout = w.qkvz ? 2u : 1u;
+        l.args = {B(PPROJ_), B(PDX_), B(PZ_), V(u), V(SeqArgsH{(uint32_t)nt, prow, conv_dim, 0})};
+        l.grid[0] = conv_dim + (w.qkvz ? vd : 0);
+        l.grid[1] = (uint32_t)nt;
+        l.tg[0] = 256;
+        l.by_threads = true;
+        dev_->launch(l);
+        xb = &PDX_;
+        xs = conv_dim;
+    }
+    {
+        Launch l;
+        l.fn = "dn_conv_seq";
+        l.args = {B(*xb), B(conv_[il]), B(arena_, w.conv.off), w.conv_b ? B(arena_, w.conv_b.off) : B(arena_, w.conv.off),
+                  B(PDX_), V(da), V(SeqArgsH{(uint32_t)nt, xs, conv_dim, 0})};
+        l.grid[0] = conv_dim;
+        l.tg[0] = 64;
+        l.by_threads = true;
+        dev_->launch(l);
+    }
+    {
+        Launch l;
+        l.fn = "dn_qk_norm_seq";
+        l.args = {B(PDX_), V(da), V(SeqArgsH{(uint32_t)nt, conv_dim, conv_dim, 0})};
+        l.grid[0] = (uint32_t)(2 * nk * nt);
+        dev_->launch(l);
+    }
+    {
+        Launch l;
+        l.fn = "dn_scan";
+        l.args = {B(PDX_), B(PBA_), B(arena_, w.a.off), B(arena_, w.dt.off), B(S_[il]), B(PO2_), V(da),
+                  V(SeqArgsH{(uint32_t)nt, conv_dim, vd, 0})};
+        l.grid[0] = (uint32_t)(dv + 31) / 32;
+        l.grid[1] = (uint32_t)nv;
+        l.tg_mem = (uint32_t)(4 * (32 + 2) * dk);
+        dev_->launch(l);
+    }
+    {
+        Launch l;
+        l.fn = "rms_norm_gate";  // rows are (token, v head); in place on PO2_
+        NormArgsH na{(uint32_t)dv, (uint32_t)(nv * nt), c.rms_eps, 0.0f, 1u, (uint32_t)dv};
+        l.args = {B(PO2_), B(arena_, w.ssm_norm.off), B(PZ_), B(PO2_), V(na)};
+        l.grid[0] = (uint32_t)(nv * nt);
+        dev_->launch(l);
+    }
+    static bool said = false;
+    if (!said) { said = true; std::fprintf(stderr, "gpu: delta-net chunk kernels in use\n"); }
+    return true;
+}
+
+// Attention middle part for a whole prompt chunk at positions pos0..: PQ_ (qrow floats per token),
+// PK_, PV_ -> PO_. q/k norms, rope and the KV store run once for the chunk; attention runs in
+// token batches sized to the partial-result buffer.
+bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
+    const LayerW& w = lw_[il];
+    const ArchConfig& c = cfg_;
+    const int nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v;
+    const uint32_t G = (uint32_t)(nh / std::max(1, nkv)), sch = (uint32_t)seq_chunk_;
+    if (!gopt_.seq_kernels || !PPO_.host || G > 16 || 4 * G * (hd + sch) > 28 * 1024) return false;
+    const int rd = std::min(c.rope_dims, hd);
+    uint32_t qstride = hd;
+    uint64_t gate_off = 0;
+    bool has_gate = false;
+    if (c.q_gate == ArchConfig::QG_PER_HEAD) { qstride = 2 * hd; gate_off = (uint64_t)hd * 4; has_gate = true; }
+    else if (c.q_gate == ArchConfig::QG_SPLIT) { gate_off = (uint64_t)nh * hd * 4; has_gate = true; }
+    if (qrow == (uint32_t)nh * qstride) norm_rows(PQ_, 0, w.q_norm, PQ_, 0, hd, nh * nt, (int)qstride, c.norm_plus_one);
+    else
+        for (int t = 0; t < nt; ++t)
+            norm_rows(PQ_, (uint64_t)t * qrow * 4, w.q_norm, PQ_, (uint64_t)t * qrow * 4, hd, nh, (int)qstride, c.norm_plus_one);
+    norm_rows(PK_, 0, w.k_norm, PK_, 0, hd, nkv * nt, hd, c.norm_plus_one);
+    if (rd >= 2) {
+        for (int which = 0; which < 2; ++which) {
+            Launch l;
+            l.fn = "rope_seq";
+            RopeArgsH ra{(uint32_t)(which ? nkv : nh), (uint32_t)hd, (uint32_t)rd, c.rope_neox ? 1u : 0u, which ? (uint32_t)hd : qstride};
+            l.args = {which ? B(PK_) : B(PQ_), B(PCS_), V(ra), V(SeqArgsH{(uint32_t)nt, which ? (uint32_t)(nkv * hd) : qrow, 0, 0})};
+            l.grid[0] = (uint32_t)(rd / 2);
+            l.grid[1] = ra.nheads * (uint32_t)nt;
+            l.tg[0] = (uint32_t)std::min(rd / 2, 64);
+            l.by_threads = true;
+            dev_->launch(l);
+        }
+    }
+    {
+        Launch l;
+        l.fn = "kv_store_q8_seq";
+        KvArgsH ka{(uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, (uint32_t)pos0};
+        l.args = {B(PK_), B(PV_), B(kc_[il]), B(vc_[il]), B(ks_[il]), B(vs_[il]), V(ka)};
+        l.grid[0] = (uint32_t)nkv;
+        l.grid[1] = 2;
+        l.grid[2] = (uint32_t)nt;
+        dev_->launch(l);
+    }
+    const uint32_t nchs_all = ((uint32_t)(pos0 + nt) + sch - 1) / sch;
+    const size_t per_tok = (size_t)nh * nchs_all * hdv * 4;
+    const int bmax = (int)std::max<size_t>(1, PPO_.bytes / per_tok);
+    for (int tb = 0; tb < nt; tb += bmax) {
+        const int bn = std::min(bmax, nt - tb);
+        const uint32_t T0 = (uint32_t)(pos0 + tb + 1), nchs = ((uint32_t)(pos0 + tb + bn) + sch - 1) / sch;
+        {
+            Launch l;
+            l.fn = "attn_seq_partial";
+            AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T0, sch, 1.0f / std::sqrt((float)hd), qstride};
+            l.args = {B(PQ_, (uint64_t)tb * qrow * 4), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(PPO_), B(PPML_), V(aa),
+                      V(SeqArgsH{(uint32_t)bn, qrow, nchs, 0})};
+            l.grid[0] = (uint32_t)nkv;
+            l.grid[1] = nchs;
+            l.grid[2] = (uint32_t)bn;
+            l.tg_mem = 4 * (G * hd + G * sch);
+            dev_->launch(l);
+        }
+        {
+            Launch l;
+            l.fn = "attn_seq_combine";
+            CombArgsH ca{(uint32_t)nh, (uint32_t)hdv, 0, has_gate ? 1u : 0u, qstride};
+            CombSeqH cs{(uint32_t)bn, T0, sch, nchs, qrow, (uint32_t)(nh * hdv)};
+            l.args = {B(PPO_), B(PPML_), B(PQ_, (uint64_t)tb * qrow * 4 + gate_off), B(PO_, (uint64_t)tb * nh * hdv * 4), V(ca), V(cs)};
+            l.grid[0] = (uint32_t)hdv;
+            l.grid[1] = (uint32_t)nh;
+            l.grid[2] = (uint32_t)bn;
+            l.tg[0] = (uint32_t)std::min(hdv, 128);
+            l.by_threads = true;
+            dev_->launch(l);
+        }
+    }
+    static bool said = false;
+    if (!said) { said = true; std::fprintf(stderr, "gpu: attention chunk kernels in use (keys per threadgroup %u)\n", sch); }
+    return true;
 }
 
 void GpuModel::ffn_layer(int il) {
@@ -721,9 +883,12 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
             gemm(w.wq, PA_, d, PQ_, 0, qrow, nt);
             gemm(w.wk, PA_, d, PK_, 0, nkv * hd, nt);
             gemm(w.wv, PA_, d, PV_, 0, nkv * hdv, nt);
-            for (int t = 0; t < nt; ++t)
-                attn_mid(il, pos0 + t, {&PQ_, (uint64_t)t * qrow * 4}, {&PK_, (uint64_t)t * nkv * hd * 4},
-                         {&PV_, (uint64_t)t * nkv * hdv * 4}, {&PO_, (uint64_t)t * nh * hdv * 4}, {&PCS_, (uint64_t)t * std::max(rd, 1) * 4});
+            if (!attn_seq(il, pos0, nt, qrow)) {
+                for (int t = 0; t < nt; ++t)
+                    attn_mid(il, pos0 + t, {&PQ_, (uint64_t)t * qrow * 4}, {&PK_, (uint64_t)t * nkv * hd * 4},
+                             {&PV_, (uint64_t)t * nkv * hdv * 4}, {&PO_, (uint64_t)t * nh * hdv * 4},
+                             {&PCS_, (uint64_t)t * std::max(rd, 1) * 4});
+            }
             gemm(w.wo, PO_, nh * hdv, PT_, 0, d, nt);
         } else {
             const uint32_t prow = (uint32_t)(w.qkvz ? w.qkvz.rows : w.qkv.rows);
@@ -737,9 +902,11 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
                 gemm(w.beta, PA_, d, PBA_, 0, 2 * nv, nt);
                 gemm(w.alpha, PA_, d, PBA_, (uint64_t)nv * 4, 2 * nv, nt);
             }
-            for (int t = 0; t < nt; ++t)
-                delta_mid(il, {&PPROJ_, (uint64_t)t * prow * 4}, {&PZ_, (uint64_t)t * nv * dv * 4}, {&PBA_, (uint64_t)t * 2 * nv * 4},
-                          {&PO2_, (uint64_t)t * nv * dv * 4});
+            if (!delta_seq(il, nt, prow)) {
+                for (int t = 0; t < nt; ++t)
+                    delta_mid(il, {&PPROJ_, (uint64_t)t * prow * 4}, {&PZ_, (uint64_t)t * nv * dv * 4},
+                              {&PBA_, (uint64_t)t * 2 * nv * 4}, {&PO2_, (uint64_t)t * nv * dv * 4});
+            }
             gemm(w.ssm_out, PO2_, nv * dv, PT_, 0, d, nt);
         }
         add(PX_, PT_, nt * d);
@@ -787,12 +954,21 @@ void GpuModel::moe_batch(int il, int nt) {
         const int E = c.n_expert, topk = c.n_expert_used;
         const uint32_t mode = c.router == "sigmoid_norm" ? 2u : c.router == "softmax" ? 1u : 0u;
         gemm(w.router, PB_, d, PRL_, 0, E, nt);
-        for (int t = 0; t < nt; ++t) {
+        if (gopt_.seq_kernels) {
             Launch l;
-            l.fn = "router_topk";
+            l.fn = "router_topk_seq";
             TopkArgsH ta{(uint32_t)E, (uint32_t)topk, mode};
-            l.args = {B(PRL_, (uint64_t)t * E * 4), B(PIDS_, (uint64_t)t * topk * 4), B(PWTS_, (uint64_t)t * topk * 4), V(ta)};
+            l.args = {B(PRL_), B(PIDS_), B(PWTS_), V(ta)};
+            l.grid[0] = (uint32_t)nt;
             dev_->launch(l);
+        } else {
+            for (int t = 0; t < nt; ++t) {
+                Launch l;
+                l.fn = "router_topk";
+                TopkArgsH ta{(uint32_t)E, (uint32_t)topk, mode};
+                l.args = {B(PRL_, (uint64_t)t * E * 4), B(PIDS_, (uint64_t)t * topk * 4), B(PWTS_, (uint64_t)t * topk * 4), V(ta)};
+                dev_->launch(l);
+            }
         }
         flush();
         // group the chunk's (token, expert) pairs by expert
@@ -869,15 +1045,26 @@ void GpuModel::moe_batch(int il, int nt) {
                      {&PHS_, 0}, {&PYS_, 0});
             if (b1 < used.size()) flush();  // the next batch rewrites the group tables
         }
-        for (int t = 0; t < nt; ++t) {
+        if (gopt_.seq_kernels) {
             Launch l;
-            l.fn = "moe_combine";
+            l.fn = "moe_combine_seq";
             MixArgsH ma{(uint32_t)d, (uint32_t)topk, 0};
-            l.args = {B(PYS_, (uint64_t)t * topk * d * 4), B(PWTS_, (uint64_t)t * topk * 4), B(PT_, (uint64_t)t * d * 4), V(ma)};
-            l.grid[0] = (uint32_t)d;
+            l.args = {B(PYS_), B(PWTS_), B(PT_), V(ma), V((uint32_t)nt)};
+            l.grid[0] = (uint32_t)(d * nt);
             l.tg[0] = 256;
             l.by_threads = true;
             dev_->launch(l);
+        } else {
+            for (int t = 0; t < nt; ++t) {
+                Launch l;
+                l.fn = "moe_combine";
+                MixArgsH ma{(uint32_t)d, (uint32_t)topk, 0};
+                l.args = {B(PYS_, (uint64_t)t * topk * d * 4), B(PWTS_, (uint64_t)t * topk * 4), B(PT_, (uint64_t)t * d * 4), V(ma)};
+                l.grid[0] = (uint32_t)d;
+                l.tg[0] = 256;
+                l.by_threads = true;
+                dev_->launch(l);
+            }
         }
         if (ecache_) ecache_->step();
         if (w.sh_gate) {
@@ -890,6 +1077,15 @@ void GpuModel::moe_batch(int il, int nt) {
             if (w.sh_gate_inp) {
                 gemm_raw(T_F32, arena_, {&offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8}, {&GD_, 0}, {&IDN_, 0}, {&IDN_, 0}, 1, 1,
                          (uint32_t)d, (uint64_t)d * 4, d, 1, {&PB_, 0}, {&PSG_, 0});
+                if (gopt_.seq_kernels) {
+                    Launch l;
+                    l.fn = "add_sig_seq";
+                    l.args = {B(PT_), B(PYS_, yo), B(PSG_), V(std::array<uint32_t, 2>{(uint32_t)d, (uint32_t)nt})};
+                    l.grid[0] = (uint32_t)(d * nt);
+                    l.tg[0] = 256;
+                    l.by_threads = true;
+                    dev_->launch(l);
+                } else
                 for (int t = 0; t < nt; ++t) {
                     Launch l;
                     l.fn = "add_sig";

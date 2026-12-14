@@ -152,6 +152,67 @@ static std::map<std::string, Fn>& table() {
     t["copy_f32"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) { copy_f32(P<float>(l, 0), P<float>(l, 1), g.x); }, true);
     };
+    t["dn_unpack_seq"] = [](const Launch& l) {
+        run(l, [&](uint3, uint, uint, uint, uint3 g) {
+            dn_unpack_seq(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<DnArgs>(l, 3), *P<SeqArgs>(l, 4), uint2{g.x, g.y});
+        }, true);
+    };
+    t["dn_conv_seq"] = [](const Launch& l) {
+        run(l, [&](uint3, uint, uint, uint, uint3 g) {
+            dn_conv_seq(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4), *P<DnArgs>(l, 5),
+                        *P<SeqArgs>(l, 6), g.x);
+        }, true);
+    };
+    t["dn_qk_norm_seq"] = [](const Launch& l) {
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) { dn_qk_norm_seq(P<float>(l, 0), *P<DnArgs>(l, 1), *P<SeqArgs>(l, 2), g.x, lane); });
+    };
+    t["dn_scan"] = [](const Launch& l) {
+        const uint ng = l.grid[0] * l.grid[1] * l.grid[2];
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
+            float* tgm = &sm[(size_t)(g.y * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];
+            dn_scan(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4), P<float>(l, 5),
+                    *P<DnArgs>(l, 6), *P<SeqArgs>(l, 7), uint2{g.x, g.y}, lane, tgm);
+        });
+    };
+    t["rope_seq"] = [](const Launch& l) {
+        run(l, [&](uint3, uint, uint, uint, uint3 g) {
+            rope_seq(P<float>(l, 0), P<float>(l, 1), *P<RopeArgs>(l, 2), *P<SeqArgs>(l, 3), uint2{g.x, g.y});
+        }, true);
+    };
+    t["kv_store_q8_seq"] = [](const Launch& l) {
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
+            kv_store_q8_seq(P<float>(l, 0), P<float>(l, 1), P<char>(l, 2), P<char>(l, 3), P<float>(l, 4), P<float>(l, 5),
+                            *P<KvArgs>(l, 6), g, lane);
+        });
+    };
+    t["attn_seq_partial"] = [](const Launch& l) {
+        const uint ng = l.grid[0] * l.grid[1] * l.grid[2];
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
+            float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];
+            attn_seq_partial(P<float>(l, 0), P<char>(l, 1), P<float>(l, 2), P<char>(l, 3), P<float>(l, 4), P<float>(l, 5),
+                             P<float>(l, 6), *P<AttnArgs>(l, 7), *P<SeqArgs>(l, 8), g, lane, tgm);
+        });
+    };
+    t["attn_seq_combine"] = [](const Launch& l) {
+        run(l, [&](uint3, uint, uint, uint, uint3 g) {
+            attn_seq_combine(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), *P<CombArgs>(l, 4), *P<CombSeq>(l, 5), g);
+        }, true);
+    };
+    t["router_topk_seq"] = [](const Launch& l) {
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
+            router_topk_seq(P<float>(l, 0), P<int>(l, 1), P<float>(l, 2), *P<TopkArgs>(l, 3), g.x, lane);
+        });
+    };
+    t["moe_combine_seq"] = [](const Launch& l) {
+        run(l, [&](uint3, uint, uint, uint, uint3 g) {
+            moe_combine_seq(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<MixArgs>(l, 3), *P<uint>(l, 4), g.x);
+        }, true);
+    };
+    t["add_sig_seq"] = [](const Launch& l) {
+        run(l, [&](uint3, uint, uint, uint, uint3 g) { add_sig_seq(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<uint2>(l, 3), g.x); }, true);
+    };
     return t;
 }
 

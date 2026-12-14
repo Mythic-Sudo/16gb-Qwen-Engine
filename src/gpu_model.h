@@ -13,6 +13,7 @@ struct GpuOptions {
     bool fast_iq4xs = true;   // use the IQ4_XS-specific GEMV where shapes allow
     int gemv_sg = 4;          // simdgroups per GEMV threadgroup
     int prefill_chunk = 1024; // prompt tokens per layer-major prefill chunk (0: token by token)
+    bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
 };
 
 class GpuModel : public CpuModel {
@@ -70,6 +71,9 @@ private:
     // per-token middle of a layer (everything between the input and output projections)
     void attn_mid(int il, int pos, View q, View k, View v, View o, View cs);
     void delta_mid(int il, View proj, View z, View ba, View out);
+    bool delta_seq(int il, int nt, uint32_t prow);           // whole chunk in a few launches; false: not usable
+    bool attn_seq(int il, int pos0, int nt, uint32_t qrow);  // same for attention
+    void router_seq(int nt);
     // prefill: one prompt chunk through every layer, each layer over all tokens of the chunk
     void prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<int32_t>* am = nullptr, bool want_logits = false);
     void gemm(const W& w, const DBuf& x, uint32_t xs, const DBuf& y, uint64_t yoff, uint32_t ys, int nt);
@@ -101,6 +105,8 @@ private:
     int pchunk_ = 0;
     DBuf PX_, PA_, PB_, PT_, PQ_, PK_, PV_, PO_, PCS_, PPROJ_, PZ_, PBA_, PO2_, PRL_, PIDS_, PWTS_, PSG_;
     DBuf PHG_, PHU_, PHS_, PYS_, IDN_, GD_, XT_, XP_, GRP_, GOFF_;
+    DBuf PDX_, PPO_, PPML_;  // chunk kernels: delta-net conv rows, attention partials
+    int seq_chunk_ = 256;    // keys per threadgroup in the chunk attention kernel
     DBuf PLG_;           // logits rows of a verify pass (speculative decoding)
     int plg_rows_ = 0;  // experts pinned until the device has used them
 };

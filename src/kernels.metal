@@ -838,3 +838,315 @@ kernel void scale_f32(device float* x [[buffer(0)]], constant float& s [[buffer(
 kernel void copy_f32(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     y[i] = x[i];
 }
+
+// ================================================================ prompt-chunk kernels (round 5)
+// Each of these does for a whole prompt chunk what a decode kernel does for one token, in one
+// launch, with the same arithmetic in the same order per token. Token t of the chunk is grid
+// index y (or z) unless noted. They replace thousands of tiny launches per chunk.
+
+struct SeqArgs { uint nt; uint x_stride; uint y_stride; uint pos0; };  // strides in floats per token
+
+// dn_unpack for nt tokens: src rows x_stride apart; x rows conv_dim apart, z rows nv*dv apart.
+kernel void dn_unpack_seq(device const float* src [[buffer(0)]], device float* xo [[buffer(1)]], device float* zo [[buffer(2)]],
+                          constant DnArgs& a [[buffer(3)]], constant SeqArgs& s [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint ratio = a.nv / a.nk, qk = a.nk * a.dk, vd = a.nv * a.dv, conv_dim = 2 * qk + vd;
+    const uint i = gid.x, t = gid.y;
+    if (i >= conv_dim + (a.layout == 2 ? vd : 0) || t >= s.nt) return;
+    const uint grp = 2 * a.dk + ratio * a.dv * (a.layout == 2 ? 2 : 1);
+    uint g, off;
+    if (i < qk) { g = i / a.dk; off = i % a.dk; }
+    else if (i < 2 * qk) { g = (i - qk) / a.dk; off = a.dk + (i - qk) % a.dk; }
+    else if (i < conv_dim) { g = (i - 2 * qk) / (ratio * a.dv); off = 2 * a.dk + (i - 2 * qk) % (ratio * a.dv); }
+    else { g = (i - conv_dim) / (ratio * a.dv); off = 2 * a.dk + ratio * a.dv + (i - conv_dim) % (ratio * a.dv); }
+    const float v = src[ulong(t) * s.x_stride + ulong(g) * grp + off];
+    if (i < conv_dim) xo[ulong(t) * conv_dim + i] = v;
+    else if (a.layout == 2) zo[ulong(t) * vd + i - conv_dim] = v;
+}
+
+// dn_conv over nt tokens. One thread per channel walks the tokens in order; the conv state stays
+// in registers (kconv <= 9). In place is fine (x == y with equal strides): each thread reads its
+// channel of token t before writing it.
+kernel void dn_conv_seq(device const float* x [[buffer(0)]], device float* state [[buffer(1)]],
+                        device const float* cw [[buffer(2)]], device const float* cb [[buffer(3)]],
+                        device float* y [[buffer(4)]], constant DnArgs& a [[buffer(5)]], constant SeqArgs& s [[buffer(6)]],
+                        uint ch [[thread_position_in_grid]]) {
+    const uint conv_dim = 2 * a.nk * a.dk + a.nv * a.dv, K = a.kconv;
+    if (ch >= conv_dim) return;
+    float st[8];
+    for (uint j = 0; j + 1 < K; ++j) st[j] = state[ulong(j) * conv_dim + ch];
+    for (uint t = 0; t < s.nt; ++t) {
+        float sum = a.has_conv_bias ? cb[ch] : 0.0f;
+        for (uint j = 0; j + 1 < K; ++j) sum += cw[ulong(ch) * K + j] * st[j];
+        const float xi = x[ulong(t) * s.x_stride + ch];
+        sum += cw[ulong(ch) * K + K - 1] * xi;
+        for (uint j = 0; j + 2 < K; ++j) st[j] = st[j + 1];
+        if (K > 1) st[K - 2] = xi;
+        y[ulong(t) * s.y_stride + ch] = sum / (1.0f + exp(-sum));
+    }
+    for (uint j = 0; j + 1 < K; ++j) state[ulong(j) * conv_dim + ch] = st[j];
+}
+
+// dn_qk_norm for nt tokens: threadgroup = token * 2nk + row; token rows x_stride floats apart.
+kernel void dn_qk_norm_seq(device float* y [[buffer(0)]], constant DnArgs& a [[buffer(1)]], constant SeqArgs& s [[buffer(2)]],
+                           uint tgi [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint t = tgi / (2 * a.nk), row = tgi - t * (2 * a.nk);
+    device float* r = y + ulong(t) * s.x_stride + ulong(row) * a.dk;
+    float ss = 0;
+    for (uint i = lane; i < a.dk; i += 32) ss += r[i] * r[i];
+    ss = simd_sum(ss);
+    float sc = 1.0f / sqrt(ss + 1e-6f);
+    if (row < a.nk) sc *= 1.0f / sqrt(float(a.dk));
+    for (uint i = lane; i < a.dk; i += 32) r[i] *= sc;
+}
+
+// Gated delta rule over nt tokens (the dn_step math, token after token). One threadgroup of 32
+// threads per (block of 32 state columns, v head); the block's dk x 32 slice of S stays in
+// threadgroup memory for the whole chunk, so S crosses device memory twice per chunk instead of
+// twice per token. q and k of the current token are staged in threadgroup memory.
+// y rows x_stride floats apart (conv output: q | k | v), ba rows 2*nv apart, o rows y_stride apart.
+// Threadgroup memory: (32 + 2) * dk floats.
+kernel void dn_scan(device const float* y [[buffer(0)]], device const float* ba [[buffer(1)]],
+                    device const float* A [[buffer(2)]], device const float* dt [[buffer(3)]],
+                    device float* S [[buffer(4)]], device float* o [[buffer(5)]], constant DnArgs& a [[buffer(6)]],
+                    constant SeqArgs& s [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]], threadgroup float* sm [[threadgroup(0)]]) {
+    const uint h = tg.y, j = tg.x * 32 + lane;
+    const bool act = j < a.dv;
+    threadgroup float* Ss = sm;
+    threadgroup float* qs = sm + 32 * a.dk;
+    threadgroup float* ks = qs + a.dk;
+    const uint ratio = a.nv / a.nk;
+    const uint kh = a.vhead_interleave ? h / ratio : h % a.nk;
+    const float Ah = a.a_is_log ? -exp(A[h]) : A[h];
+    device float* Sh = S + ulong(h) * a.dk * a.dv;
+    if (act)
+        for (uint i = 0; i < a.dk; ++i) Ss[i * 32 + lane] = Sh[ulong(i) * a.dv + j];
+    for (uint t = 0; t < s.nt; ++t) {
+        device const float* yt = y + ulong(t) * s.x_stride;
+        device const float* bat = ba + ulong(t) * 2 * a.nv;
+        float braw, araw;
+        if (a.ba_grouped) {
+            const uint g = h / ratio, r = h % ratio;
+            braw = bat[g * 2 * ratio + r];
+            araw = bat[g * 2 * ratio + ratio + r];
+        } else {
+            braw = bat[h];
+            araw = bat[a.nv + h];
+        }
+        const float xa = araw + dt[h];
+        const float sp = xa > 20.0f ? xa : log(1.0f + exp(xa));
+        const float eg = exp(Ah * sp), beta = 1.0f / (1.0f + exp(-braw));
+        for (uint i = lane; i < a.dk; i += 32) {
+            qs[i] = yt[ulong(kh) * a.dk + i];
+            ks[i] = yt[ulong(a.nk + kh) * a.dk + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (act) {
+            const float v = yt[2 * a.nk * a.dk + ulong(h) * a.dv + j];
+            float kv = 0;
+            for (uint i = 0; i < a.dk; ++i) kv += Ss[i * 32 + lane] * ks[i];
+            const float delta = beta * (v - eg * kv);
+            float acc = 0;
+            for (uint i = 0; i < a.dk; ++i) {
+                const float sv = Ss[i * 32 + lane] * eg + ks[i] * delta;
+                Ss[i * 32 + lane] = sv;
+                acc += sv * qs[i];
+            }
+            o[ulong(t) * s.y_stride + ulong(h) * a.dv + j] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (act)
+        for (uint i = 0; i < a.dk; ++i) Sh[ulong(i) * a.dv + j] = Ss[i * 32 + lane];
+}
+
+// rope for nt tokens: gid.y = token * nheads + head; token rows x_stride floats apart; cs rows
+// rd floats apart (per-token cos | sin).
+kernel void rope_seq(device float* x [[buffer(0)]], device const float* cs [[buffer(1)]],
+                     constant RopeArgs& a [[buffer(2)]], constant SeqArgs& s [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, half_rd = a.rd / 2;
+    const uint t = gid.y / a.nheads, h = gid.y - t * a.nheads;
+    if (i >= half_rd || t >= s.nt) return;
+    device float* xh = x + ulong(t) * s.x_stride + ulong(h) * a.row_stride;
+    device const float* ct = cs + ulong(t) * a.rd;
+    const uint i0 = a.neox ? i : 2 * i, i1 = a.neox ? i + half_rd : 2 * i + 1;
+    const float c = ct[i], sn = ct[half_rd + i];
+    const float x0 = xh[i0], x1 = xh[i1];
+    xh[i0] = x0 * c - x1 * sn;
+    xh[i1] = x0 * sn + x1 * c;
+}
+
+// kv_store_q8 for nt tokens at positions pos0.. : threadgroup (kv head, k|v, token).
+kernel void kv_store_q8_seq(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
+                            device char* kc [[buffer(2)]], device char* vc [[buffer(3)]],
+                            device float* ks [[buffer(4)]], device float* vs [[buffer(5)]],
+                            constant KvArgs& a [[buffer(6)]],
+                            uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = tg.x, t = tg.z, pos = a.pos + t;
+    const bool isv = tg.y == 1;
+    const uint d = isv ? a.hdv : a.hd;
+    device const float* src = (isv ? v : k) + (ulong(t) * a.nkv + h) * d;
+    float m = 0;
+    for (uint i = lane; i < d; i += 32) m = max(m, fabs(src[i]));
+    m = simd_max(m);
+    const float sc = m / 127.0f, inv = sc > 0 ? 1.0f / sc : 0.0f;
+    device char* dst = (isv ? vc : kc) + (ulong(pos) * a.nkv + h) * d;
+    for (uint i = lane; i < d; i += 32) dst[i] = char(rint(src[i] * inv));
+    if (lane == 0) (isv ? vs : ks)[ulong(pos) * a.nkv + h] = sc;
+}
+
+// Causal attention for nt query tokens at positions pos0.., pass 1. Like attn_decode_partial with
+// a token axis: threadgroup (kv head, key chunk, token); token t sees keys 0..pos0+t. Chunks past
+// a token's last key write nothing. po / pml: token-major, nchs = s.y_stride chunks per head.
+// a.T = keys seen by token 0 (pos0 + 1); q token rows s.x_stride floats apart.
+kernel void attn_seq_partial(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
+                             device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
+                             device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
+                             device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                             constant SeqArgs& s [[buffer(8)]],
+                             uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                             threadgroup float* sm [[threadgroup(0)]]) {
+    const uint kh = tg.x, c = tg.y, tok = tg.z, G = a.nh / a.nkv;
+    const uint T = a.T + tok, nchs = s.y_stride;
+    const uint t0 = c * a.chunk, t1 = min(T, t0 + a.chunk);
+    if (t0 >= T) return;
+    device const float* qt = q + ulong(tok) * s.x_stride;
+    device float* pot = po + ulong(tok) * a.nh * nchs * a.hdv;
+    device float* pmlt = pml + ulong(tok) * a.nh * nchs * 2;
+    threadgroup float* qs = sm;
+    threadgroup float* ps = sm + G * a.hd;
+    for (uint i = lane; i < G * a.hd; i += 32) {
+        uint g = i / a.hd, d = i - g * a.hd;
+        qs[i] = qt[ulong(kh * G + g) * a.q_stride + d];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float lmax[16];
+    for (uint g = 0; g < 16; ++g) lmax[g] = -INFINITY;
+    for (uint t = t0 + lane; t < t1; t += 32) {
+        device const char* kr = kc + (ulong(t) * a.nkv + kh) * a.hd;
+        float acc[16];
+        for (uint g = 0; g < G; ++g) acc[g] = 0.0f;
+        for (uint d = 0; d < a.hd; ++d) {
+            const float kv = float(kr[d]);
+            for (uint g = 0; g < G; ++g) acc[g] += qs[g * a.hd + d] * kv;
+        }
+        const float sk = ks[ulong(t) * a.nkv + kh] * a.scale;
+        for (uint g = 0; g < G; ++g) {
+            const float sc = acc[g] * sk;
+            ps[g * a.chunk + (t - t0)] = sc;
+            lmax[g] = max(lmax[g], sc);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = 0; g < G; ++g) {
+        const float m = simd_max(lmax[g]);
+        float l = 0;
+        for (uint t = t0 + lane; t < t1; t += 32) {
+            const float p = exp(ps[g * a.chunk + (t - t0)] - m);
+            ps[g * a.chunk + (t - t0)] = p;
+            l += p;
+        }
+        l = simd_sum(l);
+        if (lane == 0) {
+            pmlt[(ulong(kh * G + g) * nchs + c) * 2] = m;
+            pmlt[(ulong(kh * G + g) * nchs + c) * 2 + 1] = l;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = lane; d < a.hdv; d += 32) {
+        float acc[16];
+        for (uint g = 0; g < G; ++g) acc[g] = 0.0f;
+        for (uint t = t0; t < t1; ++t) {
+            const float vv = float(vc[(ulong(t) * a.nkv + kh) * a.hdv + d]) * vs[ulong(t) * a.nkv + kh];
+            for (uint g = 0; g < G; ++g) acc[g] += ps[g * a.chunk + (t - t0)] * vv;
+        }
+        for (uint g = 0; g < G; ++g) pot[(ulong(kh * G + g) * nchs + c) * a.hdv + d] = acc[g];
+    }
+}
+
+// Pass 2 for nt tokens: grid (hdv, nh, nt) threads. Token t has ceil((T0 + t) / chunk) chunks.
+// Gate: a.gate_stride floats per head, gate_tok_stride per token; output rows out_tok_stride apart.
+struct CombSeq { uint nt; uint T0; uint chunk; uint nchs; uint gate_tok_stride; uint out_tok_stride; };
+kernel void attn_seq_combine(device const float* po [[buffer(0)]], device const float* pml [[buffer(1)]],
+                             device const float* gate [[buffer(2)]], device float* out [[buffer(3)]],
+                             constant CombArgs& a [[buffer(4)]], constant CombSeq& s [[buffer(5)]],
+                             uint3 gid [[thread_position_in_grid]]) {
+    const uint d = gid.x, h = gid.y, tok = gid.z;
+    if (d >= a.hdv || h >= a.nh || tok >= s.nt) return;
+    const uint T = s.T0 + tok, nch = (T + s.chunk - 1) / s.chunk;
+    device const float* pmlt = pml + ulong(tok) * a.nh * s.nchs * 2;
+    device const float* pot = po + ulong(tok) * a.nh * s.nchs * a.hdv;
+    float M = -INFINITY;
+    for (uint c = 0; c < nch; ++c) M = max(M, pmlt[(ulong(h) * s.nchs + c) * 2]);
+    float L = 0, o = 0;
+    for (uint c = 0; c < nch; ++c) {
+        const float f = exp(pmlt[(ulong(h) * s.nchs + c) * 2] - M);
+        L += f * pmlt[(ulong(h) * s.nchs + c) * 2 + 1];
+        o += f * pot[(ulong(h) * s.nchs + c) * a.hdv + d];
+    }
+    o /= L;
+    if (a.has_gate) {
+        const float gv = gate[ulong(tok) * s.gate_tok_stride + ulong(h) * a.gate_stride + d];
+        o *= 1.0f / (1.0f + exp(-gv));
+    }
+    out[ulong(tok) * s.out_tok_stride + ulong(h) * a.hdv + d] = o;
+}
+
+// router_topk for nt tokens: threadgroup t (32 threads) handles token t (logits rows a.n apart).
+kernel void router_topk_seq(device const float* logits [[buffer(0)]], device int* ids [[buffer(1)]],
+                            device float* wts [[buffer(2)]], constant TopkArgs& a [[buffer(3)]],
+                            uint tgi [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    device const float* lg = logits + ulong(tgi) * a.n;
+    float p[16];
+    float m = -INFINITY;
+    for (uint j = 0; j < 16; ++j) {
+        const uint e = lane + 32 * j;
+        p[j] = e < a.n ? lg[e] : -INFINITY;
+        m = max(m, p[j]);
+    }
+    if (a.mode == 2) {
+        for (uint j = 0; j < 16; ++j) p[j] = lane + 32 * j < a.n ? 1.0f / (1.0f + exp(-p[j])) : -INFINITY;
+    } else {
+        m = simd_max(m);
+        float sum = 0;
+        for (uint j = 0; j < 16; ++j) { p[j] = lane + 32 * j < a.n ? exp(p[j] - m) : 0.0f; sum += p[j]; }
+        sum = simd_sum(sum);
+        for (uint j = 0; j < 16; ++j) p[j] = lane + 32 * j < a.n ? p[j] / sum : -INFINITY;
+    }
+    float tot = 0, vals[16];
+    uint idx[16];
+    for (uint r = 0; r < a.k; ++r) {
+        float best = -INFINITY;
+        uint bi = 0xffffffffu;
+        for (uint j = 0; j < 16; ++j)
+            if (p[j] > best) { best = p[j]; bi = lane + 32 * j; }
+        const float gb = simd_max(best);
+        const uint win = simd_min(best == gb ? bi : 0xffffffffu);
+        if (win % 32 == lane) p[win / 32] = -INFINITY;
+        vals[r] = gb;
+        idx[r] = win;
+        tot += gb;
+    }
+    if (lane < a.k) {
+        ids[ulong(tgi) * a.k + lane] = int(idx[lane]);
+        wts[ulong(tgi) * a.k + lane] = a.mode != 1 ? vals[lane] / tot : vals[lane];
+    }
+}
+
+// moe_combine for nt tokens: i over nt*d; pair rows of token t are t*k .. t*k+k-1.
+kernel void moe_combine_seq(device const float* ys [[buffer(0)]], device const float* w [[buffer(1)]],
+                            device float* out [[buffer(2)]], constant MixArgs& a [[buffer(3)]],
+                            constant uint& nt [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.d * nt) return;
+    const uint t = i / a.d, r = i - t * a.d;
+    float s = a.accumulate ? out[i] : 0.0f;
+    for (uint j = 0; j < a.k; ++j) s += w[ulong(t) * a.k + j] * ys[(ulong(t) * a.k + j) * a.d + r];
+    out[i] = s;
+}
+
+// add_sig for nt tokens: x[i] += y[i] * sigmoid(s[i / d])
+kernel void add_sig_seq(device float* x [[buffer(0)]], device const float* y [[buffer(1)]],
+                        device const float* s [[buffer(2)]], constant uint2& dn [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i >= dn.x * dn.y) return;
+    x[i] += y[i] * (1.0f / (1.0f + exp(-s[i / dn.x])));
+}
