@@ -3,6 +3,7 @@
 #include "quant.h"
 #include "metal_kernels.inc"
 #include <cctype>
+#include <cstdio>
 
 namespace qe {
 
@@ -25,9 +26,15 @@ id<MTLComputePipelineState> MetalCtx::pipe(const std::string& name) {
     auto it = pipes.find(name);
     if (it != pipes.end()) return it->second;
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
-    if (!fn) return nil;
+    if (!fn) {
+        std::fprintf(stderr, "metal: kernel %s not found in the library\n", name.c_str());
+        return nil;
+    }
     NSError* e = nil;
     id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&e];
+    if (!p)
+        std::fprintf(stderr, "metal: pipeline %s failed: %s\n", name.c_str(),
+                     e ? [[e localizedDescription] UTF8String] : "(no error text)");
     pipes[name] = p;
     return p;
 }

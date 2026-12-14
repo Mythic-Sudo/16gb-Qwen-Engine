@@ -50,6 +50,7 @@ private:
     struct LayerW {
         W attn_norm, ffn_norm, wq, wk, wv, wo, q_norm, k_norm;
         W qkv, qkvz, z, ba, beta, alpha, conv, conv_b, dt, a, ssm_norm, ssm_out;
+        bool qkvz_flat = false;  // qkv holds [q|k|v|z] (z rows after the conv channels)
         W router, sh_gate, sh_up, sh_down, sh_gate_inp, ffn_gate, ffn_up, ffn_down;
         // routed experts: types and row sizes (data lives in the cache or the arena)
         uint32_t eg_type = 0, eu_type = 0, ed_type = 0;
@@ -108,9 +109,10 @@ private:
     DBuf PX_, PA_, PB_, PT_, PQ_, PK_, PV_, PO_, PCS_, PPROJ_, PZ_, PBA_, PO2_, PRL_, PIDS_, PWTS_, PSG_;
     DBuf PHG_, PHU_, PHS_, PYS_, IDN_, GD_, XT_, XP_, GRP_, GOFF_;
     DBuf PDX_, PPO_, PPML_;  // chunk kernels: delta-net conv rows, attention partials
-    int seq_chunk_ = 256;
+    int seq_chunk_ = 256;                       // keys per threadgroup in the chunk attention kernel
     std::vector<std::string> tile_types_said_;
-    bool tile_ok_ = false;   // this chunk may use gemm_tile (off in verify passes, which must match decode bit for bit)    // keys per threadgroup in the chunk attention kernel
+    bool tile_ok_ = false;    // this chunk may use gemm_tile (off in verify passes, which must match decode bit for bit)
+    bool qkvz_flat_ = false;  // some delta-net layer has the fused flat [q|k|v|z] projection (prefill runs per token)
     DBuf PLG_;           // logits rows of a verify pass (speculative decoding)
     int plg_rows_ = 0;  // experts pinned until the device has used them
 };

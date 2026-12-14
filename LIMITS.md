@@ -1,9 +1,27 @@
 # LIMITS
 
-Every number in this file is an ESTIMATE computed before the engine ran on the Mac. Nothing here is
+Every number below the first section is an ESTIMATE computed before the engine ran on the Mac. Nothing here is
 a measurement. Round 1's run (`./run_round1.sh`) dumps the real GGUF header and measures the M6, and
 `tools/limits.py` then recomputes all of this from facts. Those recomputed files land in
 `results/round1_*/model*/limits.md` and replace the tables below in round 2.
+
+## Known limits of the round 6 engine on the real Qwen4 layout
+
+These are facts about the code, not estimates.
+- The sparse attention indexer (top 2048 cells per query) is not implemented. Attention runs
+  dense, which equals the sparse result only while the context is at most 2048 tokens. Past
+  that the outputs differ from the reference. The indexer scoring rule is not in any public
+  description found so far.
+- Gated residual streams and the n-gram memory run on the host CPU between device steps. Decode
+  pays several syncs per layer for them, so round 6 decode speed is not representative.
+- Prefill on this layout falls back to token-by-token; the layer-major chunk path does not
+  cover the residual streams yet.
+- The MTP block (blk.40) is skipped. It could later serve as a draft model.
+- The n-gram memory reads its rows with pread from the 10.7 GiB table, so the table is not
+  mapped into the resident set.
+- Details the public descriptions leave open (stream split order, norm form, hash form, pad id,
+  convolution dilation, where the memory is added) are options chosen by perplexity in round 6.
+  Until the Mac picks them, greedy ids are not expected to match the reference.
 
 ## Method
 

@@ -84,6 +84,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         w.wq = matw(L, "wq"); w.wk = matw(L, "wk"); w.wv = matw(L, "wv"); w.wo = matw(L, "wo");
         w.q_norm = vecw(L, "q_norm"); w.k_norm = vecw(L, "k_norm");
         w.qkv = matw(L, "ssm_qkv"); w.qkvz = matw(L, "ssm_qkvz"); w.z = matw(L, "ssm_z");
+        if (!w.qkv && !w.qkvz && L.has("ssm_qkvz_flat")) { w.qkv = matw(L, "ssm_qkvz_flat"); w.qkvz_flat = true; qkvz_flat_ = true; }
         w.ba = matw(L, "ssm_ba"); w.beta = matw(L, "ssm_beta"); w.alpha = matw(L, "ssm_alpha");
         w.conv = vecw(L, "ssm_conv"); w.conv_b = vecw(L, "ssm_conv_b"); w.dt = vecw(L, "ssm_dt"); w.a = vecw(L, "ssm_a");
         w.ssm_norm = vecw(L, "ssm_norm"); w.ssm_out = matw(L, "ssm_out");
@@ -417,6 +418,7 @@ void GpuModel::delta_layer(int il) {
     const ArchConfig& c = cfg_;
     const int nv = c.ssm_nv;
     if (w.qkvz) gemv(w.qkvz, a_, 0, dproj_, 0);
+    else if (w.qkvz_flat) gemv(w.qkv, a_, 0, dproj_, 0);  // z rows follow the conv channels
     else {
         gemv(w.qkv, a_, 0, dproj_, 0);
         gemv(w.z, a_, 0, dz_, 0);
@@ -426,7 +428,9 @@ void GpuModel::delta_layer(int il) {
         gemv(w.beta, a_, 0, dba_, 0);
         gemv(w.alpha, a_, 0, dba_, (uint64_t)nv * 4);
     }
-    delta_mid(il, {&dproj_, 0}, {&dz_, 0}, {&dba_, 0}, {&do2_, 0});
+    const uint64_t zoff = (uint64_t)(2 * c.ssm_nk * c.ssm_dk + nv * c.ssm_dv) * 4;
+    if (w.qkvz_flat) delta_mid(il, {&dproj_, 0}, {&dproj_, zoff}, {&dba_, 0}, {&do2_, 0});
+    else delta_mid(il, {&dproj_, 0}, {&dz_, 0}, {&dba_, 0}, {&do2_, 0});
     gemv(w.ssm_out, do2_, 0, t_, 0);
 }
 
@@ -801,47 +805,57 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
         }
     }
     const int n = c.hc_n;
-    const bool ple = ple_on();
+    const bool gr = n > 1 && c.gr();
+    const bool ple = ple_on() && !c.engram();
     if (ple) ple_begin(tok, x_.as<float>());
     std::vector<float> H;
     HcCoef co;
     if (n > 1) {
         H.assign((size_t)n * d, 0.f);
-        for (int r = 0; r < n; ++r) std::memcpy(&H[(size_t)r * d], x_.host, (size_t)d * 4);
+        for (int r = 0; r < n; ++r)
+            if (r == 0 || !gr || c.hc_init_copy) std::memcpy(&H[(size_t)r * d], x_.host, (size_t)d * 4);
     }
     for (int il = 0; il < c.n_layer; ++il) {
         const LayerDesc& L = c.layers[il];
         const LayerW& w = lw_[il];
-        // with hyper-connections the residual rows live on the host; x_ carries the mixed sublayer input
-        if (n > 1) hc_pre(L, "hc_attn", H, co, x_.as<float>());
-        norm_rows(x_, 0, w.attn_norm, a_, 0, d, 1, d, c.norm_plus_one);
+        if (c.eg_before && engram_at(il)) engram(il, pos, tok, H);
+        // with hyper-connections the residual rows live on the host; the gated-residual read is the
+        // sublayer input itself (already normed), the older forms are normed on the device
+        if (gr) hc_pre(L, "hc_attn", H, co, a_.as<float>());
+        else {
+            if (n > 1) hc_pre(L, "hc_attn", H, co, x_.as<float>());
+            norm_rows(x_, 0, w.attn_norm, a_, 0, d, 1, d, c.norm_plus_one);
+        }
         if (L.kind == LayerKind::FULL_ATTN) attn_layer(il, pos);
         else delta_layer(il);
         if (n > 1) {
             flush();
             hc_post(H, co, t_.as<float>());
-            hc_pre(L, "hc_ffn", H, co, x_.as<float>());
+            hc_pre(L, "hc_ffn", H, co, gr ? b_.as<float>() : x_.as<float>());
         } else {
             add(x_, t_, d);
         }
-        norm_rows(x_, 0, w.ffn_norm, b_, 0, d, 1, d, c.norm_plus_one);
+        if (!gr) norm_rows(x_, 0, w.ffn_norm, b_, 0, d, 1, d, c.norm_plus_one);
         ffn_layer(il);
         if (n > 1) {
             flush();
             hc_post(H, co, t_.as<float>());
+            if (!c.eg_before && engram_at(il)) engram(il, pos, tok, H);
             if (ple) ple_apply(il, H.data(), n);
         } else {
             add(x_, t_, d);
             if (ple) { flush(); ple_apply(il, x_.as<float>(), 1); }
         }
     }
-    if (n > 1) {  // collapse the n copies (sum, as the CPU path)
+    if (gr) {
+        if (want_logits) gr_read(c.gt("hc_out_norm"), c.gt("hc_out_down"), c.gt("hc_out_up"), H, a_.as<float>(), nullptr);
+    } else if (n > 1) {  // collapse the n copies (sum, as the CPU path)
         float* x = x_.as<float>();
         std::fill(x, x + d, 0.f);
         for (int r = 0; r < n; ++r) for (int i = 0; i < d; ++i) x[i] += H[(size_t)r * d + i];
     }
     if (want_logits) {
-        norm_rows(x_, 0, out_norm_, a_, 0, d, 1, d, c.norm_plus_one);
+        if (!gr) norm_rows(x_, 0, out_norm_, a_, 0, d, 1, d, c.norm_plus_one);
         gemv(output_, a_, 0, logits_buf_, 0);
     }
     flush();
@@ -855,7 +869,7 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
 // ---------------------------------------------------------------- prefill (layer-major)
 void GpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
     // token by token where the glue runs on the host per token, or for routing traces (per-token order)
-    if (pchunk_ < 2 || n < 2 || cfg_.hc_n > 1 || ple_on() || trace_routing) {
+    if (pchunk_ < 2 || n < 2 || cfg_.hc_n > 1 || ple_on() || qkvz_flat_ || trace_routing) {
         CpuModel::forward_batch(toks, n, pos0);
         return;
     }
@@ -863,7 +877,7 @@ void GpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
 }
 
 void GpuModel::forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) {
-    if (n < 2 || n > plg_rows_ || n > pchunk_ || cfg_.hc_n > 1 || ple_on() || trace_routing) {
+    if (n < 2 || n > plg_rows_ || n > pchunk_ || cfg_.hc_n > 1 || ple_on() || qkvz_flat_ || trace_routing) {
         CpuModel::forward_multi(toks, n, pos0, am);
         return;
     }
@@ -1175,6 +1189,7 @@ void GpuModel::reset_state() {
         if (conv_[il].host) std::memset(conv_[il].host, 0, conv_[il].bytes);
         if (S_[il].host) std::memset(S_[il].host, 0, S_[il].bytes);
     }
+    std::fill(eg_ring_.begin(), eg_ring_.end(), 0.f);
 }
 
 CpuModel::Snapshot GpuModel::capture() {
@@ -1186,6 +1201,7 @@ CpuModel::Snapshot GpuModel::capture() {
         s.delta[il].conv.assign(conv_[il].as<float>(), conv_[il].as<float>() + conv_[il].bytes / 4);
         s.delta[il].S.assign(S_[il].as<float>(), S_[il].as<float>() + S_[il].bytes / 4);
     }
+    s.eg = eg_ring_;
     return s;
 }
 
@@ -1195,6 +1211,7 @@ void GpuModel::restore(const Snapshot& s) {
         std::memcpy(conv_[il].host, s.delta[il].conv.data(), conv_[il].bytes);
         std::memcpy(S_[il].host, s.delta[il].S.data(), S_[il].bytes);
     }
+    if (!s.eg.empty()) eg_ring_ = s.eg;
     cur_.resize((size_t)s.pos);
 }
 

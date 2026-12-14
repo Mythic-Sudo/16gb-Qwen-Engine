@@ -755,43 +755,51 @@ kernel void dn_step(device const float* y [[buffer(0)]], device const float* ba 
 struct TopkArgs { uint n; uint k; uint mode; };  // mode 0: softmax + renorm, 1: softmax, 2: sigmoid + renorm
 // Router: probabilities over n experts (n <= 512), top-k (ties to the lower index), weights.
 // One simdgroup.
-kernel void router_topk(device const float* logits [[buffer(0)]], device int* ids [[buffer(1)]],
-                        device float* wts [[buffer(2)]], constant TopkArgs& a [[buffer(3)]],
-                        uint lane [[thread_index_in_simdgroup]]) {
+// Shared body of the router kernels: one simdgroup handles one row of n logits.
+// No thread array is indexed by a runtime value (a pick is cleared by a compare loop),
+// and lane r keeps pick r in registers.
+static inline void topk_row(device const float* lg, device int* ids, device float* wts,
+                            constant TopkArgs& a, uint lane) {
     float p[16];
     float m = -INFINITY;
     for (uint j = 0; j < 16; ++j) {
         const uint e = lane + 32 * j;
-        p[j] = e < a.n ? logits[e] : -INFINITY;
+        p[j] = e < a.n ? lg[e] : -INFINITY;
         m = max(m, p[j]);
     }
     if (a.mode == 2) {
         for (uint j = 0; j < 16; ++j) p[j] = lane + 32 * j < a.n ? 1.0f / (1.0f + exp(-p[j])) : -INFINITY;
     } else {
         m = simd_max(m);
-        float s = 0;
-        for (uint j = 0; j < 16; ++j) { p[j] = lane + 32 * j < a.n ? exp(p[j] - m) : 0.0f; s += p[j]; }
-        s = simd_sum(s);
-        for (uint j = 0; j < 16; ++j) p[j] = lane + 32 * j < a.n ? p[j] / s : -INFINITY;
+        float sum = 0;
+        for (uint j = 0; j < 16; ++j) { p[j] = lane + 32 * j < a.n ? exp(p[j] - m) : 0.0f; sum += p[j]; }
+        sum = simd_sum(sum);
+        for (uint j = 0; j < 16; ++j) p[j] = lane + 32 * j < a.n ? p[j] / sum : -INFINITY;
     }
-    float tot = 0, vals[16];
-    uint idx[16];
+    float tot = 0, my_val = 0;
+    uint my_idx = 0;
     for (uint r = 0; r < a.k; ++r) {
         float best = -INFINITY;
         uint bi = 0xffffffffu;
         for (uint j = 0; j < 16; ++j)
             if (p[j] > best) { best = p[j]; bi = lane + 32 * j; }  // j ascending: lowest index wins ties
-        const float gb = simd_max(best);
-        const uint win = simd_min(best == gb ? bi : 0xffffffffu);
-        if (win % 32 == lane) p[win / 32] = -INFINITY;
-        vals[r] = gb;
-        idx[r] = win;
-        tot += gb;
+        const float top = simd_max(best);
+        const uint win = simd_min(best == top ? bi : 0xffffffffu);
+        for (uint j = 0; j < 16; ++j)
+            if (lane + 32 * j == win) p[j] = -INFINITY;
+        if (lane == r) { my_val = top; my_idx = win; }
+        tot += top;
     }
-    if (lane < a.k) {  // every lane holds the same picks; lane r writes pick r
-        ids[lane] = int(idx[lane]);
-        wts[lane] = a.mode != 1 ? vals[lane] / tot : vals[lane];
+    if (lane < a.k) {
+        ids[lane] = int(my_idx);
+        wts[lane] = a.mode != 1 ? my_val / tot : my_val;
     }
+}
+
+kernel void router_topk(device const float* logits [[buffer(0)]], device int* ids [[buffer(1)]],
+                        device float* wts [[buffer(2)]], constant TopkArgs& a [[buffer(3)]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    topk_row(logits, ids, wts, a, lane);
 }
 
 // x += y * scale (residual add with optional weight)
@@ -1096,41 +1104,7 @@ kernel void attn_seq_combine(device const float* po [[buffer(0)]], device const 
 kernel void router_topk_seq(device const float* logits [[buffer(0)]], device int* ids [[buffer(1)]],
                             device float* wts [[buffer(2)]], constant TopkArgs& a [[buffer(3)]],
                             uint tgi [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    device const float* lg = logits + ulong(tgi) * a.n;
-    float p[16];
-    float m = -INFINITY;
-    for (uint j = 0; j < 16; ++j) {
-        const uint e = lane + 32 * j;
-        p[j] = e < a.n ? lg[e] : -INFINITY;
-        m = max(m, p[j]);
-    }
-    if (a.mode == 2) {
-        for (uint j = 0; j < 16; ++j) p[j] = lane + 32 * j < a.n ? 1.0f / (1.0f + exp(-p[j])) : -INFINITY;
-    } else {
-        m = simd_max(m);
-        float sum = 0;
-        for (uint j = 0; j < 16; ++j) { p[j] = lane + 32 * j < a.n ? exp(p[j] - m) : 0.0f; sum += p[j]; }
-        sum = simd_sum(sum);
-        for (uint j = 0; j < 16; ++j) p[j] = lane + 32 * j < a.n ? p[j] / sum : -INFINITY;
-    }
-    float tot = 0, vals[16];
-    uint idx[16];
-    for (uint r = 0; r < a.k; ++r) {
-        float best = -INFINITY;
-        uint bi = 0xffffffffu;
-        for (uint j = 0; j < 16; ++j)
-            if (p[j] > best) { best = p[j]; bi = lane + 32 * j; }
-        const float gb = simd_max(best);
-        const uint win = simd_min(best == gb ? bi : 0xffffffffu);
-        if (win % 32 == lane) p[win / 32] = -INFINITY;
-        vals[r] = gb;
-        idx[r] = win;
-        tot += gb;
-    }
-    if (lane < a.k) {
-        ids[ulong(tgi) * a.k + lane] = int(idx[lane]);
-        wts[ulong(tgi) * a.k + lane] = a.mode != 1 ? vals[lane] / tot : vals[lane];
-    }
+    topk_row(logits + ulong(tgi) * a.n, ids + ulong(tgi) * a.k, wts + ulong(tgi) * a.k, a, lane);
 }
 
 // moe_combine for nt tokens: i over nt*d; pair rows of token t are t*k .. t*k+k-1.

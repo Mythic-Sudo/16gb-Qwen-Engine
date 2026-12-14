@@ -29,7 +29,9 @@ def _val(v):
             return struct.pack("<IIQ", 9, 8, len(v)) + b"".join(_s(e) for e in v)
         if all(isinstance(e, float) for e in v):
             return struct.pack("<IIQ", 9, 6, len(v)) + b"".join(struct.pack("<f", e) for e in v)
-        return struct.pack("<IIQ", 9, 5, len(v)) + b"".join(struct.pack("<i", e) for e in v)
+        if all(-2**31 <= e < 2**31 for e in v):
+            return struct.pack("<IIQ", 9, 5, len(v)) + b"".join(struct.pack("<i", e) for e in v)
+        return struct.pack("<IIQ", 9, 11, len(v)) + b"".join(struct.pack("<q", e) for e in v)
     raise TypeError(type(v))
 
 

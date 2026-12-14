@@ -180,6 +180,44 @@ Failures this round:
   the batched unpack would have read past a row for layout 1 (no gate in the projection); it now
   skips the gate range there.
 
+## Round 5 on the Mac (measured on the Mac, 2026-12-14)
+
+- Every model run stopped at load: "missing token_embd / output / output_norm roles", 365 tensors
+  unmapped. The real file is not the Qwen3.5-like layout the loader assumed (see round 6).
+- `qe-gpu test` stopped at "no kernel router_topk" after the GEMV section. Fixed in round 6.
+- GEMV on Metal, measured: 100 to 131 GB/s for most formats, Q6_K 65.8 GB/s, IQ4_XS 120.9 GB/s,
+  IQ3_XXS 116.4 GB/s, IQ1_S 61.9 GB/s. All 22 formats match the CPU decoder (rel err below 2e-7).
+- IQ4_XS expert shapes, measured: gate/up 512x2048 37.2 us (fast_r4), down 2048x512 31.7 us
+  (fast_r4); dense 4096x2048 242 us (fast_r8) against 461 us for the plain kernel.
+
+## Round 6 (the real Qwen4 layout, still no forward pass measured on the Mac)
+
+The round 5 dump shows the real layout: 40 main layers plus one MTP block, 30 delta-net and 10
+sparse-attention layers, 4 residual streams joined by gated read and write projections, an
+n-gram memory table (10.7 GiB, IQ4_NL) added at layer 1, a fused delta-net projection
+`attn_qkv_gate`, and indexer tensors on every attention layer. No `attn_norm`, `ffn_norm` or
+`output_norm` exists.
+
+- 45 (kept): loader and CPU/GPU forward for that layout. The math comes from public
+  descriptions (NOTES.md). The MTP block is skipped. A toy GGUF with the real tensor names,
+  shapes and metadata matches an independent numpy model: logits rel err 1.3e-6 (CPU) and 9.6e-7
+  (device kernels on CPU threads), 0 greedy mismatches, prefix reuse correct.
+  This shows the code matches the equations, not that the equations match the real model.
+- 46 (kept): `router_topk` and `router_topk_seq` rewritten so no thread array is indexed by a
+  runtime value; both share one function. `MetalCtx::pipe()` now prints the compiler's error
+  text when a pipeline fails, so the next failure names its cause. The cause of the round 5
+  failure is not known yet (no error text was printed then).
+- 47 (kept): `qe ppl`: teacher-forced perplexity of a text. `ple_mode off` turns the n-gram
+  memory off for diagnosis.
+- 48 (kept): `tools/variant_search.py` and `run_round6.sh`. Each detail the public descriptions
+  leave open is a tensor-map option; the search keeps a value only when it lowers perplexity on a
+  fixed English paragraph. Random guessing over the vocabulary gives a mean NLL of 12.42, so a
+  right reading stands out.
+
+Failures this round:
+- A text replace put a new member on a line of joined comments in `gpu_model.h`. Rewritten.
+- The shell cannot reach Hugging Face (proxy 403); model cards were read through a web fetch.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

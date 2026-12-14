@@ -301,6 +301,18 @@ const uint8_t* GGUFFile::map_shard(size_t i) {
     }
     return (const uint8_t*)sh.mapped;
 }
+bool GGUFFile::read_at(const GTensor& t, uint64_t off, void* dst, size_t n) const {
+    const Shard& sh = shards[t.shard];
+    uint64_t pos = t.file_offset - sh.base + off;
+    uint8_t* p = (uint8_t*)dst;
+    while (n > 0) {
+        ssize_t r = ::pread(sh.fd, p, n, (off_t)pos);
+        if (r <= 0) return false;
+        p += r; pos += (uint64_t)r; n -= (size_t)r;
+    }
+    return true;
+}
+
 const uint8_t* GGUFFile::tensor_data(const GTensor& t) {
     return map_shard(t.shard) + (t.file_offset - shards[t.shard].base);
 }

@@ -7,6 +7,7 @@
 #include "tokenizer.h"
 #include "cpu_model.h"
 #include "gpu_model.h"
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <algorithm>
@@ -33,6 +34,7 @@ static void usage() {
         "                                      token ids as a JSON array (text from stdin with -)\n"
         "  detokenize <model.gguf> id id ...   raw bytes of the tokens to stdout\n"
         "  arch <model.gguf> [--map file]      resolved layer description and unmapped tensors\n"
+        "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [run flags]   teacher-forced perplexity\n"
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
@@ -410,7 +412,9 @@ static int cmd_arch(int argc, char** argv) {
     return a.unmapped.empty() ? 0 : 2;
 }
 
-static int cmd_run(int argc, char** argv) {
+// Model construction shared by `run` and `ppl` (same flags).
+static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, std::unique_ptr<CpuModel>& model,
+                           CpuOptions* out_opts, bool allow_spec) {
     CpuOptions o;
     o.threads = std::atoi(arg_after(argc, argv, "--threads", "0").c_str());
     o.kv_q8 = !has_flag(argc, argv, "--f32-kv");
@@ -426,15 +430,13 @@ static int cmd_run(int argc, char** argv) {
     o.n_ctx = std::atoi(arg_after(argc, argv, "--ctx", "65536").c_str());
     // --spec K: prompt-lookup drafts verified in one pass (greedy output unchanged); off with --logits,
     // which needs the logits of every step
-    o.spec_k = arg_after(argc, argv, "--logits", "").empty() ? std::atoi(arg_after(argc, argv, "--spec", "4").c_str()) : 0;
+    o.spec_k = !allow_spec ? 0 : arg_after(argc, argv, "--logits", "").empty() ? std::atoi(arg_after(argc, argv, "--spec", "4").c_str()) : 0;
     std::string err;
     // --gpu: Metal; --gpu-shim: the same kernels on CPU threads (tests; build/qe-shim only)
-    std::unique_ptr<Device> dev;
-    std::unique_ptr<CpuModel> model;
     const bool use_gpu = has_flag(argc, argv, "--gpu"), use_shim = has_flag(argc, argv, "--gpu-shim");
     if (use_gpu || use_shim) {
         dev.reset(use_shim ? make_shim_device() : make_metal_device(&err));
-        if (!dev) { std::fprintf(stderr, "qe: no device (%s)\n", use_shim ? "this binary has no shim device; use build/qe-shim" : err.c_str()); return 1; }
+        if (!dev) { std::fprintf(stderr, "qe: no device (%s)\n", use_shim ? "this binary has no shim device; use build/qe-shim" : err.c_str()); return false; }
         GpuOptions go;
         go.attn_chunk = std::atoi(arg_after(argc, argv, "--attn-chunk", "64").c_str());
         go.fast_iq4xs = !has_flag(argc, argv, "--no-fast-iq4xs");
@@ -444,11 +446,21 @@ static int cmd_run(int argc, char** argv) {
         go.tile_gemm = !has_flag(argc, argv, "--no-tile-gemm");
         auto* g = new GpuModel();
         model.reset(g);
-        if (!g->load_gpu(argv[2], o, go, dev.get(), &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+        if (!g->load_gpu(argv[2], o, go, dev.get(), &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return false; }
     } else {
         model.reset(new CpuModel());
-        if (!model->load(argv[2], o, &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }
+        if (!model->load(argv[2], o, &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return false; }
     }
+    *out_opts = o;
+    return true;
+}
+
+static int cmd_run(int argc, char** argv) {
+    CpuOptions o;
+    std::unique_ptr<Device> dev;
+    std::unique_ptr<CpuModel> model;
+    if (!load_cli_model(argc, argv, dev, model, &o, true)) return 1;
+    const bool use_gpu = has_flag(argc, argv, "--gpu"), use_shim = has_flag(argc, argv, "--gpu-shim");
     CpuModel& M = *model;
     std::vector<int32_t> ids;
     std::string idstr = arg_after(argc, argv, "--ids", "");
@@ -591,6 +603,57 @@ static int cmd_run(int argc, char** argv) {
     return 0;
 }
 
+// ppl: teacher-forced negative log-likelihood of a text (or ids) under the model, token by token.
+// Used to tell the variants of the open architecture details apart without a reference engine:
+// the right reading of the weights gives low perplexity on plain English, wrong ones give noise.
+static int cmd_ppl(int argc, char** argv) {
+    CpuOptions o;
+    std::unique_ptr<Device> dev;
+    std::unique_ptr<CpuModel> model;
+    if (!load_cli_model(argc, argv, dev, model, &o, false)) return 1;
+    CpuModel& M = *model;
+    std::vector<int32_t> ids;
+    const std::string idstr = arg_after(argc, argv, "--ids", ""), file = arg_after(argc, argv, "--file", "");
+    if (!idstr.empty()) {
+        for (size_t p = 0; p < idstr.size();) {
+            size_t q = idstr.find(',', p);
+            if (q == std::string::npos) q = idstr.size();
+            ids.push_back(std::atoi(idstr.substr(p, q - p).c_str()));
+            p = q + 1;
+        }
+    } else {
+        std::string text = arg_after(argc, argv, "-p", "");
+        if (!file.empty()) {
+            std::ifstream f(file);
+            text.assign(std::istreambuf_iterator<char>(f), {});
+        }
+        ids = M.tokenize(text);
+    }
+    const int n = std::min<int>((int)ids.size(), std::atoi(arg_after(argc, argv, "-n", "128").c_str()));
+    if (n < 2) { std::fprintf(stderr, "qe ppl: need at least 2 tokens\n"); return 1; }
+    const double t0 = now_sec();
+    M.prefill({ids[0]});
+    double nll = 0;
+    int top1 = 0;
+    for (int i = 1; i < n; ++i) {
+        const std::vector<float>& lg = M.logits();
+        float mx = -INFINITY;
+        int am = 0;
+        for (size_t v = 0; v < lg.size(); ++v)
+            if (lg[v] > mx) { mx = lg[v]; am = (int)v; }
+        double se = 0;
+        for (float x : lg) se += std::exp((double)x - mx);
+        const double l = std::log(se) + mx - lg[ids[i]];
+        nll += std::isfinite(l) ? l : 50.0;
+        top1 += am == ids[i];
+        if (i + 1 < n) M.feed(ids[i]);
+    }
+    const double mean = nll / (n - 1);
+    std::printf("{\"tokens\":%d,\"mean_nll\":%.5f,\"ppl\":%.4f,\"top1\":%.4f,\"seconds\":%.2f}\n", n, mean,
+                std::exp(std::min(mean, 50.0)), (double)top1 / (n - 1), now_sec() - t0);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) { usage(); return 1; }
     std::string c = argv[1];
@@ -604,6 +667,7 @@ int main(int argc, char** argv) {
     if (c == "detokenize") return cmd_detokenize(argc, argv);
     if (c == "arch") return cmd_arch(argc, argv);
     if (c == "run") return cmd_run(argc, argv);
+    if (c == "ppl") return cmd_ppl(argc, argv);
     usage();
     return 1;
 }

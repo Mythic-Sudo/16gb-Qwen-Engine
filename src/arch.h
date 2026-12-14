@@ -38,6 +38,23 @@ struct ArchConfig {
     int n_expert = 0, n_expert_used = 0, expert_ff = 0, shared_ff = 0;
     int ssm_conv = 4, ssm_dk = 0, ssm_nk = 0, ssm_nv = 0, ssm_dv = 0;
     int hc_n = 1, ple_dim = 0;
+    int hc_rank = 0, n_nextn = 0;            // gated-residual low rank; MTP blocks after the main stack
+    std::vector<std::string> skipped;        // tensors of MTP blocks: known, not used yet
+    // gated residual options
+    bool hc_read_first = true, hc_init_copy = true;
+    std::string hc_npo = "auto";  // gated-residual / n-gram norm weights zero-centered: auto|yes|no
+    // n-gram memory (Engram-style)
+    std::vector<int> ple_layers;
+    int ple_ngram = 0, ple_heads = 0, ple_convk = 4, ple_dil = 1;
+    int64_t ple_pad = -1;
+    std::vector<int64_t> ple_mult, ple_off, ple_vocab;
+    int eg_hash = 0;  // 0 xor_cur_first, 1 xor_old_first, 2 add_cur_first
+    bool eg_before = true;
+    // sparse attention (QSA) metadata: indexer loaded, attention computed dense for now
+    int idx_heads = 0, idx_dim = 0, idx_topk = 0;
+    std::vector<int> compress;
+    bool gr() const { return hc_mode == "gated_residual"; }
+    bool engram() const { return ple_mode == "engram"; }
     int n_ctx_train = 0;
     // decided options
     bool norm_plus_one = false;

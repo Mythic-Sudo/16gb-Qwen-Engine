@@ -2,6 +2,7 @@
 #include "arch.h"
 #include "quant.h"
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -118,8 +119,39 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
     int inner = key_int("ssm_inner", 0);
     ssm_dv = ssm_nv ? inner / ssm_nv : 0;
     hc_n = std::max(1, key_int("hc_n", 1));
+    hc_rank = key_int("hc_rank", 0);
+    n_nextn = key_int("n_nextn", 0);
+    ple_ngram = key_int("ple_ngram", 0);
+    ple_heads = key_int("ple_heads", 0);
+    ple_convk = key_int("ple_conv", 4);
+    idx_heads = key_int("idx_heads", 0);
+    idx_dim = key_int("idx_dim", 0);
+    idx_topk = key_int("idx_topk", 0);
+    auto key_arr = [&](const char* k) -> std::vector<int64_t> {
+        std::vector<int64_t> out;
+        auto it = m.keys.find(k);
+        if (it == m.keys.end()) return out;
+        for (auto& c : it->second)
+            if (const GValue* v = f.get(subst(c, arch, 0))) {
+                if (v->type == GVType::ARRAY) for (uint64_t i = 0; i < v->arr_n; ++i) out.push_back(v->arr_i(i));
+                else out.push_back(f.get_int(subst(c, arch, 0), 0));
+                break;
+            }
+        return out;
+    };
+    ple_mult = key_arr("ple_mult");
+    ple_off = key_arr("ple_offsets");
+    ple_vocab = key_arr("ple_vocab");
+    for (int64_t x : key_arr("ple_layers")) ple_layers.push_back((int)x);
+    for (int64_t x : key_arr("compress")) compress.push_back((int)x);
+    {
+        auto pv = key_arr("ple_pad");
+        if (!pv.empty()) ple_pad = pv[0];
+    }
     ple_dim = key_int("ple_dim", 0);
     n_ctx_train = key_int("n_ctx_train", 0);
+    const int n_block = n_layer;
+    if (n_nextn > 0 && n_nextn < n_layer) n_layer -= n_nextn;
     if (n_layer <= 0 || n_embd <= 0) { *err = "metadata lacks block_count / embedding_length (check the key lines of the tensor map)"; return false; }
 
     std::set<std::string> claimed;
@@ -151,17 +183,28 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
         if (L.has("wq")) L.kind = LayerKind::FULL_ATTN;
         else if (L.has("ssm_out")) L.kind = LayerKind::DELTA_NET;
     }
-    for (auto& t : f.tensors)
-        if (!claimed.count(t.name)) unmapped.push_back(t.name);
+    for (auto& t : f.tensors) {
+        if (claimed.count(t.name)) continue;
+        int bl = -1;
+        if (std::sscanf(t.name.c_str(), "blk.%d.", &bl) == 1 && bl >= n_layer && bl < n_block) { skipped.push_back(t.name); continue; }
+        unmapped.push_back(t.name);
+    }
+    if (!skipped.empty())
+        log.push_back(std::to_string(n_nextn) + " MTP block(s) after layer " + std::to_string(n_layer - 1) + ": " +
+                      std::to_string(skipped.size()) + " tensors loaded but not used (drafts come from prompt lookup)");
     if (const GTensor* te = gt("tok_embd")) n_vocab = (int)te->ne[1];
 
     // ---- options
     std::string o = m.opt("norm_plus_one", "auto");
     if (o == "auto") {
         const GTensor* probe = layers.empty() ? nullptr : layers[0].get("attn_norm");
+        std::string pname = "blk.0 attn_norm";
+        if (!probe)
+            for (auto& L : layers)
+                if ((probe = L.get("q_norm"))) { pname = "blk." + std::to_string(L.il) + " attn_q_norm"; break; }
         double mu = mean_of(f, probe);
         norm_plus_one = std::fabs(mu) < 0.25;
-        log.push_back("norm_plus_one=" + std::string(norm_plus_one ? "yes" : "no") + " (mean of blk.0 attn_norm = " +
+        log.push_back("norm_plus_one=" + std::string(norm_plus_one ? "yes" : "no") + " (mean of " + pname + " = " +
                       std::to_string(mu) + ")");
     } else norm_plus_one = o == "yes";
     o = m.opt("q_gate", "auto");
@@ -194,8 +237,38 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
     } else ssm_a_is_log = o == "a_log";
     router = m.opt("router", "softmax_norm");
     shared_gate = m.opt("shared_gate", "sigmoid");
-    hc_mode = m.opt("hc_mode", "dynamic_tanh");
-    ple_mode = m.opt("ple_mode", "gemma3n");
+    hc_mode = m.opt("hc_mode", "auto");
+    if (hc_mode == "auto") {
+        hc_mode = "dynamic_tanh";
+        for (auto& L : layers) if (L.has("hc_attn_down") && L.has("hc_attn_up")) { hc_mode = "gated_residual"; break; }
+    }
+    hc_npo = m.opt("hc_norm_plus_one", "auto");
+    hc_read_first = m.opt("hc_split", "read_first") != "write_first";
+    hc_init_copy = m.opt("hc_init", "copy") != "first";
+    if (gr()) log.push_back(std::string("hyper-connections: gated residual, ") + std::to_string(hc_n) + " streams, rank " +
+                            std::to_string(hc_rank) + (hc_read_first ? ", down rows [read | write]" : ", down rows [write | read]") +
+                            (hc_init_copy ? ", embedding copied to every stream" : ", embedding in stream 0"));
+    ple_mode = m.opt("ple_mode", "auto");
+    if (ple_mode == "auto") {
+        ple_mode = "gemma3n";
+        for (auto& L : layers) if (L.has("eg_key") && L.has("eg_value")) { ple_mode = "engram"; break; }
+    }
+    {
+        std::string h = m.opt("eg_hash", "xor_cur_first");
+        eg_hash = h == "xor_old_first" ? 1 : h == "add_cur_first" ? 2 : 0;
+        if (m.opt("eg_pad", "ple_pad") == "skip") ple_pad = -1;
+        ple_dil = m.opt("eg_dilation", "ngram") == "1" ? 1 : std::max(1, ple_ngram);
+        eg_before = m.opt("eg_where", "before") != "after";
+    }
+    if (engram()) {
+        char b[256];
+        std::snprintf(b, sizeof b, "n-gram memory: orders 2..%d, %d heads each, row dim %d, conv %d dilation %d, hash %s, pad id %lld, %s the layer",
+                      ple_ngram, ple_heads, ple_dim, ple_convk, ple_dil, eg_hash == 1 ? "xor_old_first" : eg_hash == 2 ? "add_cur_first" : "xor_cur_first",
+                      (long long)ple_pad, eg_before ? "before" : "after");
+        log.push_back(b);
+    }
+    if (idx_topk > 0) log.push_back("sparse attention indexer present (top " + std::to_string(idx_topk) + "): attention runs dense; exact only up to " +
+                                    std::to_string(idx_topk) + " tokens of context (see LIMITS.md)");
 
     // derive delta-net sizes from tensors when metadata is missing
     for (auto& L : layers) {

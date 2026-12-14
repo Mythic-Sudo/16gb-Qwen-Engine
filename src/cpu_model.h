@@ -83,6 +83,7 @@ protected:
         int pos = 0;
         std::vector<DeltaState> delta;
         std::vector<float> hc;  // unused for now (hyper-connection state is per token)
+        std::vector<float> eg;  // n-gram memory: conv input history ring
     };
 
     virtual void forward(int32_t tok, int pos, bool want_logits);
@@ -102,7 +103,18 @@ protected:
     void matvec_ptr(uint32_t type, const uint8_t* base, uint64_t row_bytes, int64_t rows, int64_t cols, const float* x, float* y);
     const std::vector<float>& vec(const GTensor* t);
     void rmsnorm(const float* x, const GTensor* w, float* y, int n, bool plus_one);
-    struct HcCoef { std::vector<float> wa, wr, wb; };
+    struct HcCoef { std::vector<float> wa, wr, wb; bool gr = false; };
+    // gated residual read: per-stream RMSNorm, gates from the low-rank mixer, gated mean of the
+    // normed streams -> in (d); write gates (n, may be null) = 2 sigmoid(down rows of the inject part)
+    void gr_read(const GTensor* nw, const GTensor* down, const GTensor* up, const std::vector<float>& H, float* in, float* wgate);
+    bool zero_centred(const GTensor* w);  // gated-residual / n-gram norm weights stored as w (scale 1+w)
+    // n-gram memory (Engram-style) of layer il at position pos, added to the streams H
+    void engram(int il, int pos, int32_t tok, std::vector<float>& H);
+    bool engram_at(int il) const;
+    std::vector<int32_t> eg_hist_;  // token at each position (n-gram keys)
+    std::vector<float> eg_ring_;    // normed gated values of the last eg_ring_n_ positions (conv input)
+    int eg_ring_n_ = 0;
+    std::map<const GTensor*, bool> zc_cache_;
     void hc_pre(const LayerDesc& L, const char* pre, const std::vector<float>& H, HcCoef& co, float* in);
     void hc_post(std::vector<float>& H, const HcCoef& co, const float* out);
     bool ple_on() const;

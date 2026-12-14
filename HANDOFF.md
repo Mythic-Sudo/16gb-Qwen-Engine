@@ -1,7 +1,7 @@
 # HANDOFF
 
-State after round 5 (2026-12-14, iterations 0 to 44). Round 5 is packaged and waits for a run on
-the Mac (`./run_round5.sh model.gguf`, supersedes rounds 2 to 4). Work pauses after each round on
+State after round 6 (2026-12-14, iterations 0 to 48). Round 6 is packaged and waits for a run on
+the Mac (`./run_round6.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 5). Work pauses after each round on
 the user's request (credit limits). Read this first when picking the work up.
 
 ## Where things are
@@ -49,6 +49,20 @@ the user's request (credit limits). Read this first when picking the work up.
 3. Token embedding rows by pread instead of mmap (smaller RSS).
 4. Shim adapter for the fast IQ4_XS GEMV, so the toy tests cover it (Metal covers it in `qe-gpu test`).
 5. Repack tool: one read per expert (simulated +2.5%).
+
+## Round 6 (`./run_round6.sh model-00001-of-00002.gguf`)
+
+Round 5 showed the real model layout (RESULTS.md). Round 6 loads it and picks the open details:
+`qe ppl` on Metal and on the CPU engine with the default reading, then `tools/variant_search.py`
+(about 25 runs per pass), then generation, reference ids and timing with `best.map`.
+Reading the results:
+- Mean NLL near 12.4 everywhere: a basic part is still wrong (the search only moves one option
+  at a time). Compare CPU and Metal NLL first; if they differ, the device path has a bug.
+- Mean NLL below about 3 with sensible generated text: the reading is right in substance. Then
+  get reference ids (REF_URL) and check exact greedy matches up to 2048 tokens.
+- `metal: pipeline ... failed:` lines in `gpu_test.txt` name any kernel the Mac compiler refuses.
+Next after round 6: move the residual streams and n-gram memory onto the device, layer-major
+prefill for this layout, the sparse indexer once its scoring rule is known, IQ4_XS speed.
 
 ## Round 5 (`./run_round5.sh model.gguf`)
 

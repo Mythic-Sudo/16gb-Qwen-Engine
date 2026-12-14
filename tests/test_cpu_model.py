@@ -26,6 +26,14 @@ NK, DK, NV, DV, KC = 2, 16, 4, 16, 4
 E, TOPK, FF, SFF = 8, 2, 32, 32
 EPS, BASE = 1e-6, 10000.0
 FULL = {3}
+# "real" variant (the qwen4exp layout seen in the real GGUF): gated residual streams, n-gram memory
+HN, HR = 4, 8                      # streams, low rank
+PN, PH, PD = 3, 2, 32              # n-gram orders 2..PN, heads per order, row dim
+PVOC = [31, 37, 41, 43]            # per-head table sizes (primes)
+POFF = [0, 31, 68, 109]
+PMULT = [23703573157769, 20109073645365, 8052911324071]
+PPAD = 257
+PLE_LAYERS = [1]
 
 
 def bytes_to_unicode():
@@ -58,14 +66,45 @@ def build(np, quants, rng, variant):
             T.append((name, ne, 0, arr.tobytes()))
 
     r = lambda *s, sc=0.3: rng.standard_normal(s).astype(np.float32) * sc
+    real = variant == "real"
     add("token_embd.weight", r(V, D, sc=1.0), "q8")
-    add("output_norm.weight", r(D, sc=0.1))
+    if real:
+        add("output_hc_norm.weight", r(HN * D, sc=0.1))
+        add("output_hc_down.weight", r(HR, HN * D, sc=0.2))
+        add("output_hc_up.weight", r(HN * D, HR, sc=0.5), "f16")
+        add("per_layer_token_embd.weight", r(sum(PVOC), PD, sc=1.0), "q8")
+    else:
+        add("output_norm.weight", r(D, sc=0.1))
     add("output.weight", r(V, D, sc=0.2), "f16")
     conv_dim = 2 * NK * DK + NV * DV
-    for il in range(NL):
+    for il in range(NL + (1 if real else 0)):
         p = "blk.%d." % il
-        add(p + "attn_norm.weight", r(D, sc=0.1))
-        add(p + "post_attention_norm.weight", r(D, sc=0.1))
+        if il == NL:  # MTP block: listed, not used by the main stack
+            add(p + "nextn.eh_proj.weight", r(D, 2 * D, sc=0.2))
+            add(p + "nextn.enorm.weight", r(D, sc=0.1))
+            add(p + "nextn.hnorm.weight", r(HN * D, sc=0.1))
+            add(p + "attn_q.weight", r(2 * NH * HD, D, sc=0.2))
+            continue
+        if real:
+            for sub in ("attn", "ffn"):
+                add(p + "hc_%s_norm.weight" % sub, r(HN * D, sc=0.1))
+                add(p + "hc_%s_down_inject.weight" % sub, r(HR + HN, HN * D, sc=0.2), "q8")
+                add(p + "hc_%s_up.weight" % sub, r(HN * D, HR, sc=0.5), "f16")
+            if il in PLE_LAYERS:
+                add(p + "ple_key.weight", r(HN * D, len(PVOC) * PD, sc=0.2))
+                add(p + "ple_value.weight", r(D, len(PVOC) * PD, sc=0.2))
+                add(p + "ple_conv1d.weight", r(HN * D, 4, sc=0.5), "f16")
+                add(p + "ple_norm_query.weight", r(HN * D, sc=0.1))
+                add(p + "ple_norm_key.weight", r(HN * D, sc=0.1))
+                add(p + "ple_norm_conv.weight", r(HN * D, sc=0.1))
+            if il in FULL:
+                add(p + "indexer.q_proj.weight", r(2 * 8, D, sc=0.2))
+                add(p + "indexer.k_proj.weight", r(8, D, sc=0.2))
+                add(p + "indexer.q_norm.weight", r(8, sc=0.1))
+                add(p + "indexer.k_norm.weight", r(8, sc=0.1))
+        else:
+            add(p + "attn_norm.weight", r(D, sc=0.1))
+            add(p + "post_attention_norm.weight", r(D, sc=0.1))
         if il in FULL:
             add(p + "attn_q.weight", r(2 * NH * HD, D, sc=0.2))
             add(p + "attn_k.weight", r(NKV * HD, D, sc=0.2))
@@ -77,10 +116,12 @@ def build(np, quants, rng, variant):
             if variant == "qkvz":
                 ratio = NV // NK
                 add(p + "ssm_in.weight", r(NK * (2 * DK + 2 * ratio * DV), D, sc=0.2))
+            elif real:
+                add(p + "attn_qkv_gate.weight", r(conv_dim + NV * DV, D, sc=0.2))
             else:
                 add(p + "attn_qkv.weight", r(conv_dim, D, sc=0.2))
                 add(p + "attn_gate.weight", r(NV * DV, D, sc=0.2))
-            add(p + "ssm_ba.weight", r(2 * NV, D, sc=0.3))
+            add(p + ("ssm_beta_alpha.weight" if real else "ssm_ba.weight"), r(2 * NV, D, sc=0.3))
             add(p + "ssm_conv1d.weight", r(conv_dim, KC, sc=0.5))
             add(p + "ssm_dt.bias", r(NV, sc=0.5))
             add(p + "ssm_a", -np.exp(r(NV, sc=0.5)))
@@ -109,6 +150,14 @@ def build(np, quants, rng, variant):
           "tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": "qwen2", "tokenizer.ggml.tokens": tokens,
           "tokenizer.ggml.token_type": types, "tokenizer.ggml.merges": [],
           "tokenizer.ggml.eos_token_id": 258}
+    if real:
+        kv.update({a + ".block_count": NL + 1, a + ".nextn_predict_layers": 1, a + ".hyper_connection.count": HN,
+                   a + ".hyper_connection.low_rank": HR, a + ".attention.indexer.head_count": 2,
+                   a + ".attention.indexer.key_length": 8, a + ".attention.indexer.top_k": 64,
+                   a + ".attention.compress_ratios": [4 if i in FULL else 0 for i in range(NL + 1)],
+                   a + ".ple.layers": PLE_LAYERS, a + ".ple.ngram_size": PN, a + ".ple.heads_per_ngram": PH,
+                   a + ".ple.conv_kernel": 4, a + ".ple.eos_token_id": PPAD, a + ".embedding_length_per_layer_input": PD,
+                   a + ".ple.layer_multipliers": PMULT, a + ".ple.head_offsets": POFF, a + ".ple.head_vocab_sizes": PVOC})
     return kv, T, W
 
 
@@ -121,6 +170,7 @@ class Ref:
 
     def reset(self):
         np = self.np
+        self.hist, self.egc = [], {}
         conv_dim = 2 * NK * DK + NV * DV
         self.conv = {il: np.zeros((KC - 1, conv_dim)) for il in range(NL) if il not in FULL}
         self.S = {il: np.zeros((NV, DK, DV)) for il in range(NL) if il not in FULL}
@@ -179,10 +229,14 @@ class Ref:
             q0, k0 = t[:, :DK].reshape(-1), t[:, DK:2 * DK].reshape(-1)
             v0, z = t[:, 2 * DK:2 * DK + ratio * DV].reshape(-1), t[:, 2 * DK + ratio * DV:].reshape(-1)
             x = np.concatenate([q0, k0, v0])
+        elif self.variant == "real":
+            t = W[p + "attn_qkv_gate.weight"] @ a
+            conv_dim = 2 * NK * DK + NV * DV
+            x, z = t[:conv_dim], t[conv_dim:]
         else:
             x = W[p + "attn_qkv.weight"] @ a
             z = W[p + "attn_gate.weight"] @ a
-        ba = W[p + "ssm_ba.weight"] @ a
+        ba = W[p + ("ssm_beta_alpha.weight" if self.variant == "real" else "ssm_ba.weight")] @ a
         b, al = ba[:NV], ba[NV:]
         cw = W[p + "ssm_conv1d.weight"]  # conv_dim x KC
         hist = np.vstack([self.conv[il], x[None, :]])  # KC x conv_dim, oldest first
@@ -222,8 +276,73 @@ class Ref:
         g = 1 / (1 + np.exp(-(W[p + "ffn_gate_inp_shexp.weight"] @ x)))
         return out + g * (W[p + "ffn_down_shexp.weight"] @ h)
 
+    # gated residual read: per-stream norm (zero-centred gain), gates from down -> silu -> up -> sigmoid
+    def gr_read(self, H, pre):
+        np, W = self.np, self.W
+        w = W[pre + "_norm.weight"].reshape(HN, D)
+        xn = np.stack([H[i] / np.sqrt(np.mean(H[i] * H[i]) + EPS) * (1.0 + w[i]) for i in range(HN)])
+        u = xn.reshape(-1) / HN
+        dn = W[pre + "_down_inject.weight"] if pre + "_down_inject.weight" in W else W[pre + "_down.weight"]
+        t = dn @ u
+        rr = t[:HR]
+        g = W[pre + "_up.weight"] @ (rr / (1 + np.exp(-rr)))
+        g = (1 / (1 + np.exp(-g))).reshape(HN, D)
+        x = (g * xn).sum(0) / HN
+        s = 2 / (1 + np.exp(-t[HR:HR + HN])) if len(t) > HR else None
+        return x, s
+
+    def engram(self, il, H, pos):
+        np, W, p = self.np, self.W, "blk.%d." % il
+        tok = lambda q: self.hist[q] if q >= 0 else PPAD
+        e = []
+        for o in range(2, PN + 1):
+            mix = 0
+            for j in range(o):
+                prod = tok(pos - j) * PMULT[j]
+                mix = prod if j == 0 else mix ^ prod
+            for h in range(PH):
+                hh = (o - 2) * PH + h
+                e.append(W["per_layer_token_embd.weight"][POFF[hh] + mix % PVOC[hh]])
+        e = np.concatenate(e)
+        k = (W[p + "ple_key.weight"] @ e).reshape(HN, D)
+        v = W[p + "ple_value.weight"] @ e
+        rn = lambda x, w: x / np.sqrt(np.mean(x * x) + EPS) * (1.0 + w)
+        wq, wk, wc = (W[p + n].reshape(HN, D) for n in ("ple_norm_query.weight", "ple_norm_key.weight", "ple_norm_conv.weight"))
+        cw = W[p + "ple_conv1d.weight"].reshape(HN, D, 4)
+        for m in range(HN):
+            al = 1 / (1 + np.exp(-(rn(H[m], wq[m]) @ rn(k[m], wk[m])) / np.sqrt(D)))
+            u = al * v
+            self.egc[(pos, m)] = rn(u, wc[m])
+            y = np.zeros(D)
+            for j in range(4):
+                q = pos - (3 - j) * PN
+                if q >= 0:
+                    y += cw[m, :, j] * self.egc[(q, m)]
+            H[m] = H[m] + y / (1 + np.exp(-y)) + u
+
+    def step_real(self, tok, pos):
+        np, W = self.np, self.W
+        self.hist.append(tok)
+        assert len(self.hist) == pos + 1
+        x = W["token_embd.weight"][tok].copy()
+        H = [x.copy() for _ in range(HN)]
+        for il in range(NL):
+            p = "blk.%d." % il
+            if il in PLE_LAYERS:
+                self.engram(il, H, pos)
+            a, s = self.gr_read(H, p + "hc_attn")
+            out = self.attn(il, a, pos) if il in FULL else self.delta(il, a)
+            H = [H[i] + s[i] * out for i in range(HN)]
+            b, s = self.gr_read(H, p + "hc_ffn")
+            out = self.ffn(il, b)
+            H = [H[i] + s[i] * out for i in range(HN)]
+        xo, _ = self.gr_read(H, "output_hc")
+        return W["output.weight"] @ xo
+
     def step(self, tok, pos):
         np, W = self.np, self.W
+        if self.variant == "real":
+            return self.step_real(tok, pos)
         x = W["token_embd.weight"][tok].copy()
         for il in range(NL):
             p = "blk.%d." % il
@@ -247,8 +366,9 @@ def main():
         return 0
     fails = 0
     tmp = tempfile.mkdtemp()
-    for variant in ("flat", "qkvz"):
-        rng = np.random.default_rng(11 if variant == "flat" else 12)
+    variants = os.environ.get("QE_TOY_VARIANTS", "flat,qkvz,real").split(",")
+    for variant in variants:
+        rng = np.random.default_rng({"flat": 11, "qkvz": 12}.get(variant, 13))
         kv, T, W = build(np, quants, rng, variant)
         path = os.path.join(tmp, "toy_%s.gguf" % variant)
         write_gguf(path, kv, T)

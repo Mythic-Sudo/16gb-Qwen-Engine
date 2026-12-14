@@ -82,6 +82,16 @@ library. Python is used for tooling and tests only.
   practice for linear attention (for example the flash-linear-attention project's write-ups).
   This kernel walks tokens in order with the same per-token math as the decode kernel.
 
+- Gated residual streams (read with sigmoid gates over zero-centred RMSNorm of each stream, write
+  with 2*sigmoid gates, low-rank down and up projections): NVIDIA Megatron-Bridge API docs for
+  `gated_residual` (docstrings only, no code read).
+- N-gram memory (hashed 2- and 3-gram rows, a key gate per stream, a short causal convolution):
+  the Engram paper, arXiv 2601.07372.
+- Layer list, residual-stream count and sparse attention layout of Qwen4-35B-A3B: Sebastian
+  Raschka's LLM architecture gallery and the Qwen4 model card README.
+- Picking unknown layout details by perplexity on plain text: a standard model-debugging
+  practice; the search tool is this repo's own.
+
 ## Assumptions (to be checked against the round 1 dump)
 
 - The chat template is ChatML with `<think>` blocks and Qwen3-style `<tool_call>` text.

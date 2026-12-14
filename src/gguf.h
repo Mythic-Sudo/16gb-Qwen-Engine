@@ -70,6 +70,9 @@ public:
 
     // whole-file read-only mapping (lazy; pages fault in on touch)
     const uint8_t* tensor_data(const GTensor& t);
+    // copy n bytes at byte offset off inside tensor t with pread (no mapping: keeps sparse lookups
+    // in huge tables out of the resident set)
+    bool read_at(const GTensor& t, uint64_t off, void* dst, size_t n) const;
     int fd = -1;  // first shard
 
     // GGUF split files ("-00001-of-00003.gguf"): every shard is opened and its tensors added.

@@ -49,8 +49,16 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
     }
     for (auto& L : cfg_.layers)
         if (L.kind == LayerKind::NONE) { *err = "layer " + std::to_string(L.il) + " has neither attention nor delta-net tensors"; return false; }
-    if (!cfg_.gt("tok_embd") || !cfg_.gt("output") || !cfg_.gt("out_norm")) { *err = "missing token_embd / output / output_norm roles"; return false; }
-    if (cfg_.hc_n > 1) {
+    if (!cfg_.gt("tok_embd") || !cfg_.gt("output") || (!cfg_.gt("out_norm") && !(cfg_.gr() && cfg_.gt("hc_out_norm")))) {
+        *err = "missing token_embd / output / output_norm (or output_hc_*) roles";
+        return false;
+    }
+    if (cfg_.hc_n > 1 && cfg_.gr()) {
+        for (auto& L : cfg_.layers)
+            for (const char* r : {"hc_attn_norm", "hc_attn_down", "hc_attn_up", "hc_ffn_norm", "hc_ffn_down", "hc_ffn_up"})
+                if (!L.has(r)) { *err = "gated residual: blk." + std::to_string(L.il) + " lacks role " + r; return false; }
+        if (!cfg_.gt("hc_out_down") || !cfg_.gt("hc_out_up")) { *err = "gated residual: missing output_hc_down / output_hc_up"; return false; }
+    } else if (cfg_.hc_n > 1) {
         // Implemented form (Hyper-Connections, static + dynamic tanh): see forward(). Anything else
         // is refused rather than guessed.
         for (auto& L : cfg_.layers)
@@ -62,6 +70,25 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
                     return false;
                 }
             }
+    }
+    if (cfg_.engram()) {
+        const int orders = cfg_.ple_ngram - 1, nh = orders * cfg_.ple_heads;
+        const GTensor* pe = cfg_.gt("ple_embd");
+        if (orders < 1 || !pe || pe->ne[0] != cfg_.ple_dim || (int)cfg_.ple_mult.size() < cfg_.ple_ngram ||
+            (int)cfg_.ple_off.size() < nh || (int)cfg_.ple_vocab.size() < nh) {
+            *err = "n-gram memory metadata does not match the implemented form (ngram_size, heads_per_ngram, layer_multipliers, "
+                   "head_offsets, head_vocab_sizes, per_layer_token_embd)";
+            return false;
+        }
+        for (int l : cfg_.ple_layers) {
+            if (l < 0 || l >= cfg_.n_layer) { *err = "ple.layers names a layer outside the stack"; return false; }
+            const LayerDesc& L = cfg_.layers[l];
+            for (const char* r : {"eg_key", "eg_value", "eg_conv", "eg_norm_q", "eg_norm_k", "eg_norm_c"})
+                if (!L.has(r)) { *err = "n-gram memory: blk." + std::to_string(l) + " lacks role " + r; return false; }
+            if (L.get("eg_value")->ne[0] != (int64_t)nh * cfg_.ple_dim) { *err = "n-gram memory: ple_value input is not heads x row dim"; return false; }
+        }
+        eg_ring_n_ = std::max(16, (cfg_.ple_convk - 1) * cfg_.ple_dil + 1);
+        eg_ring_.assign((size_t)eg_ring_n_ * cfg_.hc_n * cfg_.n_embd, 0.f);
     }
     int nt = o.threads > 0 ? o.threads : (int)std::max(1u, std::thread::hardware_concurrency());
     pool_.reset(new ThreadPool(nt));
@@ -285,7 +312,13 @@ void CpuModel::delta_net(int il, const float* a, float* out) {
     const int ratio = nv / nk;
     const int qk_dim = nk * dk, v_dim = nv * dv, conv_dim = 2 * qk_dim + v_dim;
     std::vector<float> x((size_t)conv_dim), z((size_t)v_dim), b((size_t)nv), al((size_t)nv);
-    if (const GTensor* w = L.get("ssm_qkvz")) {
+    if (const GTensor* w = L.get("ssm_qkvz_flat")) {
+        // [q | k | v] (flat, as attn_qkv) then z
+        std::vector<float> t((size_t)w->ne[1]);
+        matvec(w, 0, w->ne[1], a, t.data());
+        std::memcpy(x.data(), t.data(), (size_t)conv_dim * 4);
+        std::memcpy(z.data(), t.data() + conv_dim, (size_t)v_dim * 4);
+    } else if (const GTensor* w = L.get("ssm_qkvz")) {
         // combined projection, grouped per k head: [q dk | k dk | v ratio*dv | z ratio*dv]
         std::vector<float> t((size_t)w->ne[1]);
         matvec(w, 0, w->ne[1], a, t.data());
@@ -515,7 +548,7 @@ void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
 
 // ---------------------------------------------------------------- one token through the model
 // per-layer embeddings, gemma3n-style (assumption): inputs_l = (norm_l(P x0 / sqrt(d)) + E[tok]_l * sqrt(p)) / sqrt(2)
-bool CpuModel::ple_on() const { return cfg_.ple_dim > 0 && cfg_.gt("ple_embd"); }
+bool CpuModel::ple_on() const { return cfg_.ple_dim > 0 && cfg_.ple_mode != "off" && cfg_.gt("ple_embd"); }
 
 void CpuModel::ple_begin(int32_t tok, const float* x) {
     const int d = cfg_.n_embd, pd = cfg_.ple_dim, nl = cfg_.n_layer;
@@ -552,9 +585,59 @@ void CpuModel::ple_apply(int il, float* res, int rows) {
 // dyn (optional): d -> n+2 rows; per residual row i, from RMSNorm(H_i):
 //   [alpha_m_i, alpha_r_i,*] += s0 * tanh(W[0..n] h), beta_i += s1 * tanh(W[n+1] h)
 // sublayer input = sum_i alpha_m_i H_i; after it: H'_i = sum_j alpha_r_j,i H_j + beta_i * out
+bool CpuModel::zero_centred(const GTensor* w) {
+    if (cfg_.hc_npo == "yes") return true;
+    if (cfg_.hc_npo == "no") return false;
+    auto it = zc_cache_.find(w);
+    if (it != zc_cache_.end()) return it->second;
+    const std::vector<float>& v = vec(w);
+    double s = 0;
+    for (float x : v) s += x;
+    const bool r = std::fabs(v.empty() ? 1.0 : s / v.size()) < 0.25;
+    return zc_cache_[w] = r;
+}
+
+// Gated residual read (qwen4exp). Shapes: norm n*d, down n*d -> rank (+ n write logits), up rank -> n*d.
+//   xn_i = RMSNorm(H_i) * w_i;  u = concat(xn) / n;  [r | s] = down u
+//   g = sigmoid(up silu(r));  in = (1/n) sum_i g_i * xn_i;  write gate_i = 2 sigmoid(s_i)
+void CpuModel::gr_read(const GTensor* nw, const GTensor* down, const GTensor* up, const std::vector<float>& H, float* in,
+                       float* wgate) {
+    const int n = cfg_.hc_n, d = cfg_.n_embd, nd = n * d;
+    const int R = (int)up->ne[0], rows = (int)down->ne[1];
+    std::vector<float> xn((size_t)nd), u((size_t)nd), dw((size_t)rows), r((size_t)R), g((size_t)nd);
+    const std::vector<float>& w = vec(nw);
+    const float add = zero_centred(nw) ? 1.0f : 0.0f;
+    for (int i = 0; i < n; ++i) {
+        const float* h = &H[(size_t)i * d];
+        double ss = 0;
+        for (int k = 0; k < d; ++k) ss += (double)h[k] * h[k];
+        const float sc = 1.0f / std::sqrt((float)(ss / d) + cfg_.rms_eps);
+        for (int k = 0; k < d; ++k) xn[(size_t)i * d + k] = h[k] * sc * (w[(size_t)i * d + k] + add);
+    }
+    const float inv = 1.0f / (float)n;
+    for (int k = 0; k < nd; ++k) u[k] = xn[k] * inv;
+    matvec(down, 0, rows, u.data(), dw.data());
+    const bool has_w = rows >= R + n;
+    const int roff = (has_w && !cfg_.hc_read_first) ? n : 0, woff = cfg_.hc_read_first ? R : 0;
+    for (int j = 0; j < R; ++j) r[j] = silu(dw[(size_t)roff + j]);
+    matvec(up, 0, nd, r.data(), g.data());
+    for (int k = 0; k < d; ++k) {
+        float acc = 0;
+        for (int i = 0; i < n; ++i) acc += sigm(g[(size_t)i * d + k]) * xn[(size_t)i * d + k];
+        in[k] = acc * inv;
+    }
+    if (wgate) for (int i = 0; i < n; ++i) wgate[i] = has_w ? 2.0f * sigm(dw[(size_t)woff + i]) : 1.0f;
+}
+
 void CpuModel::hc_pre(const LayerDesc& L, const char* pre, const std::vector<float>& H, HcCoef& co, float* in) {
     const int n = cfg_.hc_n, d = cfg_.n_embd;
     std::string ps(pre);
+    if (cfg_.gr()) {
+        co.gr = true;
+        co.wb.assign((size_t)n, 0.f);
+        gr_read(L.get((ps + "_norm").c_str()), L.get((ps + "_down").c_str()), L.get((ps + "_up").c_str()), H, in, co.wb.data());
+        return;
+    }
     const std::vector<float>& S = vec(L.get((ps + "_static").c_str()));
     const int m = n + 1;
     co.wa.assign((size_t)n, 0.f);
@@ -584,6 +667,11 @@ void CpuModel::hc_pre(const LayerDesc& L, const char* pre, const std::vector<flo
 
 void CpuModel::hc_post(std::vector<float>& H, const HcCoef& co, const float* out) {
     const int n = cfg_.hc_n, d = cfg_.n_embd;
+    if (co.gr) {  // streams kept; each gets its own scaled copy of the sublayer output
+        for (int i = 0; i < n; ++i)
+            for (int k = 0; k < d; ++k) H[(size_t)i * d + k] += co.wb[i] * out[k];
+        return;
+    }
     std::vector<float> nh((size_t)n * d, 0.f);
     for (int j = 0; j < n; ++j)
         for (int i = 0; i < n; ++i) {
@@ -596,48 +684,135 @@ void CpuModel::hc_post(std::vector<float>& H, const HcCoef& co, const float* out
     H.swap(nh);
 }
 
+bool CpuModel::engram_at(int il) const {
+    if (!cfg_.engram()) return false;
+    for (int l : cfg_.ple_layers) if (l == il) return true;
+    return false;
+}
+
+// N-gram memory (qwen4exp "ple"; idea: Engram, conditional memory via scalable lookup). For each
+// order o = 2..N and head h: hash the last o token ids with the per-position multipliers, take it
+// modulo the head's table size, add the head offset, read that 128-wide row of the shared table.
+// e = rows of all heads; k = W_K e (one key per stream), v = W_V e (shared);
+// alpha_m = sigmoid(<RMSNorm(H_m), RMSNorm(k_m)> / sqrt(d)); u_m = alpha_m v;
+// c_m = RMSNorm(u_m); y_m = causal depthwise conv (kernel K, dilation) over c_m; H_m += silu(y_m) + u_m.
+void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
+    const LayerDesc& L = cfg_.layers[il];
+    const int n = cfg_.hc_n, d = cfg_.n_embd, pd = cfg_.ple_dim, N = cfg_.ple_ngram, hp = cfg_.ple_heads;
+    const int nh = (N - 1) * hp, E = nh * pd, K = cfg_.ple_convk, dil = cfg_.ple_dil;
+    if ((int)eg_hist_.size() <= pos) eg_hist_.resize((size_t)pos + 1, 0);
+    eg_hist_[(size_t)pos] = tok;
+    auto tok_at = [&](int p) -> int64_t { return p >= 0 ? (int64_t)eg_hist_[(size_t)p] : cfg_.ple_pad; };
+    const GTensor* pe = cfg_.gt("ple_embd");
+    const uint64_t rb = qrow_bytes(pe->type, pd);
+    std::vector<float> e((size_t)E, 0.f);
+    std::vector<uint8_t> raw(rb);
+    for (int o = 2; o <= N; ++o) {
+        if (pos - (o - 1) < 0 && cfg_.ple_pad < 0) continue;  // incomplete n-gram, no pad id: zero rows
+        uint64_t mix = 0;
+        for (int j = 0; j < o; ++j) {
+            // j-th token of the n-gram: newest first (xor_cur_first / add) or oldest first
+            const int64_t t = cfg_.eg_hash == 1 ? tok_at(pos - (o - 1) + j) : tok_at(pos - j);
+            const uint64_t prod = (uint64_t)t * (uint64_t)cfg_.ple_mult[(size_t)j];
+            mix = j == 0 ? prod : cfg_.eg_hash == 2 ? mix + prod : (mix ^ prod);
+        }
+        for (int h = 0; h < hp; ++h) {
+            const int hh = (o - 2) * hp + h;
+            const uint64_t row = (uint64_t)cfg_.ple_off[(size_t)hh] + mix % (uint64_t)cfg_.ple_vocab[(size_t)hh];
+            QE_CHECK(file_.read_at(*pe, row * rb, raw.data(), rb), "n-gram table read failed");
+            dequant_row(pe->type, raw.data(), &e[(size_t)hh * pd], pd);
+        }
+    }
+    std::vector<float> k((size_t)n * d), v((size_t)d), qn((size_t)d), kn((size_t)d);
+    matvec(L.get("eg_key"), 0, (int64_t)n * d, e.data(), k.data());
+    matvec(L.get("eg_value"), 0, d, e.data(), v.data());
+    const GTensor *wq = L.get("eg_norm_q"), *wk = L.get("eg_norm_k"), *wc = L.get("eg_norm_c");
+    const std::vector<float>&vq = vec(wq), &vk = vec(wk), &vc = vec(wc), &cw = vec(L.get("eg_conv"));
+    const float aq = zero_centred(wq) ? 1.f : 0.f, ak = zero_centred(wk) ? 1.f : 0.f, ac = zero_centred(wc) ? 1.f : 0.f;
+    auto rms = [&](const float* x) {
+        double ss = 0;
+        for (int i = 0; i < d; ++i) ss += (double)x[i] * x[i];
+        return 1.0f / std::sqrt((float)(ss / d) + cfg_.rms_eps);
+    };
+    float* cur = &eg_ring_[(size_t)(pos % eg_ring_n_) * n * d];
+    std::vector<float> u((size_t)n * d);
+    for (int m = 0; m < n; ++m) {
+        const float* h = &H[(size_t)m * d];
+        const float* km = &k[(size_t)m * d];
+        const float sh = rms(h), sk = rms(km);
+        double dot = 0;
+        for (int i = 0; i < d; ++i)
+            dot += (double)(h[i] * sh * (vq[(size_t)m * d + i] + aq)) * (km[i] * sk * (vk[(size_t)m * d + i] + ak));
+        const float al = sigm((float)(dot / std::sqrt((double)d)));
+        float* um = &u[(size_t)m * d];
+        for (int i = 0; i < d; ++i) um[i] = al * v[i];
+        const float su = rms(um);
+        for (int i = 0; i < d; ++i) cur[(size_t)m * d + i] = um[i] * su * (vc[(size_t)m * d + i] + ac);
+    }
+    for (int ch = 0; ch < n * d; ++ch) {
+        float y = 0;
+        for (int j = 0; j < K; ++j) {
+            const int p = pos - (K - 1 - j) * dil;
+            if (p < 0) continue;
+            y += cw[(size_t)ch * K + j] * eg_ring_[(size_t)(p % eg_ring_n_) * n * d + ch];
+        }
+        H[(size_t)ch] += silu(y) + u[(size_t)ch];
+    }
+}
+
 void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
     const int d = cfg_.n_embd;
     const GTensor* te = cfg_.gt("tok_embd");
     std::vector<float> x((size_t)d), a((size_t)d), t((size_t)d), bvec((size_t)d), in((size_t)d);
     dequant_row(te->type, file_.tensor_data(*te) + (uint64_t)tok * qrow_bytes(te->type, te->ne[0]), x.data(), d);
-    const bool ple = ple_on();
+    const bool ple = ple_on() && !cfg_.engram();
     if (ple) ple_begin(tok, x.data());
-    // hyper-connections (assumed form, see load()): residual kept as n copies H[n][d]
+    // hyper-connections: residual kept as n streams H[n][d]
     const int n = cfg_.hc_n;
+    const bool gr = n > 1 && cfg_.gr();
     std::vector<float> H;
     if (n > 1) {
         H.assign((size_t)n * d, 0.f);
-        for (int r = 0; r < n; ++r) std::memcpy(&H[(size_t)r * d], x.data(), (size_t)d * 4);
+        for (int r = 0; r < n; ++r)
+            if (r == 0 || !gr || cfg_.hc_init_copy) std::memcpy(&H[(size_t)r * d], x.data(), (size_t)d * 4);
     }
     HcCoef co;
     for (int il = 0; il < cfg_.n_layer; ++il) {
         const LayerDesc& L = cfg_.layers[il];
+        if (cfg_.eg_before && engram_at(il)) engram(il, pos, tok, H);
         const float* xin = x.data();
         if (n > 1) { hc_pre(L, "hc_attn", H, co, in.data()); xin = in.data(); }
-        rmsnorm(xin, L.get("attn_norm"), a.data(), d, cfg_.norm_plus_one);
+        if (gr) std::memcpy(a.data(), xin, (size_t)d * 4);  // the read is already normed
+        else rmsnorm(xin, L.get("attn_norm"), a.data(), d, cfg_.norm_plus_one);
         if (L.kind == LayerKind::FULL_ATTN) attn_full(il, a.data(), pos, t.data());
         else delta_net(il, a.data(), t.data());
         if (n > 1) hc_post(H, co, t.data());
         else for (int i = 0; i < d; ++i) x[i] += t[i];
         if (n > 1) { hc_pre(L, "hc_ffn", H, co, in.data()); xin = in.data(); }
         else xin = x.data();
-        rmsnorm(xin, L.get("ffn_norm"), bvec.data(), d, cfg_.norm_plus_one);
+        if (gr) std::memcpy(bvec.data(), xin, (size_t)d * 4);
+        else rmsnorm(xin, L.get("ffn_norm"), bvec.data(), d, cfg_.norm_plus_one);
         ffn(il, bvec.data(), t.data(), bvec.data());
         if (n > 1) hc_post(H, co, t.data());
         else for (int i = 0; i < d; ++i) x[i] += t[i];
+        if (!cfg_.eg_before && engram_at(il)) engram(il, pos, tok, H);
         if (ple) {
             if (n > 1) ple_apply(il, H.data(), n);
             else ple_apply(il, x.data(), 1);
         }
     }
-    if (n > 1) {  // collapse the n copies (sum; assumption)
-        std::fill(x.begin(), x.end(), 0.f);
-        for (int r = 0; r < n; ++r) for (int i = 0; i < d; ++i) x[i] += H[(size_t)r * d + i];
-    }
     ++stats.tokens;
-    if (!want_logits) return;
-    rmsnorm(x.data(), cfg_.gt("out_norm"), a.data(), d, cfg_.norm_plus_one);
+    if (gr) {  // learned output contraction of the streams (replaces the final norm)
+        if (!want_logits) return;
+        gr_read(cfg_.gt("hc_out_norm"), cfg_.gt("hc_out_down"), cfg_.gt("hc_out_up"), H, a.data(), nullptr);
+    } else {
+        if (n > 1) {  // collapse the n copies (sum; assumption)
+            std::fill(x.begin(), x.end(), 0.f);
+            for (int r = 0; r < n; ++r) for (int i = 0; i < d; ++i) x[i] += H[(size_t)r * d + i];
+        }
+        if (!want_logits) return;
+        rmsnorm(x.data(), cfg_.gt("out_norm"), a.data(), d, cfg_.norm_plus_one);
+    }
     const GTensor* ow = cfg_.gt("output");
     logits_.resize((size_t)ow->ne[1]);
     matvec(ow, 0, ow->ne[1], a.data(), logits_.data());
@@ -648,6 +823,7 @@ CpuModel::Snapshot CpuModel::capture() {
     Snapshot s;
     s.pos = (int)cur_.size();
     s.delta = ds_;
+    s.eg = eg_ring_;
     return s;
 }
 
@@ -659,10 +835,12 @@ void CpuModel::take_snapshot() {
 
 void CpuModel::reset_state() {
     for (auto& s : ds_) { std::fill(s.conv.begin(), s.conv.end(), 0.f); std::fill(s.S.begin(), s.S.end(), 0.f); }
+    std::fill(eg_ring_.begin(), eg_ring_.end(), 0.f);
 }
 
 void CpuModel::restore(const Snapshot& s) {
     ds_ = s.delta;
+    if (!s.eg.empty()) eg_ring_ = s.eg;
     cur_.resize((size_t)s.pos);
     // KV beyond pos is simply overwritten; truncate f32/q8 storage logically via cur_.size()
 }

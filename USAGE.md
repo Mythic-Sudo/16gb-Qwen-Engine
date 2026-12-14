@@ -39,6 +39,18 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 6 run (one command, supersedes rounds 2 to 5)
+
+    ./run_round6.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
+
+Pass the first file of a split model. Takes about 1 to 2 hours (QUICK=1: shorter). Optional:
+`REF_URL=http://127.0.0.1:8080` (a running reference server) or `REF_DIR=dir` for the token-id
+check. Send back `results/round6_<host>_<time>.tar.gz`.
+
+Perplexity of any text: `./build/qe ppl model.gguf --file text.txt -n 128 [--gpu] [--map file]`.
+A map file holds `opt <name> <value>` lines that override `src/tensor_map.def`; the variant
+search writes the best one to `results/round6_*/model1/vs/best.map`.
+
 ## Round 5 run (one command, supersedes rounds 3 and 4)
 
     ./run_round5.sh /path/to/model.gguf
