@@ -50,11 +50,19 @@ struct ArchConfig {
     std::vector<int64_t> ple_mult, ple_off, ple_vocab;
     int eg_hash = 0;  // 0 xor_cur_first, 1 xor_old_first, 2 add_cur_first
     int dbg_layers = -1;   // diagnostics: run only the first N layers (CPU engine), -1 = all
+    std::vector<int> dbg_drop;  // diagnostics: whole layers left out (CPU engine)
     unsigned dbg_skip = 0;  // diagnostics: 1 attention, 2 delta-net, 4 ffn/MoE, 8 n-gram memory sublayers skipped (CPU engine)
     bool eg_before = true;
     bool eg_signed_sqrt = true;  // n-gram gate: sigmoid(signed_sqrt(<k, q>/sqrt(d))) (Megatron-Bridge docs) | plain sigmoid
     bool eg_reset_eos = true;    // n-gram history and conv taps restart after a ple.eos_token_id token
     bool dn_gate_sigmoid = true; // delta-net output gate: sigmoid(z) (Qwen4-Exp) | silu(z) (Qwen3-Next/3.5)
+    bool dn_beta2 = false;       // delta-net write strength 2 sigmoid(b) instead of sigmoid(b) (CPU engine only)
+    bool dn_qscale = true;       // delta-net query scaled by 1/sqrt(dk) (CPU engine only when off)
+    bool dn_l2 = true;           // delta-net q, k L2-normalized per head (CPU engine only when off)
+    bool gr_sum = false;         // gated-residual sublayer read: sum over streams instead of mean
+    bool out_sum = false;        // output mixer: sum over streams instead of mean
+    bool hc_div = true;          // gated-residual down projection input divided by the stream count
+    bool cpu_only_opts() const { return dn_beta2 || !dn_qscale || !dn_l2; }
     // sparse attention (QSA) metadata: indexer loaded, attention computed dense for now
     int idx_heads = 0, idx_dim = 0, idx_topk = 0;
     std::vector<int> compress;

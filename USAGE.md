@@ -39,6 +39,18 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 9 run (one command, supersedes rounds 2 to 8)
+
+    ./run_round9.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
+
+About 1.5 hours. Send back `results/round9_<host>_<time>.tar.gz`. Optional: `SKIP_SEARCH=1`,
+`SKIP_DROP=1` (per-layer scan), `SKIP_REF=1` (no llama.cpp comparison), `REF_BIN_DIR=...`
+(folder with llama-server and llama-perplexity, if the script does not find them).
+New flags: `--host-gr` (gated-residual math on the CPU, the round 8 path). `qe ppl` takes
+`--nll-out file` and `--chunk C`. New map options: `opt dn_beta 2sigmoid`, `opt dn_qscale off`,
+`opt dn_l2 off`, `opt gr_reduce sum`, `opt out_reduce sum`, `opt hc_down_div 1` and
+`opt debug_drop 3,7` (the first three and debug_drop run on the CPU engine only).
+
 ## Round 8 run (one command, supersedes rounds 2 to 7)
 
     ./run_round8.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf

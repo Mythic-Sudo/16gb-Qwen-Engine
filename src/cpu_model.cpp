@@ -383,13 +383,14 @@ void CpuModel::delta_net(int il, const float* a, float* out) {
     float* k = y.data() + qk_dim;
     float* v = y.data() + 2 * qk_dim;
     for (int g = 0; g < nk; ++g) {
-        for (float* p : {q + (size_t)g * dk, k + (size_t)g * dk}) {
-            double ss = 0;
-            for (int i = 0; i < dk; ++i) ss += (double)p[i] * p[i];
-            float inv = 1.0f / std::sqrt((float)ss + 1e-6f);
-            for (int i = 0; i < dk; ++i) p[i] *= inv;
-        }
-        const float qs = 1.0f / std::sqrt((float)dk);
+        if (cfg_.dn_l2)
+            for (float* p : {q + (size_t)g * dk, k + (size_t)g * dk}) {
+                double ss = 0;
+                for (int i = 0; i < dk; ++i) ss += (double)p[i] * p[i];
+                float inv = 1.0f / std::sqrt((float)ss + 1e-6f);
+                for (int i = 0; i < dk; ++i) p[i] *= inv;
+            }
+        const float qs = cfg_.dn_qscale ? 1.0f / std::sqrt((float)dk) : 1.0f;
         for (int i = 0; i < dk; ++i) q[(size_t)g * dk + i] *= qs;
     }
     const std::vector<float>& A = vec(L.get("ssm_a"));
@@ -401,7 +402,7 @@ void CpuModel::delta_net(int il, const float* a, float* out) {
             const int kh = cfg_.vhead_interleave ? (int)(h / ratio) : (int)(h % nk);
             const float Ah = cfg_.ssm_a_is_log ? -std::exp(A[h]) : A[h];
             const float g = Ah * softplus(al[h] + dt[h]);
-            const float eg = std::exp(g), beta = sigm(b[h]);
+            const float eg = std::exp(g), beta = (cfg_.dn_beta2 ? 2.0f : 1.0f) * sigm(b[h]);
             float* S = &st.S[(size_t)h * dk * dv];
             const float* kk = k + (size_t)kh * dk;
             const float* qq = q + (size_t)kh * dk;
@@ -616,7 +617,9 @@ void CpuModel::gr_read(const GTensor* nw, const GTensor* down, const GTensor* up
         for (int k = 0; k < d; ++k) xn[(size_t)i * d + k] = h[k] * sc * (w[(size_t)i * d + k] + add);
     }
     const float inv = 1.0f / (float)n;
-    for (int k = 0; k < nd; ++k) u[k] = xn[k] * inv;
+    const float dinv = cfg_.hc_div ? inv : 1.0f;
+    const float rinv = (wgate ? cfg_.gr_sum : cfg_.out_sum) ? 1.0f : inv;  // wgate == nullptr: the output mixer
+    for (int k = 0; k < nd; ++k) u[k] = xn[k] * dinv;
     matvec(down, 0, rows, u.data(), dw.data());
     const bool has_w = rows >= R + n;
     const int roff = (has_w && !cfg_.hc_read_first) ? n : 0, woff = cfg_.hc_read_first ? R : 0;
@@ -625,7 +628,7 @@ void CpuModel::gr_read(const GTensor* nw, const GTensor* down, const GTensor* up
     for (int k = 0; k < d; ++k) {
         float acc = 0;
         for (int i = 0; i < n; ++i) acc += sigm(g[(size_t)i * d + k]) * xn[(size_t)i * d + k];
-        in[k] = acc * inv;
+        in[k] = acc * rinv;
     }
     if (wgate) for (int i = 0; i < n; ++i) wgate[i] = has_w ? 2.0f * sigm(dw[(size_t)woff + i]) : 1.0f;
 }
@@ -806,6 +809,7 @@ void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
     const unsigned skip = cfg_.dbg_skip;
     for (int il = 0; il < nl_run; ++il) {
         const LayerDesc& L = cfg_.layers[il];
+        if (!cfg_.dbg_drop.empty() && std::find(cfg_.dbg_drop.begin(), cfg_.dbg_drop.end(), il) != cfg_.dbg_drop.end()) continue;
         const bool eg_here = !(skip & 8u) && engram_at(il);
         if (cfg_.eg_before && eg_here) engram(il, pos, tok, H);
         const float* xin = x.data();

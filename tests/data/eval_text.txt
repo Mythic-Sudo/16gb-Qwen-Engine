@@ -1,0 +1,23 @@
+The river runs past the old mill and under a stone bridge before it reaches the town. Every morning the baker opens the shop at six, and by seven there is a short line of people waiting for bread. Children walk to school along the river path, and in the afternoon they come back the same way, stopping to throw small stones into the water. In the summer the town holds a market on the main square. Farmers bring vegetables, cheese and honey, and a man from the next village sells wooden toys that he makes himself. When it rains, the market moves under the long roof of the town hall.
+
+A computer stores numbers in binary, using only the digits zero and one. Each digit is called a bit, and a group of eight bits is called a byte. With one byte you can count from 0 to 255. Larger numbers need more bytes: two bytes can hold values up to 65,535, and four bytes can hold values up to about four billion. Text is stored the same way, because every letter is given a number. For example, in the ASCII table the capital letter A is 65 and the small letter a is 97.
+
+def count_words(text):
+    counts = {}
+    for word in text.lower().split():
+        word = word.strip(".,!?")
+        if word:
+            counts[word] = counts.get(word, 0) + 1
+    return counts
+
+
+if __name__ == "__main__":
+    sample = "the cat sat on the mat and the dog sat on the log"
+    for word, n in sorted(count_words(sample).items()):
+        print(word, n)
+
+Question: What is the capital of France?
+Answer: The capital of France is Paris. It is also the largest city in the country, and it lies on the river Seine.
+
+Question: How many days are there in a week?
+Answer: There are seven days in a week: Monday, Tuesday, Wednesday, Thursday, Friday, Saturday and Sunday.

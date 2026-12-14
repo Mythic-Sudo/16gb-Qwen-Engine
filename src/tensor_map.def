@@ -138,11 +138,11 @@ role ple_post_norm   blk.{L}.post_norm.weight|blk.{L}.ple_post_norm.weight
 # math options (auto = decide from the tensors at load and log the decision)
 opt norm_plus_one     auto       # RMSNorm weight stored zero-centered (apply 1+w): auto|yes|no
 opt q_gate            auto       # attention output gate packed in wq: auto|per_head|split|no
-opt rope_style        neox       # neox (rotate halves) | adjacent (rotate pairs)
+opt rope_style        adjacent   # neox (rotate halves) | adjacent (rotate pairs); adjacent measured best in round 8
 opt qkv_layout        flat       # delta-net conv channels: flat [q|k|v] | grouped (per k head)
 opt ba_layout         flat       # beta/alpha rows: flat [b|a] | grouped (per k head [b..,a..])
-opt vhead_map         interleave # v head h uses k head: interleave (h / ratio) | tile (h % nk)
-opt ssm_a             auto       # stored A (negative) or A_log: auto|a|a_log
+opt vhead_map         tile       # v head h uses k head: interleave (h / ratio) | tile (h % nk); tile measured best in round 8
+opt ssm_a             a_log      # stored A (negative) or A_log: auto|a|a_log; a_log measured best in round 8
 opt router            softmax_norm  # softmax over all, top-k, renormalize | softmax | sigmoid_norm
 opt shared_gate       sigmoid    # shared expert scaled by sigmoid(w . x)
 opt hc_mode           auto       # auto | gated_residual | static | dynamic_tanh
@@ -152,8 +152,14 @@ opt hc_norm_plus_one  auto       # gated-residual / n-gram norms zero-centered (
 opt ple_mode          auto       # auto | engram | gemma3n | off (ignore the per-layer tables; diagnostics only)
 opt eg_hash           xor_cur_first  # xor_cur_first: x_t*m0 ^ x_t-1*m1 ^ .. | xor_old_first | add_cur_first
 opt eg_pad            ple_pad    # id before the first token: ple_pad (ple.eos_token_id) | skip (zero rows)
-opt eg_dilation       ngram      # n-gram conv dilation: ngram (= ple.ngram_size) | 1
-opt eg_where          before     # n-gram memory added to the streams: before | after the layer
+opt eg_dilation       1          # n-gram conv dilation: ngram (= ple.ngram_size) | 1; 1 measured best in round 8
+opt eg_where          after      # n-gram memory added to the streams: before | after the layer; after measured best in round 8
 opt eg_gate           signed_sqrt  # n-gram gate: signed_sqrt (sigmoid(sign(s)sqrt|s|)) | sigmoid
 opt eg_eos            reset      # ple.eos_token_id restarts n-gram history and conv taps: reset | off
 opt dn_gate           auto       # delta-net output gate: auto (sigmoid for qwen4*, else silu) | sigmoid | silu
+opt dn_beta           sigmoid    # delta-net write strength: sigmoid(b) | 2sigmoid (2 sigmoid(b), allows negative eigenvalues); CPU only
+opt dn_qscale         on         # delta-net query scaled by 1/sqrt(dk) after the L2 norm: on | off; CPU only
+opt dn_l2             on         # delta-net q and k L2-normalized per head: on | off; CPU only
+opt gr_reduce         mean       # gated-residual read into a sublayer: mean | sum over the streams
+opt out_reduce        mean       # output mixer before the LM head: mean | sum over the streams
+opt hc_down_div       n          # gated-residual down projection input divided by the stream count: n | 1

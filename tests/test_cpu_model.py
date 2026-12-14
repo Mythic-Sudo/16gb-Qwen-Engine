@@ -27,7 +27,7 @@ E, TOPK, FF, SFF = 8, 2, 32, 32
 EPS, BASE = 1e-6, 10000.0
 FULL = {3}
 # "real" variant (the qwen4exp layout seen in the real GGUF): gated residual streams, n-gram memory
-HN, HR = 4, 8                      # streams, low rank
+HN, HR = 4, 32                     # streams, low rank (multiple of 32: the device GEMV path)
 PN, PH, PD = 3, 2, 32              # n-gram orders 2..PN, heads per order, row dim
 PVOC = [31, 37, 41, 43]            # per-head table sizes (primes)
 POFF = [0, 31, 68, 109]
@@ -197,15 +197,15 @@ class Ref:
         q = np.stack([self.rms(h, W[p + "attn_q_norm.weight"]) for h in q])
         k = np.stack([self.rms(h, W[p + "attn_k_norm.weight"]) for h in k])
 
-        def rope(x):
+        def rope(x):  # default rope_style adjacent: rotate pairs (2i, 2i+1) of the first RD dims
             x = x.copy()
             half = RD // 2
             i = np.arange(half)
             th = pos * BASE ** (-2.0 * i / RD)
             c, s = np.cos(th), np.sin(th)
-            x0, x1 = x[..., :half].copy(), x[..., half:RD].copy()
-            x[..., :half] = x0 * c - x1 * s
-            x[..., half:RD] = x0 * s + x1 * c
+            x0, x1 = x[..., 0:RD:2].copy(), x[..., 1:RD:2].copy()
+            x[..., 0:RD:2] = x0 * c - x1 * s
+            x[..., 1:RD:2] = x0 * s + x1 * c
             return x
         q, k = rope(q), rope(k)
         if self.kv_q8:
@@ -249,8 +249,8 @@ class Ref:
         A, dt = W[p + "ssm_a"], W[p + "ssm_dt.bias"]
         o = np.zeros((NV, DV))
         for h in range(NV):
-            kh = h // ratio
-            g = A[h] * np.log1p(np.exp(al[h] + dt[h]))
+            kh = h % NK  # default vhead_map tile
+            g = -np.exp(A[h]) * np.log1p(np.exp(al[h] + dt[h]))  # default ssm_a a_log
             beta = 1 / (1 + np.exp(-b[h]))
             S = self.S[il][h] * np.exp(g)
             delta = beta * (v[h] - S.T @ k[kh])
@@ -303,7 +303,7 @@ class Ref:
                     return PPAD
             return self.hist[q]
         seg0 = 0
-        for r in range(pos, max(0, pos - 3 * PN), -1):
+        for r in range(pos, max(0, pos - 3 * EDIL), -1):
             if self.hist[r - 1] == PPAD:
                 seg0 = r
                 break
@@ -330,7 +330,7 @@ class Ref:
             self.egc[(pos, m)] = rn(u, wc[m])
             y = np.zeros(D)
             for j in range(4):
-                q = pos - (3 - j) * PN
+                q = pos - (3 - j) * EDIL
                 if q >= seg0:
                     y += cw[m, :, j] * self.egc[(q, m)]
             H[m] = H[m] + y / (1 + np.exp(-y)) + u
@@ -343,14 +343,14 @@ class Ref:
         H = [x.copy() for _ in range(HN)]
         for il in range(NL):
             p = "blk.%d." % il
-            if il in PLE_LAYERS:
-                self.engram(il, H, pos)
             a, s = self.gr_read(H, p + "hc_attn")
             out = self.attn(il, a, pos) if il in FULL else self.delta(il, a)
             H = [H[i] + s[i] * out for i in range(HN)]
             b, s = self.gr_read(H, p + "hc_ffn")
             out = self.ffn(il, b)
             H = [H[i] + s[i] * out for i in range(HN)]
+            if il in PLE_LAYERS:  # default eg_where after: the n-gram memory follows the layer
+                self.engram(il, H, pos)
         xo, _ = self.gr_read(H, "output_hc")
         return W["output.weight"] @ xo
 
@@ -370,6 +370,9 @@ class Ref:
     def run(self, toks):
         self.reset()
         return [self.step(t, i) for i, t in enumerate(toks)]
+
+
+EDIL = 1  # default eg_dilation 1 (round 8 measured best)
 
 
 def main():

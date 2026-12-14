@@ -15,6 +15,7 @@ struct GpuOptions {
     int prefill_chunk = 1024; // prompt tokens per layer-major prefill chunk (0: token by token)
     bool tile_gemm = true;    // tiled simdgroup-matrix GEMM for prompt chunks where the format has one
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
+    bool dev_gr = true;       // gated-residual (hyper-connection) math on the device (false: on the CPU between device steps)
 };
 
 class GpuModel : public CpuModel {
@@ -47,6 +48,11 @@ private:
         int slot = -1;        // index in the offsets table (for gemv)
         explicit operator bool() const { return t != nullptr; }
     };
+    struct GrW {  // gated-residual read weights (norm per stream, down with write-gate rows, up)
+        W norm, down, up;
+        float add = 0;
+        explicit operator bool() const { return (bool)down; }
+    };
     struct LayerW {
         W attn_norm, ffn_norm, wq, wk, wv, wo, q_norm, k_norm;
         W qkv, qkvz, z, ba, beta, alpha, conv, conv_b, dt, a, ssm_norm, ssm_out;
@@ -58,9 +64,13 @@ private:
         bool fused_gu = false;
         uint64_t exp_arena_off[4] = {0, 0, 0, 0};  // without the cache: gate, up, gate_up, down tensor offsets
         uint64_t exp_stride[4] = {0, 0, 0, 0};
+        GrW gr_attn, gr_ffn;
     };
 
     W add_weight(const GTensor* t, bool as_vec);
+    GrW add_gr(const GTensor* norm, const GTensor* down, const GTensor* up);
+    void gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates);
+    void gr_post_dev(const DBuf& out);
     void gemv(const W& w, const DBuf& x, uint64_t xoff, const DBuf& y, uint64_t yoff);
     void gemv_raw(uint32_t type, const DBuf& wbuf, const DBuf& offs, uint64_t offs_at, int nmat, uint32_t nrows, uint32_t ncols,
                   uint64_t row_bytes, uint32_t x_stride, uint32_t y_stride, const DBuf& x, uint64_t xoff, const DBuf& y, uint64_t yoff);
@@ -90,6 +100,9 @@ private:
     GpuOptions gopt_;
     std::vector<LayerW> lw_;
     W out_norm_, output_;
+    GrW gr_out_;
+    bool dev_gr_ = false;  // gated residual runs on the device (H_ holds the streams)
+    DBuf H_, XN_, DW_, R_, G_, WG_;
     // arena of resident weights (host memory wrapped as one device buffer)
     uint8_t* arena_host_ = nullptr;
     uint64_t arena_bytes_ = 0;

@@ -61,16 +61,25 @@ GpuModel::W GpuModel::add_weight(const GTensor* t, bool as_vec) {
     return w;
 }
 
+GpuModel::GrW GpuModel::add_gr(const GTensor* norm, const GTensor* down, const GTensor* up) {
+    GrW g;
+    if (!norm || !down || !up) return g;
+    g.norm = add_weight(norm, true);
+    g.down = add_weight(down, false);
+    g.up = add_weight(up, false);
+    g.add = zero_centred(norm) ? 1.0f : 0.0f;
+    return g;
+}
+
 bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuOptions& g, Device* dev, std::string* err) {
     gopt_ = g;  // before load: the automatic cache size subtracts the prefill workspace
     if (!load(path, o, err)) return false;
     dev_ = dev;
     const ArchConfig& c = cfg_;
-    if (c.hc_n > 1 || ple_on())
-        std::fprintf(stderr, "gpu: hyper-connection / per-layer-embedding math runs on the CPU between device steps "
-                             "(extra syncs per layer until the real forms are known)\n");
+    const bool want_dev_gr = c.hc_n > 1 && c.gr() && g.dev_gr;
     if (!o.kv_q8) { *err = "GPU path needs the 8-bit KV cache"; return false; }
-    if (c.dbg_layers >= 0 || c.dbg_skip) { *err = "debug_layers / debug_skip run on the CPU engine only (drop --gpu)"; return false; }
+    if (c.cpu_only_opts()) { *err = "dn_beta / dn_qscale / dn_l2 variants run on the CPU engine only (drop --gpu)"; return false; }
+    if (c.dbg_layers >= 0 || c.dbg_skip || !c.dbg_drop.empty()) { *err = "debug_layers / debug_skip / debug_drop run on the CPU engine only (drop --gpu)"; return false; }
     if (c.n_head_kv > 0 && c.n_head / c.n_head_kv > 16) { *err = "GPU attention supports at most 16 query heads per KV head"; return false; }
     // the CPU state is not used on this path
     for (auto& s : ds_) { std::vector<float>().swap(s.conv); std::vector<float>().swap(s.S); }
@@ -94,6 +103,10 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         w.sh_gate_inp = vecw(L, "sh_gate_inp");
         w.ffn_gate = matw(L, "ffn_gate"); w.ffn_up = matw(L, "ffn_up"); w.ffn_down = matw(L, "ffn_down");
         if (L.kind == LayerKind::DELTA_NET && !w.ssm_norm) { *err = "delta-net layer without ssm_norm"; return false; }
+        if (want_dev_gr) {
+            w.gr_attn = add_gr(L.get("hc_attn_norm"), L.get("hc_attn_down"), L.get("hc_attn_up"));
+            w.gr_ffn = add_gr(L.get("hc_ffn_norm"), L.get("hc_ffn_down"), L.get("hc_ffn_up"));
+        }
         if (L.moe()) {
             const GTensor* tg = L.get("exp_gate");
             const GTensor* tgu = L.get("exp_gate_up");
@@ -120,6 +133,27 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     }
     out_norm_ = add_weight(c.gt("out_norm"), true);
     output_ = add_weight(c.gt("output"), false);
+    if (want_dev_gr) {
+        gr_out_ = add_gr(c.gt("hc_out_norm"), c.gt("hc_out_down"), c.gt("hc_out_up"));
+        dev_gr_ = (bool)gr_out_;
+        for (const LayerW& w : lw_) dev_gr_ = dev_gr_ && w.gr_attn && w.gr_ffn;
+        // the GEMV kernels need input lengths in whole 32-value blocks
+        auto ok32 = [](const GrW& g) { return g.down.cols % 32 == 0 && g.up.cols % 32 == 0; };
+        if (dev_gr_) {
+            bool ok = ok32(gr_out_);
+            for (const LayerW& w : lw_) ok = ok && ok32(w.gr_attn) && ok32(w.gr_ffn);
+            if (!ok) {
+                std::fprintf(stderr, "gpu: gated-residual rank is not a multiple of 32; its math stays on the CPU\n");
+                dev_gr_ = false;
+            }
+        }
+    }
+    if (dev_gr_)
+        std::fprintf(stderr, "gpu: gated-residual math on the device (%d streams)%s\n", c.hc_n,
+                     c.engram() ? "; n-gram memory on the CPU (one sync at its layer)" : "");
+    else if (c.hc_n > 1 || ple_on())
+        std::fprintf(stderr, "gpu: hyper-connection / per-layer-embedding math runs on the CPU between device steps "
+                             "(extra syncs per layer)\n");
     arena_bytes_ = align_up(arena_bytes_, 16384);
     void* mem = mmap(nullptr, arena_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (mem == MAP_FAILED) { *err = "cannot allocate the weight arena"; return false; }
@@ -143,6 +177,9 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
                                &w.beta, &w.alpha, &w.conv, &w.conv_b, &w.dt, &w.a, &w.ssm_norm, &w.ssm_out, &w.router, &w.sh_gate,
                                &w.sh_up, &w.sh_down, &w.sh_gate_inp, &w.ffn_gate, &w.ffn_up, &w.ffn_down})
                 fill(*p);
+        for (const LayerW& w : lw_)
+            for (const GrW* g : {&w.gr_attn, &w.gr_ffn}) { fill(g->norm); fill(g->down); fill(g->up); }
+        fill(gr_out_.norm); fill(gr_out_.down); fill(gr_out_.up);
         if (experts_resident_)
             for (const LayerDesc& L : c.layers)
                 if (L.moe())
@@ -195,6 +232,14 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     const int topk = std::max(1, c.n_expert_used), E = std::max(1, c.n_expert);
     max_chunks_ = (nctx + g.attn_chunk - 1) / g.attn_chunk;
     x_ = dev_->alloc(d * 4); a_ = dev_->alloc(d * 4); t_ = dev_->alloc(d * 4); b_ = dev_->alloc(d * 4);
+    if (dev_gr_) {
+        int64_t rows = gr_out_.down.rows, R = gr_out_.up.cols;
+        for (const LayerW& w : lw_)
+            for (const GrW* g : {&w.gr_attn, &w.gr_ffn}) { rows = std::max(rows, g->down.rows); R = std::max(R, g->up.cols); }
+        const size_t nd = (size_t)c.hc_n * d;
+        H_ = dev_->alloc(nd * 4); XN_ = dev_->alloc(nd * 4); G_ = dev_->alloc(nd * 4);
+        DW_ = dev_->alloc((size_t)rows * 4); R_ = dev_->alloc((size_t)R * 4); WG_ = dev_->alloc((size_t)c.hc_n * 4 + 4);
+    }
     qf_ = dev_->alloc(max_q * 4); k_ = dev_->alloc((size_t)nkv * hd * 4 + 4); v_ = dev_->alloc((size_t)nkv * hdv * 4 + 4);
     o_ = dev_->alloc((size_t)nh * hdv * 4 + 4);
     po_ = dev_->alloc((size_t)nh * max_chunks_ * hdv * 4 + 4);
@@ -331,6 +376,59 @@ void GpuModel::add(const DBuf& x, const DBuf& y, int n, float s) {
     l.fn = "add_scaled";
     l.args = {B(x), B(y), V(s)};
     l.grid[0] = (uint32_t)n;
+    l.tg[0] = 256;
+    l.by_threads = true;
+    dev_->launch(l);
+}
+
+// gated-residual read on the device (mirrors CpuModel::gr_read): in = mixed sublayer input;
+// write_gates: also leave the n write gates in WG_ for gr_post_dev
+struct GrArgsH { uint32_t d, n, R, roff, woff, has_w; float dinv, rinv, eps, add; };
+void GpuModel::gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates) {
+    const ArchConfig& c = cfg_;
+    const int n = c.hc_n, d = c.n_embd;
+    const int R = (int)g.up.cols, rows = (int)g.down.rows;
+    const bool has_w = rows >= R + n;
+    const float inv = 1.0f / (float)n;
+    GrArgsH ga{(uint32_t)d, (uint32_t)n, (uint32_t)R, (uint32_t)((has_w && !c.hc_read_first) ? n : 0),
+               (uint32_t)(c.hc_read_first ? R : 0), has_w ? 1u : 0u, c.hc_div ? inv : 1.0f,
+               (write_gates ? c.gr_sum : c.out_sum) ? 1.0f : inv, c.rms_eps, g.add};
+    {
+        Launch l;
+        l.fn = "gr_norm";
+        l.args = {B(H_), B(arena_, g.norm.off), B(XN_), V(ga)};
+        l.grid[0] = (uint32_t)n;
+        dev_->launch(l);
+    }
+    gemv(g.down, XN_, 0, DW_, 0);
+    {
+        Launch l;
+        l.fn = "gr_gate";
+        l.args = {B(DW_), B(R_), B(WG_), V(ga)};
+        l.grid[0] = (uint32_t)(R + n);
+        l.tg[0] = 64;
+        l.by_threads = true;
+        dev_->launch(l);
+    }
+    gemv(g.up, R_, 0, G_, 0);
+    {
+        Launch l;
+        l.fn = "gr_mix";
+        l.args = {B(G_), B(XN_), B(in), V(ga)};
+        l.grid[0] = (uint32_t)d;
+        l.tg[0] = 256;
+        l.by_threads = true;
+        dev_->launch(l);
+    }
+}
+
+void GpuModel::gr_post_dev(const DBuf& out) {
+    const int n = cfg_.hc_n, d = cfg_.n_embd;
+    GrArgsH ga{(uint32_t)d, (uint32_t)n, 0, 0, 0, 0, 1.0f, 1.0f, 0.0f, 0.0f};
+    Launch l;
+    l.fn = "gr_post";
+    l.args = {B(H_), B(WG_), B(out), V(ga)};
+    l.grid[0] = (uint32_t)(n * d);
     l.tg[0] = 256;
     l.by_threads = true;
     dev_->launch(l);
@@ -808,6 +906,45 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
     const int n = c.hc_n;
     const bool gr = n > 1 && c.gr();
     const bool ple = ple_on() && !c.engram();
+    if (dev_gr_) {
+        // the streams live in H_ on the device; only the n-gram memory needs them on the host
+        float* Hd = H_.as<float>();
+        for (int r = 0; r < n; ++r) {
+            if (r == 0 || c.hc_init_copy) std::memcpy(&Hd[(size_t)r * d], x_.host, (size_t)d * 4);
+            else std::memset(&Hd[(size_t)r * d], 0, (size_t)d * 4);
+        }
+        std::vector<float> Hh;
+        auto host_engram = [&](int il) {
+            flush();
+            Hh.assign(Hd, Hd + (size_t)n * d);
+            engram(il, pos, tok, Hh);
+            std::memcpy(Hd, Hh.data(), Hh.size() * 4);
+        };
+        for (int il = 0; il < c.n_layer; ++il) {
+            const LayerDesc& L = c.layers[il];
+            const LayerW& w = lw_[il];
+            if (c.eg_before && engram_at(il)) host_engram(il);
+            gr_pre_dev(w.gr_attn, a_, true);
+            if (L.kind == LayerKind::FULL_ATTN) attn_layer(il, pos);
+            else delta_layer(il);
+            gr_post_dev(t_);
+            gr_pre_dev(w.gr_ffn, b_, true);
+            ffn_layer(il);
+            gr_post_dev(t_);
+            if (!c.eg_before && engram_at(il)) host_engram(il);
+        }
+        if (want_logits) {
+            gr_pre_dev(gr_out_, a_, false);
+            gemv(output_, a_, 0, logits_buf_, 0);
+        }
+        flush();
+        ++stats.tokens;
+        if (want_logits) {
+            logits_.resize((size_t)output_.rows);
+            std::memcpy(logits_.data(), logits_buf_.host, logits_.size() * 4);
+        }
+        return;
+    }
     if (ple) ple_begin(tok, x_.as<float>());
     std::vector<float> H;
     HcCoef co;

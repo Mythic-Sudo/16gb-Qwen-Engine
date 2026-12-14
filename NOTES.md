@@ -96,6 +96,10 @@ library. Python is used for tooling and tests only.
   Docstrings and prose only, no code read.
 - Picking unknown layout details by perplexity on plain text: a standard model-debugging
   practice; the search tool is this repo's own.
+- Leave-one-layer-out scan, best logit scale and error by position as bug locators: general
+  model-debugging practice; the code is this repo's own.
+- Scoring the second half of fixed-size chunks (`qe ppl --chunk`): the scoring rule llama.cpp's
+  perplexity tool describes in its documentation, used so the numbers compare. Own code.
 
 ## Assumptions (to be checked against the round 1 dump)
 

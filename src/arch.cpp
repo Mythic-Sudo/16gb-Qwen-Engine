@@ -270,11 +270,51 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
         dn_gate_sigmoid = g == "auto" ? q4 : g == "sigmoid";
     }
     log.push_back(std::string("delta-net output gate: ") + (dn_gate_sigmoid ? "sigmoid(z)" : "silu(z)"));
+    dn_beta2 = m.opt("dn_beta", "sigmoid") == "2sigmoid";
+    dn_qscale = m.opt("dn_qscale", "on") != "off";
+    dn_l2 = m.opt("dn_l2", "on") != "off";
+    gr_sum = m.opt("gr_reduce", "mean") == "sum";
+    out_sum = m.opt("out_reduce", "mean") == "sum";
+    hc_div = m.opt("hc_down_div", "n") != "1";
+    if (dn_beta2 || !dn_qscale || !dn_l2)
+        log.push_back(std::string("delta-net variant: beta ") + (dn_beta2 ? "2 sigmoid(b)" : "sigmoid(b)") +
+                      ", q scale " + (dn_qscale ? "on" : "off") + ", q/k L2 norm " + (dn_l2 ? "on" : "off") + " (CPU engine only)");
+    if (gr_sum || out_sum || !hc_div)
+        log.push_back(std::string("gated residual variant: sublayer read ") + (gr_sum ? "sum" : "mean") + ", output mixer " +
+                      (out_sum ? "sum" : "mean") + ", down input " + (hc_div ? "/ n" : "not divided"));
+    // value ranges of the small per-head delta-net tensors, so a run log shows what the file stores
+    for (auto& L : layers) {
+        const GTensor* a = L.get("ssm_a");
+        const GTensor* dt = L.get("ssm_dt");
+        if (!a || !dt) continue;
+        auto range = [&](const GTensor* t, const char* nm) {
+            std::vector<float> v((size_t)t->nelements());
+            dequant_row(t->type, f.tensor_data(*t), v.data(), t->nelements());
+            float lo = v[0], hi = v[0];
+            double s = 0;
+            for (float x : v) { lo = std::min(lo, x); hi = std::max(hi, x); s += x; }
+            char b[160];
+            std::snprintf(b, sizeof b, "%s first delta-net layer: min %.4g mean %.4g max %.4g", nm, lo, s / v.size(), hi);
+            log.push_back(b);
+        };
+        range(a, "ssm_a");
+        range(dt, "ssm_dt");
+        break;
+    }
     dbg_layers = std::atoi(m.opt("debug_layers", "-1").c_str());
     {
         const std::string sk = m.opt("debug_skip", "none");
         dbg_skip = (sk.find("attn") != std::string::npos ? 1u : 0u) | (sk.find("delta") != std::string::npos ? 2u : 0u) |
                    (sk.find("ffn") != std::string::npos ? 4u : 0u) | (sk.find("engram") != std::string::npos ? 8u : 0u);
+        {
+            const std::string dr = m.opt("debug_drop", "none");
+            if (dr != "none") {
+                std::stringstream ss(dr);
+                std::string it;
+                while (std::getline(ss, it, ',')) if (!it.empty()) dbg_drop.push_back(std::atoi(it.c_str()));
+                log.push_back("DIAGNOSTIC: layers [" + dr + "] left out (CPU engine only; outputs are not the model's)");
+            }
+        }
         if (dbg_layers >= 0 || dbg_skip)
             log.push_back("DIAGNOSTIC: first " + (dbg_layers >= 0 ? std::to_string(dbg_layers) : std::string("all")) +
                           " layers, skipping [" + sk + "] (CPU engine only; outputs are not the model's)");

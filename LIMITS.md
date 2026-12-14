@@ -163,6 +163,10 @@ per round trip (estimate, not measured) that is 4 to 8 ms per token, which alone
 near 120 to 250 t/s without HC and 40 to 80 t/s with HC. Round 2's `syncs_per_token` and decode
 numbers decide whether the plan below is needed first or HC moves to the device first.
 
+Measured in round 8: 121 syncs per token and 8.3 to 8.9 t/s decode, with the HC math (Q8_0
+down/up matvecs of about 4.4 MB per sublayer) on the CPU. Round 9 moves it to the device; the
+estimate is about 42 syncs per token (40 MoE routing, 1 n-gram memory, 1 final). Unmeasured.
+
 
 - Router top-k must reach the CPU only when an expert misses the cache. Plan: the GPU looks up
   each selected expert in a slot table; on all hits it proceeds without the CPU. On a miss it

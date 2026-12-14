@@ -295,6 +295,46 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   one token later than the plain run (follow-up reuse 38 vs 37, same ids). test_spec now asks
   for at least the plain run's reuse and identical ids, which is what the user sees.
 
+## Round 8 on the Mac (measured on the Mac, 2026-12-14)
+
+- GPU tests all pass, including the KV quantizer fixed in iteration 56.
+- Mean NLL on 64 tokens of the river prose (random guessing: 12.42): defaults CPU 8.10, Metal 8.19.
+  Undoing one fix: delta-net gate 12.29, n-gram gate 9.08, eos reset 8.19; all three 12.78.
+- Variant search best: NLL 2.56 (ppl 12.96, top-1 0.44) with `vhead_map tile` (the big step,
+  7.76 to 2.71), `eg_where after`, `eg_dilation 1`, `rope_style adjacent`, `ssm_a a_log`.
+  CPU and Metal agree on it (2.9943 vs 2.9942 on 32 tokens).
+- Depth profile (NLL with only the first k layers): 13.6 at 0, about 12.4 to 12.7 up to 8,
+  11.5 to 12.0 at 12 to 24, 7.5 at 32, 2.56 at 40. Ablation: without attention 3.80, without
+  delta-net 12.92, without the MoE 9.26, without the n-gram memory 5.11.
+- Generation still poor: a short prompt continued as a quiz ("______."), the chat prompt opened a
+  think block and then looped. Speculative decoding accepted 21 of 27 drafts.
+- Speed (Metal, IQ3_XXS): decode 8.93 t/s at depth 0 (peak RSS 6.93 GB), 8.66 t/s at depth 2000
+  (7.19 GB); a 2544-token prompt ran at 12.4 t/s with decode 8.30 t/s (8.46 GB). 121 device syncs
+  per token: the gated-residual math ran on the CPU, two syncs per layer.
+
+## Round 9 (defaults from round 8, more checks, gated residual on the GPU; not measured on the Mac)
+
+- 59 (kept): the round 8 best reading is now the default (`vhead_map tile`, `eg_where after`,
+  `eg_dilation 1`, `rope_style adjacent`, `ssm_a a_log`). The toy reference model follows it.
+- 60 (kept): `qe ppl` reports the best logit scale (a lost factor near the output shows as a best
+  scale far from 1), NLL by position bucket (state or rope bugs grow with position), `--nll-out`,
+  and `--chunk C`, which scores like a llama.cpp perplexity run for a direct comparison.
+- 61 (kept): new map options for the search: `dn_beta 2sigmoid`, `dn_qscale off`, `dn_l2 off`
+  (CPU only), `gr_reduce sum`, `out_reduce sum`, `hc_down_div 1`, and `debug_drop` (leave whole
+  layers out). `variant_search.py --drop-n` scans each layer: a layer whose removal lowers the
+  error is the next suspect.
+- 62 (kept): `tools/find_reference.sh` looks for a local llama.cpp build. If found, the round
+  compares its perplexity and greedy ids with ours (black box only, no code read or used).
+- 63 (kept): the gated-residual read and write run on the device (four new kernels: per-stream
+  norm, gates, mix, write). The streams stay in GPU memory; only the n-gram memory at layer 1 goes
+  through the CPU. Toy model, shim device: same logits as the CPU path (rel err 1.8e-6 against the
+  reference), syncs per token 13 to 6. Estimate for the real model: about 121 to about 42 syncs
+  per token, and no host Q8_0 work for the 80 sublayer reads. Speed gain unmeasured.
+  `--host-gr` turns it off. The toy model's rank went from 8 to 32 so the GEMV path is tested.
+- 64 (failure, fixed): the first device version gave wrong logits on the toy model, because the
+  GEMV kernels need input lengths in whole 32-value blocks and the toy rank was 8. The engine now
+  checks this and keeps the CPU path when it fails.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

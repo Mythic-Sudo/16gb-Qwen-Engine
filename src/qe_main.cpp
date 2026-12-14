@@ -38,7 +38,7 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--spec 4]   (device forward pass)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
 }
@@ -443,6 +443,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.gemv_sg = std::atoi(arg_after(argc, argv, "--gemv-sg", use_shim ? "1" : "4").c_str());
         go.prefill_chunk = std::atoi(arg_after(argc, argv, "--prefill-chunk", "1024").c_str());
         go.seq_kernels = !has_flag(argc, argv, "--no-seq-kernels");
+        go.dev_gr = !has_flag(argc, argv, "--host-gr");
         go.tile_gemm = !has_flag(argc, argv, "--no-tile-gemm");
         auto* g = new GpuModel();
         model.reset(g);
@@ -631,26 +632,76 @@ static int cmd_ppl(int argc, char** argv) {
     }
     const int n = std::min<int>((int)ids.size(), std::atoi(arg_after(argc, argv, "-n", "128").c_str()));
     if (n < 2) { std::fprintf(stderr, "qe ppl: need at least 2 tokens\n"); return 1; }
+    // --chunk C: score like a chunked perplexity tool (fresh state per chunk of C tokens, only the
+    // second half of each chunk counted), so the number compares with a reference engine's.
+    const int chunk = std::atoi(arg_after(argc, argv, "--chunk", "0").c_str());
+    const std::string nll_out = arg_after(argc, argv, "--nll-out", "");
+    // logits scaled by s before the softmax: if a scale other than 1 fits much better, something
+    // near the output multiplies the hidden state by a wrong constant (diagnostic only)
+    static const double scales[] = {0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0};
+    const int NS = (int)(sizeof scales / sizeof scales[0]);
+    std::vector<double> snll(NS, 0.0);
+    std::vector<double> per;   // per scored token
+    std::vector<int> perpos;   // its position in the sequence (or chunk)
     const double t0 = now_sec();
-    M.prefill({ids[0]});
-    double nll = 0;
     int top1 = 0;
-    for (int i = 1; i < n; ++i) {
-        const std::vector<float>& lg = M.logits();
+    auto score = [&](const std::vector<float>& lg, int target, int pos) {
         float mx = -INFINITY;
         int am = 0;
         for (size_t v = 0; v < lg.size(); ++v)
             if (lg[v] > mx) { mx = lg[v]; am = (int)v; }
-        double se = 0;
-        for (float x : lg) se += std::exp((double)x - mx);
-        const double l = std::log(se) + mx - lg[ids[i]];
-        nll += std::isfinite(l) ? l : 50.0;
-        top1 += am == ids[i];
-        if (i + 1 < n) M.feed(ids[i]);
+        for (int si = 0; si < NS; ++si) {
+            const double sc = scales[si];
+            double se = 0;
+            for (float x : lg) se += std::exp(sc * ((double)x - mx));
+            const double l = std::log(se) + sc * ((double)mx - lg[target]);
+            snll[si] += std::isfinite(l) ? l : 50.0;
+            if (sc == 1.0) { per.push_back(std::isfinite(l) ? l : 50.0); perpos.push_back(pos); }
+        }
+        top1 += am == target;
+    };
+    if (chunk >= 4) {
+        for (int c0 = 0; c0 + chunk <= n; c0 += chunk) {
+            M.prefill({ids[c0]});  // a new first token: prefill starts from a fresh state
+            for (int j = 1; j < chunk; ++j) {
+                if (j > chunk / 2) score(M.logits(), ids[c0 + j], j - 1);
+                if (j + 1 < chunk) M.feed(ids[c0 + j]);
+            }
+        }
+        if (per.empty()) { std::fprintf(stderr, "qe ppl: --chunk %d needs at least %d tokens\n", chunk, chunk); return 1; }
+    } else {
+        M.prefill({ids[0]});
+        for (int i = 1; i < n; ++i) {
+            score(M.logits(), ids[i], i - 1);
+            if (i + 1 < n) M.feed(ids[i]);
+        }
     }
-    const double mean = nll / (n - 1);
-    std::printf("{\"tokens\":%d,\"mean_nll\":%.5f,\"ppl\":%.4f,\"top1\":%.4f,\"seconds\":%.2f}\n", n, mean,
-                std::exp(std::min(mean, 50.0)), (double)top1 / (n - 1), now_sec() - t0);
+    const int cnt = (int)per.size();
+    const double mean = snll[3] / cnt;
+    int best = 3;
+    for (int si = 0; si < NS; ++si) if (snll[si] < snll[best]) best = si;
+    // mean NLL by position bucket: a curve that rises with position points at state or rope errors
+    static const int edges[] = {0, 16, 32, 64, 128, 256, 512, 1 << 30};
+    std::string buckets;
+    for (int e = 0; e + 1 < (int)(sizeof edges / sizeof edges[0]); ++e) {
+        double sum = 0;
+        int k = 0;
+        for (int i = 0; i < cnt; ++i) if (perpos[i] >= edges[e] && perpos[i] < edges[e + 1]) { sum += per[i]; ++k; }
+        if (!k) continue;
+        char b[96];
+        std::snprintf(b, sizeof b, "%s\"%d-%d\":%.4f", buckets.empty() ? "" : ",", edges[e], std::min(edges[e + 1], n) - 1, sum / k);
+        buckets += b;
+    }
+    if (!nll_out.empty()) {
+        if (FILE* f = std::fopen(nll_out.c_str(), "w")) {
+            for (int i = 0; i < cnt; ++i) std::fprintf(f, "%d %.5f\n", perpos[i], per[i]);
+            std::fclose(f);
+        }
+    }
+    std::printf("{\"tokens\":%d,\"scored\":%d,\"mean_nll\":%.5f,\"ppl\":%.4f,\"top1\":%.4f,\"best_logit_scale\":%.2f,"
+                "\"nll_at_best_scale\":%.5f,\"by_position\":{%s},\"chunk\":%d,\"seconds\":%.2f}\n",
+                n, cnt, mean, std::exp(std::min(mean, 50.0)), (double)top1 / cnt, scales[best], snll[best] / cnt,
+                buckets.c_str(), chunk, now_sec() - t0);
     return 0;
 }
 

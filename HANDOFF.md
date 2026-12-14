@@ -1,11 +1,12 @@
 # HANDOFF
 
-State after round 8 (2026-12-14, iterations 0 to 57). Round 8 is packaged and waits for a run on
-the Mac (`./run_round8.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 7). Round 7 showed
-Metal and the CPU engine agree, but the reading of the real model gave near-random predictions.
-Round 8 fixes three formulas found in public framework docs (delta-net sigmoid output gate,
-n-gram signed-sqrt gate, n-gram eos reset). Whether that is enough is unmeasured. Work pauses
-after each round on the user's request (credit limits). Read this first when picking the work up.
+State after round 9 (2026-12-14, iterations 0 to 64). Round 9 is packaged and waits for a run on
+the Mac (`./run_round9.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 8). Round 8 on the
+Mac reached NLL 2.56 (random: 12.42) with the best variant reading, now the default, but
+generation still loops, so one part is still read wrongly. Round 9 adds sharper checks (logit
+scale, error by position, per-layer drop scan, more variants, a llama.cpp reference if the Mac
+has one) and moves the gated-residual math to the GPU (decode speed). Read this first when
+picking the work up.
 
 ## Where things are
 
@@ -52,6 +53,19 @@ after each round on the user's request (credit limits). Read this first when pic
 3. Token embedding rows by pread instead of mmap (smaller RSS).
 4. Shim adapter for the fast IQ4_XS GEMV, so the toy tests cover it (Metal covers it in `qe-gpu test`).
 5. Repack tool: one read per expert (simulated +2.5%).
+
+## Round 9 (`./run_round9.sh model-00001-of-00002.gguf`)
+
+Reading the results, in order:
+- `reference` lines in summary.txt: if llama.cpp was found, its perplexity on the same text and
+  the greedy id match. A reference NLL far below ours confirms a wrong part remains.
+- `best_logit_scale`: far from 1 means a scale is lost near the output (output mixer, norms).
+- `by_position`: error that grows with position points at state (delta-net) or rope.
+- `drops`: layers whose removal lowers the error; look at that layer kind's math first.
+- Variant search: any new option kept (delta-net beta/q-scale/l2, mixer reduce, down scale).
+- Speed: decode_0 against decode_0_hostgr shows what the device gated residual gained, and the
+  two must give the same ids. Next speed steps: the MoE routing sync per layer, then batched
+  prefill with the gated residual and n-gram memory (prefill still runs token by token).
 
 ## Round 8 (`./run_round8.sh model-00001-of-00002.gguf`)
 

@@ -14,7 +14,8 @@ and an ablation table (each kind of sublayer left out) for the best reading.
 
 Usage: python3 tools/variant_search.py MODEL.gguf --out DIR [--qe build/qe] [-n 64]
                                        [--depths 0,1,2,4,8,16,all] [--timeout 900] [--passes 1]
-                                       [--min-gain 0.01]
+                                       [--min-gain 0.01] [--text FILE] [--profile 32,36,all]
+                                       [--drop-n 128 [--layers 40]]
                                        [-- extra qe flags]
 
 --min-gain: keep a value only when it lowers the mean NLL by more than this (round 8 uses 0.05
@@ -38,27 +39,30 @@ TEXT = (
     "about building a new library next to the park."
 )
 
-# option, alternatives to the default (the default is whatever tensor_map.def says)
+# option, alternatives to the default (the default is whatever tensor_map.def says).
+# Round 9: the defaults are round 8's best reading; settled options are left out, the doubtful
+# ones are tried again on a longer text, and new delta-net and output-mixer variants are added.
 OPTIONS = [
-    ("hc_split", ["write_first"]),
-    ("hc_norm_plus_one", ["yes", "no"]),
-    ("hc_init", ["first"]),
-    ("norm_plus_one", ["yes", "no"]),
-    ("q_gate", ["per_head", "split", "no"]),
-    ("eg_where", ["after"]),
+    ("vhead_map", ["interleave"]),
+    ("rope_style", ["neox"]),
+    ("ssm_a", ["a"]),
+    ("eg_where", ["before"]),
+    ("eg_dilation", ["ngram"]),
+    ("router", ["sigmoid_norm", "softmax"]),
+    ("dn_beta", ["2sigmoid"]),
+    ("dn_qscale", ["off"]),
+    ("dn_l2", ["off"]),
+    ("out_reduce", ["sum"]),
+    ("gr_reduce", ["sum"]),
+    ("hc_down_div", ["1"]),
+    ("q_gate", ["split"]),
+    ("ba_layout", ["grouped"]),
     ("eg_hash", ["xor_old_first", "add_cur_first"]),
     ("eg_pad", ["skip"]),
-    ("eg_dilation", ["1"]),
-    ("ple_mode", ["off"]),
-    ("qkv_layout", ["grouped"]),
-    ("ba_layout", ["grouped"]),
-    ("vhead_map", ["tile"]),
-    ("rope_style", ["adjacent"]),
-    ("ssm_a", ["a", "a_log"]),
-    ("router", ["softmax", "sigmoid_norm"]),
-    ("dn_gate", ["silu"]),
     ("eg_gate", ["sigmoid"]),
     ("eg_eos", ["off"]),
+    ("hc_init", ["first"]),
+    ("dn_gate", ["silu"]),
 ]
 
 
@@ -77,21 +81,26 @@ def main():
     n, timeout, passes = arg("-n", "64"), int(arg("--timeout", "900")), int(arg("--passes", "1"))
     min_gain = float(arg("--min-gain", "0.01"))
     depths = [None if x == "all" else int(x) for x in arg("--depths", "0,1,2,4,8,16,all").split(",")]
+    prof_depths = [None if x == "all" else int(x) for x in arg("--profile", "0,1,2,3,4,6,8,12,16,24,32,all").split(",") if x]
+    drop_n = arg("--drop-n", "")  # tokens for the per-layer drop scan ("" = no scan)
     os.makedirs(out, exist_ok=True)
     text_path = os.path.join(out, "ppl_text.txt")
-    open(text_path, "w").write(TEXT)
+    src_text = arg("--text", "")
+    open(text_path, "w").write(open(src_text).read() if src_text else TEXT)
     runs = []
 
-    def score(opts, depth=None, skip=None, tag=""):
+    def score(opts, depth=None, skip=None, tag="", ntok=None, drop=None):
         mp = os.path.join(out, "try.map")
         full = dict(opts)
         if depth is not None:
             full["debug_layers"] = str(depth)
         if skip:
             full["debug_skip"] = skip
+        if drop is not None:
+            full["debug_drop"] = str(drop)
         open(mp, "w").write("".join("opt %s %s\n" % kv for kv in sorted(full.items())))
         opts = full
-        cmd = [qe, "ppl", model, "--file", text_path, "-n", n, "--map", mp] + extra
+        cmd = [qe, "ppl", model, "--file", text_path, "-n", ntok or n, "--map", mp] + extra
         t0 = time.time()
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
@@ -109,8 +118,8 @@ def main():
             return None
         rec.update(json.loads(line))
         runs.append(rec)
-        print("  %-60s nll %.4f  ppl %10.2f  top1 %.3f  (%.0f s)" % (fmt(opts), rec["mean_nll"], rec["ppl"], rec["top1"],
-                                                                   rec["seconds"]), flush=True)
+        print("  %-60s nll %.4f  ppl %10.2f  top1 %.3f  best logit scale %s  (%.0f s)" % (
+            fmt(opts), rec["mean_nll"], rec["ppl"], rec["top1"], rec.get("best_logit_scale", "-"), rec["seconds"]), flush=True)
         json.dump({"model": model, "runs": runs}, open(os.path.join(out, "variant_search.json"), "w"), indent=1)
         return rec["mean_nll"]
 
@@ -138,17 +147,29 @@ def main():
         best_nll = cur
     print("variant search: profile by depth and ablations with the best reading", flush=True)
     profile = {}
-    for depth in [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, None]:
+    for depth in prof_depths:
         profile["all" if depth is None else str(depth)] = score(best, depth, tag="profile")
     ablation = {}
     for sk in ("attn", "delta", "ffn", "engram"):
         ablation[sk] = score(best, None, sk, tag="ablation")
+    drops = {}
+    if drop_n:
+        # each layer left out alone: a layer whose removal lowers the error is computed wrongly
+        print("variant search: each layer left out alone (%s tokens)" % drop_n, flush=True)
+        base = score(best, None, tag="drop_base", ntok=drop_n)
+        drops["none"] = base
+        for il in range(int(arg("--layers", "40"))):
+            drops[str(il)] = score(best, None, tag="drop", ntok=drop_n, drop=il)
+        bad = [k for k, v in drops.items() if k != "none" and v is not None and base is not None and v < base - 0.02]
+        print("layers whose removal lowers the error: %s" % (", ".join(bad) or "none"), flush=True)
     open(os.path.join(out, "best.map"), "w").write(
         "# picked by tools/variant_search.py (mean nll %.4f)\n" % best_nll + "".join("opt %s %s\n" % kv for kv in sorted(best.items())))
-    json.dump({"model": model, "runs": runs, "best": best, "best_mean_nll": best_nll, "profile": profile, "ablation": ablation},
+    json.dump({"model": model, "runs": runs, "best": best, "best_mean_nll": best_nll, "profile": profile, "ablation": ablation, "drops": drops},
               open(os.path.join(out, "variant_search.json"), "w"), indent=1)
     print("profile (mean nll by layers run): " + ", ".join("%s: %s" % (k, "-" if v is None else "%.3f" % v) for k, v in profile.items()))
     print("ablation (mean nll with that sublayer kind left out): " + ", ".join("%s: %s" % (k, "-" if v is None else "%.3f" % v) for k, v in ablation.items()))
+    if drops:
+        print("layer dropped (mean nll): " + ", ".join("%s: %s" % (k, "-" if v is None else "%.3f" % v) for k, v in drops.items()))
     print("variant search: best %s, mean nll %.4f (ppl %.2f)" % (fmt(best) or "defaults", best_nll,
           2.718281828 ** min(best_nll, 50)), flush=True)
     return 0
