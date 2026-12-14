@@ -46,7 +46,9 @@ table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 mi
 About 1.5 to 2 hours. Send back `results/round9_<host>_<time>.tar.gz`. Optional: `SKIP_SEARCH=1`,
 `SKIP_DROP=1` (per-layer scan), `SKIP_REF=1` (no llama.cpp comparison), `REF_BIN_DIR=...`
 (folder with llama-server and llama-perplexity, if the script does not find them).
-New flags: `--host-gr` (gated-residual math on the CPU, the round 8 path). `qe ppl` takes
+New flags: `--host-gr` (gated-residual math on the CPU, the round 8 path), `--commit-every N`
+(hand queued GPU work over every N launches; 0, the default, waits for each sync) and
+`--profile-kernels` (device time by kernel during decode; slow). `qe ppl` takes
 `--nll-out file` and `--chunk C`. New map options: `opt dn_beta 2sigmoid`, `opt dn_qscale off`,
 `opt dn_l2 off`, `opt gr_reduce sum`, `opt out_reduce sum`, `opt hc_down_div 1` and
 `opt debug_drop 3,7` (the first three and debug_drop run on the CPU engine only).

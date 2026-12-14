@@ -80,16 +80,46 @@ public:
         if (l.by_threads) [enc_ dispatchThreads:grid threadsPerThreadgroup:tg];
         else [enc_ dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         ++queued_;
+        ++launches_total;
+        if (!per_kernel && commit_every > 0 && queued_ >= commit_every) {
+            // command buffers of one queue run in order, and buffers are hazard-tracked, so a
+            // later buffer sees this one's writes
+            @autoreleasepool {
+                [enc_ endEncoding];
+                [cb_ commit];
+                sent_.push_back(cb_);
+            }
+            cb_ = nil;
+            enc_ = nil;
+            queued_ = 0;
+        }
+        if (per_kernel) {
+            const double g0 = gpu_s;
+            flush();
+            auto& e = kernel_s[l.fn];
+            e.first += gpu_s - g0;
+            e.second += 1;
+        }
     }
 
     void flush() override {
-        if (!cb_) return;
+        if (!cb_ && sent_.empty()) return;
         @autoreleasepool {
-            [enc_ endEncoding];
-            [cb_ commit];
-            [cb_ waitUntilCompleted];
-            if (cb_.status == MTLCommandBufferStatusError)
-                QE_CHECK(false, "Metal command buffer failed: %s", cb_.error.localizedDescription.UTF8String);
+            const double t0 = now_sec();
+            if (cb_) {
+                [enc_ endEncoding];
+                [cb_ commit];
+                sent_.push_back(cb_);
+            }
+            for (id<MTLCommandBuffer> b : sent_) [b waitUntilCompleted];
+            wait_s += now_sec() - t0;
+            for (id<MTLCommandBuffer> b : sent_) {
+                if (b.status == MTLCommandBufferStatusError)
+                    QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
+                const double g = b.GPUEndTime - b.GPUStartTime;
+                if (g > 0) gpu_s += g;
+            }
+            sent_.clear();
         }
         cb_ = nil;
         enc_ = nil;
@@ -103,6 +133,7 @@ private:
     std::vector<std::pair<void*, size_t>> maps_;
     id<MTLCommandBuffer> cb_ = nil;
     id<MTLComputeCommandEncoder> enc_ = nil;
+    std::vector<id<MTLCommandBuffer>> sent_;  // committed early, not yet waited for
     int queued_ = 0;
 };
 

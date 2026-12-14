@@ -98,6 +98,9 @@ library. Python is used for tooling and tests only.
   practice; the search tool is this repo's own.
 - Leave-one-layer-out scan, best logit scale and error by position as bug locators: general
   model-debugging practice; the code is this repo's own.
+- Splitting one step's GPU work into several command buffers committed early, so the GPU starts
+  while the host encodes: general Metal practice from Apple's Metal documentation. Own code.
+- Timing each command buffer with GPUStartTime and GPUEndTime: Apple's Metal API documentation.
 - Scoring the second half of fixed-size chunks (`qe ppl --chunk`): the scoring rule llama.cpp's
   perplexity tool describes in its documentation, used so the numbers compare. Own code.
 

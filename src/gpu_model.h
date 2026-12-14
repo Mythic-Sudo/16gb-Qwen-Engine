@@ -29,6 +29,7 @@ public:
     bool fake_past(int n, int32_t tok) override;
     double extra_workspace_bytes() const override;
     uint64_t syncs = 0;  // device round trips (flushes) so far
+    double io_s = 0;     // host time blocked in the expert cache waiting for expert loads
 
 protected:
     void forward(int32_t tok, int pos, bool want_logits) override;

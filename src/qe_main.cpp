@@ -38,7 +38,7 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every N] [--profile-kernels] [--spec 4]   (device forward pass)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
 }
@@ -444,6 +444,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.prefill_chunk = std::atoi(arg_after(argc, argv, "--prefill-chunk", "1024").c_str());
         go.seq_kernels = !has_flag(argc, argv, "--no-seq-kernels");
         go.dev_gr = !has_flag(argc, argv, "--host-gr");
+        dev->commit_every = std::atoi(arg_after(argc, argv, "--commit-every", "0").c_str());
         go.tile_gemm = !has_flag(argc, argv, "--no-tile-gemm");
         auto* g = new GpuModel();
         model.reset(g);
@@ -506,10 +507,24 @@ static int cmd_run(int argc, char** argv) {
         return v;
     };
     // one generation: prefill (reusing whatever prefix the state already holds), then greedy decode
+    // where decode time goes (device runs only): GPU execution, host blocked on the device, host
+    // blocked on expert reads, and the rest (host work between device steps)
+    Device* D = dev.get();
+    GpuModel* G = (use_gpu || use_shim) ? (GpuModel*)&M : nullptr;
+    const bool prof_k = has_flag(argc, argv, "--profile-kernels");
+    struct Tm { double gpu = 0, wait = 0, io = 0; uint64_t syncs = 0, launches = 0; } tm_dec;
+    auto tm_now = [&]() {
+        Tm t;
+        if (D) { t.gpu = D->gpu_s; t.wait = D->wait_s; t.launches = D->launches_total; }
+        if (G) { t.io = G->io_s; t.syncs = G->syncs; }
+        return t;
+    };
     auto generate = [&](const std::vector<int32_t>& prompt, std::vector<int32_t>& out, PrefillStats& ps, double& tp, double& td) {
         double t0 = now_sec();
         ps = M.prefill(prompt);
         double t1 = now_sec();
+        if (D && prof_k) { D->per_kernel = true; D->kernel_s.clear(); }
+        const Tm a = tm_now();
         SampleParams sp;
         out.clear();
         for (int i = 0; i < n; ++i) {
@@ -522,6 +537,10 @@ static int cmd_run(int argc, char** argv) {
         }
         tp = t1 - t0;
         td = now_sec() - t1;
+        if (D) D->per_kernel = false;
+        const Tm b = tm_now();
+        tm_dec.gpu = b.gpu - a.gpu; tm_dec.wait = b.wait - a.wait; tm_dec.io = b.io - a.io;
+        tm_dec.syncs = b.syncs - a.syncs; tm_dec.launches = b.launches - a.launches;
     };
     std::vector<int32_t> out;
     PrefillStats ps;
@@ -537,6 +556,33 @@ static int cmd_run(int argc, char** argv) {
     std::fprintf(stderr, "prefill %d tok (reused %d) in %.2fs (%.1f t/s), decode %zu tok (%.2f t/s), expert hits %llu misses %llu\n",
                  ps.prompt_tokens - ps.reused_tokens, ps.reused_tokens, tpf, pf, out.size(), dc, (unsigned long long)M.stats.expert_hits,
                  (unsigned long long)M.stats.expert_misses);
+    const double ntok = std::max<double>(1, (double)out.size() - 1);
+    double dms_tok = 0, gms_tok = 0, wms_tok = 0, ioms_tok = 0, hms_tok = 0, launch_tok = 0, sync_tok = 0;
+    if (D && out.size() > 1) {
+        dms_tok = tdc * 1e3 / ntok;
+        gms_tok = tm_dec.gpu * 1e3 / ntok;
+        wms_tok = tm_dec.wait * 1e3 / ntok;
+        ioms_tok = tm_dec.io * 1e3 / ntok;
+        hms_tok = dms_tok - wms_tok - ioms_tok;
+        launch_tok = tm_dec.launches / ntok;
+        sync_tok = tm_dec.syncs / ntok;
+        std::fprintf(stderr,
+                     "decode time per token: %.2f ms = blocked on device %.2f (device busy %.2f, so %.2f is round-trip gaps) + "
+                     "blocked on expert reads %.2f + other host work %.2f; %.1f kernel launches, %.1f syncs per token%s\n",
+                     dms_tok, wms_tok, gms_tok, wms_tok - gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok,
+                     prof_k ? " (profile mode: one command buffer per kernel, so the totals are slower than normal)" : "");
+        if (prof_k && !D->kernel_s.empty()) {
+            std::vector<std::pair<double, std::string>> ks;
+            double tot = 0;
+            for (auto& kv : D->kernel_s) { ks.push_back({kv.second.first, kv.first}); tot += kv.second.first; }
+            std::sort(ks.rbegin(), ks.rend());
+            std::fprintf(stderr, "device time by kernel during decode (ms per token, share, launches per token):\n");
+            for (auto& k : ks)
+                std::fprintf(stderr, "  %-28s %8.3f  %5.1f%%  %7.1f\n", k.second.c_str(), k.first * 1e3 / ntok, 100 * k.first / std::max(1e-12, tot),
+                             D->kernel_s[k.second].second / ntok);
+            std::fprintf(stderr, "  %-28s %8.3f\n", "total", tot * 1e3 / ntok);
+        }
+    }
     if (M.stats.spec_passes)
         std::fprintf(stderr, "speculative: %llu verify passes, %llu of %llu drafts accepted, %llu re-runs\n",
                      (unsigned long long)M.stats.spec_passes, (unsigned long long)M.stats.spec_accepted,
@@ -581,12 +627,14 @@ static int cmd_run(int argc, char** argv) {
             std::fprintf(jf, "],\"prefill_tps\":%.3f,\"decode_tps\":%.3f,\"pred_recall_k\":%.4f,\"pred_recall_k4\":%.4f,"
                              "\"moe_layers\":%d,\"n_expert\":%d,\"topk\":%d,\"peak_rss_gb\":%.3f,\"backend\":\"%s\",\"syncs_per_token\":%.2f,"
                              "\"fake_past\":%d,\"prefill_tokens_run\":%d,\"prefill_seconds\":%.4f,\"decode_seconds\":%.4f,"
-                             "\"spec_k\":%d,\"spec_passes\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,\"spec_reruns\":%llu}\n",
+                             "\"spec_k\":%d,\"spec_passes\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,\"spec_reruns\":%llu,"
+                             "\"decode_ms_per_token\":%.3f,\"device_wait_ms_per_token\":%.3f,\"device_busy_ms_per_token\":%.3f,"
+                             "\"expert_io_ms_per_token\":%.3f,\"host_ms_per_token\":%.3f,\"launches_per_token\":%.1f,\"decode_syncs_per_token\":%.2f}\n",
                          pf, dc, rec_k, rec_k4, moe_layers, M.arch().n_expert, M.arch().n_expert_used, rss_gb, M.name().c_str(),
                          use_gpu || use_shim ? (double)((GpuModel&)M).syncs / std::max<uint64_t>(1, M.stats.tokens) : 0.0,
                          fake, ps.prompt_tokens - ps.reused_tokens, tpf, tdc, o.spec_k, (unsigned long long)M.stats.spec_passes,
                          (unsigned long long)M.stats.spec_drafted, (unsigned long long)M.stats.spec_accepted,
-                         (unsigned long long)M.stats.spec_reruns);
+                         (unsigned long long)M.stats.spec_reruns, dms_tok, wms_tok, gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok);
             std::fclose(jf);
         }
     }

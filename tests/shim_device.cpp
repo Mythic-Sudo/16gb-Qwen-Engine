@@ -260,8 +260,15 @@ public:
     void launch(const Launch& l) override {
         auto it = table().find(l.fn);
         QE_CHECK(it != table().end(), "shim device: no adapter for kernel %s", l.fn.c_str());
+        const double t0 = per_kernel ? now_sec() : 0;
         it->second(l);  // runs immediately: in-order execution is all a queue guarantees
         ++launches;
+        ++launches_total;
+        if (per_kernel) {
+            auto& e = kernel_s[l.fn];
+            e.first += now_sec() - t0;
+            e.second += 1;
+        }
     }
     void flush() override {}
     bool has_kernel(const std::string& k) const override { return table().count(k) != 0; }

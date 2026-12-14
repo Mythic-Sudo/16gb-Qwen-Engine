@@ -867,13 +867,23 @@ void GpuModel::ffn_layer(int il) {
         }
         // slot offsets of the chosen experts: gate (or gate_up), up, down
         uint64_t* eo = eoffs_.as<uint64_t>() + (size_t)il * 3 * topk;
+        // all misses of this layer are queued before waiting on any, so the I/O threads read them
+        // in parallel (one acquire() per expert waited for each read in turn)
+        std::vector<const uint8_t*> slots;
+        if (ecache_) {
+            for (int j = 0; j < topk; ++j) QE_CHECK(ids[j] >= 0 && ids[j] < E, "router returned expert %d", ids[j]);
+            uint64_t hits = 0;
+            const double t0 = now_sec();
+            slots = ecache_->acquire_many(il, std::vector<int>(ids, ids + topk), &hits);
+            io_s += now_sec() - t0;
+            stats.expert_hits += hits;
+            stats.expert_misses += (uint64_t)topk - hits;
+        }
         for (int j = 0; j < topk; ++j) {
             const int e = ids[j];
             QE_CHECK(e >= 0 && e < E, "router returned expert %d", e);
             if (ecache_) {
-                bool hit = false;
-                const uint8_t* s = ecache_->acquire(il, e, &hit);
-                (hit ? stats.expert_hits : stats.expert_misses)++;
+                const uint8_t* s = slots[(size_t)j];
                 held_.push_back({il, e});
                 const auto& po = ecache_->part_offsets(il);
                 const uint64_t base = (uint64_t)(s - ecache_mem_);
@@ -1288,7 +1298,9 @@ void GpuModel::moe_batch(int il, int nt) {
             std::vector<const uint8_t*> slots;
             if (ecache_) {
                 uint64_t hits = 0;
+                const double t0 = now_sec();
                 slots = ecache_->acquire_many(il, es, &hits);
+                io_s += now_sec() - t0;
                 stats.expert_hits += hits;
                 stats.expert_misses += G - hits;
                 for (int e : es) held_.push_back({il, e});

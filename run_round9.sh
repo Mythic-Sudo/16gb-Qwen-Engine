@@ -175,6 +175,14 @@ limit 1800 "$M/decode_0_hostgr.txt" ./build/qe run "$MODEL" -p "The capital of F
 grep prefill "$M/decode_0_hostgr.txt.err" | tee -a "$LOG"
 if cmp -s "$M/decode_0.txt" "$M/decode_0_hostgr.txt"; then echo "device gated residual: same ids as the CPU path" | tee -a "$LOG"
 else echo "device gated residual: ids DIFFER from the CPU path (see decode_0*.txt)" | tee -a "$LOG"; fi
+# early hand-off of queued GPU work (every 48 launches): speed and ids compared with decode_0
+limit 1800 "$M/decode_0_commit48.txt" ./build/qe run "$MODEL" -p "The capital of France is" -n $GEN --spec 0 --map "$GBEST" $G --commit-every 48 --json "$M/decode_0_commit48.json"
+grep prefill "$M/decode_0_commit48.txt.err" | tee -a "$LOG"
+if cmp -s "$M/decode_0.txt" "$M/decode_0_commit48.txt"; then echo "early hand-off: same ids as decode_0" | tee -a "$LOG"
+else echo "early hand-off: ids DIFFER from decode_0 (see decode_0*.txt)" | tee -a "$LOG"; fi
+# device time by kernel (one command buffer per kernel, so this run is slow; only the shares count)
+limit 1800 "$M/decode_profile.txt" ./build/qe run "$MODEL" -p "The capital of France is" -n 16 --spec 0 --map "$GBEST" $G --profile-kernels --json "$M/decode_profile.json"
+grep -A40 "decode time per token" "$M/decode_profile.txt.err" | tee -a "$LOG"
 limit 1800 "$M/decode_2000.txt" ./build/qe run "$MODEL" -p "The capital of France is" -n $GEN --spec 0 --fake-past 2000 --map "$GBEST" $G --json "$M/decode_2000.json"
 grep prefill "$M/decode_2000.txt.err" | tee -a "$LOG"
 cat src/cpu_model.cpp HANDOFF.md NOTES.md 2>/dev/null | head -c 200000 >"$OUT/long_prompt.txt"
@@ -236,13 +244,22 @@ except Exception as e:
 for n in ("gen_short_s0", "gen_story_s0", "gen_chat_s0", "gen_chat_s4", "best_story", "best_chat"):
     try: print("%s: %r" % (n, open(os.path.join(m, n + ".text"), errors="replace").read()[:300]))
     except OSError: print("%s: no result" % n)
-for n in ("decode_0", "decode_0_hostgr", "decode_2000", "prefill_real", "prefill_real_tbt", "prefill_15k"):
+for n in ("decode_0", "decode_0_hostgr", "decode_0_commit48", "decode_2000", "prefill_real", "prefill_real_tbt", "prefill_15k"):
     try:
         d = json.load(open(os.path.join(m, n + ".json")))
         r = rss(os.path.join(m, n + ".txt"))
         print("%-15s prefill %8.2f t/s (%d tokens), decode %6.2f t/s, peak RSS %s, syncs/token %s" % (n, d["prefill_tps"], d["prefill_tokens_run"],
               d["decode_tps"], "%.2f GB" % r if r else "-", d.get("syncs_per_token", "-")))
+        if d.get("decode_ms_per_token"):
+            print("%-15s   per token %.1f ms: waiting on device %.1f (device busy %.1f), expert reads %.1f, host %.1f; %.0f launches, %.1f syncs" % (
+                "", d["decode_ms_per_token"], d["device_wait_ms_per_token"], d["device_busy_ms_per_token"], d["expert_io_ms_per_token"],
+                d["host_ms_per_token"], d["launches_per_token"], d["decode_syncs_per_token"]))
     except Exception: print("%-15s no result" % n)
+try:
+    t = open(os.path.join(m, "decode_profile.txt.err"), errors="replace").read()
+    i = t.find("device time by kernel")
+    print("\n".join(t[i:].splitlines()[:14]) if i >= 0 else "kernel profile: no result")
+except OSError: print("kernel profile: no result")
 PY
 tar -czf "$OUT.tar.gz" -C results "$(basename "$OUT")"
 echo

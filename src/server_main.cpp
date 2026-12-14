@@ -305,6 +305,7 @@ int main(int argc, char** argv) {
     bool stub = false;
     CpuOptions copt;
     GpuOptions gopt;
+    int commit_every = 0;  // --commit-every N: hand queued work to the GPU every N launches (0: at each sync)
 #ifdef __APPLE__
     bool gpu = true;   // Metal by default on the Mac; --cpu selects the CPU reference engine
 #else
@@ -335,10 +336,11 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-chunk") gopt.prefill_chunk = std::atoi(next().c_str());
         else if (a == "--no-seq-kernels") gopt.seq_kernels = false;
         else if (a == "--host-gr") gopt.dev_gr = false;
+        else if (a == "--commit-every") commit_every = std::atoi(next().c_str());
         else if (a == "--no-tile-gemm") gopt.tile_gemm = false;
         else if (a == "--spec") copt.spec_k = std::atoi(next().c_str());
         else if (a == "--no-prefetch") copt.prefetch = false;
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--spec 4] [--no-prefetch]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every N] [--spec 4] [--no-prefetch]\n", a.c_str()); return 1; }
     }
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
     std::unique_ptr<Backend> be;
@@ -350,6 +352,7 @@ int main(int argc, char** argv) {
         if (gpu) {
             dev.reset(make_metal_device(&err));
             if (!dev) { std::fprintf(stderr, "[qe-server] no Metal device: %s\n", err.c_str()); return 1; }
+            dev->commit_every = commit_every;
             auto* m = new GpuModel();
             if (!m->load_gpu(model, copt, gopt, dev.get(), &err)) { std::fprintf(stderr, "[qe-server] %s\n", err.c_str()); delete m; return 1; }
             be.reset(m);

@@ -346,6 +346,19 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   token) moved from the CPU to the device: the table rows are gathered on the CPU when the token or
   chunk starts, the projections run as a GEMV or GEMM at its layer, and only the gate and the short
   convolution stay on the CPU. Same logits on the toy model.
+- 67 (kept): decode now asks the expert cache for all 8 experts of a layer at once, so the misses
+  of one layer are read by the I/O threads in parallel. Before, each miss was waited for before the
+  next was requested (round 8 on the Mac: about 35 misses per token, 2241 misses in 64 tokens). Same
+  ids on the toy model. Gain unmeasured.
+- 68 (kept): decode time is split per token: time blocked on the device (with the device's own busy
+  time from the command buffers), time blocked on expert reads, and the rest (host work while the
+  GPU idles). `--profile-kernels` runs each kernel in its own command buffer and lists device time
+  by kernel. Both go into the JSON and the round summary, so round 9 shows where the 110 ms per
+  token of round 8 goes.
+- 69 (kept, off by default): `--commit-every N` hands queued work to the GPU every N launches
+  without waiting, so the GPU starts while the host still encodes the rest of the step (before,
+  nothing ran on the GPU until each sync). Off by default because it is unmeasured on Metal; the
+  round runs it once with N = 48 and compares ids and speed with the default.
 
 ## Failures and fixes so far
 

@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,17 @@ public:
     virtual void launch(const Launch& l) = 0;               // queued in order
     virtual void flush() = 0;                               // run everything queued, wait
     virtual bool has_kernel(const std::string& k) const = 0;
+    // timing, filled by flush(): GPU execution time of the command buffers and host time spent
+    // blocked waiting for them (Metal; the shim leaves both at 0)
+    double gpu_s = 0, wait_s = 0;
+    uint64_t launches_total = 0;
+    // profile mode: every launch runs in its own command buffer and its GPU time is added to
+    // kernel_s[fn] = {seconds, count}. Slows the run down; only for finding the expensive kernels.
+    bool per_kernel = false;
+    // hand the GPU the queued work every N launches without waiting (0: only at flush), so the GPU
+    // runs while the host still encodes the rest of the step
+    int commit_every = 0;
+    std::map<std::string, std::pair<double, uint64_t>> kernel_s;
 };
 
 // helpers to build argument lists

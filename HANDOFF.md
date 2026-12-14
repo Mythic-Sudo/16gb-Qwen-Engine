@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 9 (2026-12-14, iterations 0 to 64). Round 9 is packaged and waits for a run on
+State after round 9 (2026-12-15, iterations 0 to 69). Round 9 is packaged and waits for a run on
 the Mac (`./run_round9.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 8). Round 8 on the
 Mac reached NLL 2.56 (random: 12.42) with the best variant reading, now the default, but
 generation still loops, so one part is still read wrongly. Round 9 adds sharper checks (logit
@@ -65,8 +65,13 @@ Reading the results, in order:
 - Variant search: any new option kept (delta-net beta/q-scale/l2, mixer reduce, down scale).
 - Speed: decode_0 against decode_0_hostgr shows what the device gated residual gained, and the
   two must give the same ids. prefill_real and prefill_15k show the chunked prompt speed;
-  prefill_real_tbt is the same prompt token by token and should give the same ids. Next speed
-  step: the MoE routing sync per layer (40 per token), then the n-gram gate on the device.
+  prefill_real_tbt is the same prompt token by token and should give the same ids. Each decode
+  line now splits the time per token: waiting on the device (and the device's own busy time),
+  expert reads, and host work. decode_profile lists device time by kernel. decode_0_commit48 tests
+  early hand-off of GPU work; if it gives the same ids and is faster, make it the default. Pick the
+  next speed step from that split: large host time means encoding or syncs (the MoE routing sync,
+  40 per token, is next); large expert reads mean cache policy or prefetch; large device time
+  means the kernels in the profile table.
 
 ## Round 8 (`./run_round8.sh model-00001-of-00002.gguf`)
 
