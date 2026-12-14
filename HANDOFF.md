@@ -1,7 +1,7 @@
 # HANDOFF
 
-State after round 4 (2026-12-13, iterations 0 to 41). Round 4 is packaged and waits for a run on
-the Mac (`./run_round4.sh model.gguf`, supersedes rounds 2 and 3). Work stopped for the night on
+State after round 5 (2026-12-14, iterations 0 to 44). Round 5 is packaged and waits for a run on
+the Mac (`./run_round5.sh model.gguf`, supersedes rounds 2 to 4). Work pauses after each round on
 the user's request (credit limits). Read this first when picking the work up.
 
 ## Where things are
@@ -40,15 +40,23 @@ the user's request (credit limits). Read this first when picking the work up.
 ## What does not exist yet (in priority order)
 
 1. Faster prefill compute. Round 3 added the layer-major structure (`GpuModel::prefill_chunk`,
-   `moe_batch`, `gemm_grp` kernel): experts read once per chunk, next layer's experts loaded
-   during compute. Still missing: simdgroup-matrix GEMM tiles (the GEMM reuses the GEMV loop per
-   token), a chunked delta-rule scan (delta-net runs token by token), and attention with query
-   tiles. Round 3 results say which of these dominates.
+   `moe_batch`); round 5 added chunk kernels (`delta_seq`, `attn_seq`, `dn_scan`) and the tiled
+   GEMM (`gemm_tile`, 8x8 f32 simdgroup matrices). Still missing: attention with query tiles that
+   share key reads, a half-precision tile path, and tile decoders for the IQ2/IQ3/IQ1 formats.
+   `pf5_summary.txt` in the round 5 results says which part to take next.
 2. Fewer syncs per token: keep a slot table on the device and only sync on a miss; encode the
    next layers ahead. Move HC/PLE glue onto the device once the real forms are known.
 3. Token embedding rows by pread instead of mmap (smaller RSS).
 4. Shim adapter for the fast IQ4_XS GEMV, so the toy tests cover it (Metal covers it in `qe-gpu test`).
 5. Repack tool: one read per expert (simulated +2.5%).
+
+## Round 5 (`./run_round5.sh model.gguf`)
+
+Round 4 plus a cold-prefill A/B (`pf5_summary.txt`): new kernels, `--no-tile-gemm`,
+`--no-seq-kernels`, both off. If ids differ between the round 5 and round 4 paths at the first
+generated tokens, compare `--logits` of `--no-tile-gemm` against both to see which part moved.
+If a new kernel fails to compile or crashes on Metal, both flags turn it off while it is fixed.
+The stderr lines "tiled prefill GEMM in use for <format>" name the weight formats that got tiles.
 
 ## Round 4 (`./run_round4.sh model.gguf`)
 

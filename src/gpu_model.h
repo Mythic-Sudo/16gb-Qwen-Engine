@@ -13,6 +13,7 @@ struct GpuOptions {
     bool fast_iq4xs = true;   // use the IQ4_XS-specific GEMV where shapes allow
     int gemv_sg = 4;          // simdgroups per GEMV threadgroup
     int prefill_chunk = 1024; // prompt tokens per layer-major prefill chunk (0: token by token)
+    bool tile_gemm = true;    // tiled simdgroup-matrix GEMM for prompt chunks where the format has one
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
 };
 
@@ -78,7 +79,8 @@ private:
     void prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<int32_t>* am = nullptr, bool want_logits = false);
     void gemm(const W& w, const DBuf& x, uint32_t xs, const DBuf& y, uint64_t yoff, uint32_t ys, int nt);
     void gemm_raw(uint32_t type, const DBuf& wbuf, View offs, View grp, View xi, View yi, int ngroups, uint32_t nrows, uint32_t ncols,
-                  uint64_t row_bytes, uint32_t xs, uint32_t ys, View x, View y);
+                  uint64_t row_bytes, uint32_t xs, uint32_t ys, View x, View y,
+                  int avg_tok = 0, int max_tok = 0);  // tokens per group: average and largest (0: unknown, no tiles)
     void moe_batch(int il, int nt);
     void ffn_layer(int il);
     std::string gemv_name(uint32_t type, uint32_t ncols) const;
@@ -106,7 +108,9 @@ private:
     DBuf PX_, PA_, PB_, PT_, PQ_, PK_, PV_, PO_, PCS_, PPROJ_, PZ_, PBA_, PO2_, PRL_, PIDS_, PWTS_, PSG_;
     DBuf PHG_, PHU_, PHS_, PYS_, IDN_, GD_, XT_, XP_, GRP_, GOFF_;
     DBuf PDX_, PPO_, PPML_;  // chunk kernels: delta-net conv rows, attention partials
-    int seq_chunk_ = 256;    // keys per threadgroup in the chunk attention kernel
+    int seq_chunk_ = 256;
+    std::vector<std::string> tile_types_said_;
+    bool tile_ok_ = false;   // this chunk may use gemm_tile (off in verify passes, which must match decode bit for bit)    // keys per threadgroup in the chunk attention kernel
     DBuf PLG_;           // logits rows of a verify pass (speculative decoding)
     int plg_rows_ = 0;  // experts pinned until the device has used them
 };

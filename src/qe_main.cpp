@@ -36,7 +36,7 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--spec 4]   (device forward pass)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
 }
@@ -441,6 +441,7 @@ static int cmd_run(int argc, char** argv) {
         go.gemv_sg = std::atoi(arg_after(argc, argv, "--gemv-sg", use_shim ? "1" : "4").c_str());
         go.prefill_chunk = std::atoi(arg_after(argc, argv, "--prefill-chunk", "1024").c_str());
         go.seq_kernels = !has_flag(argc, argv, "--no-seq-kernels");
+        go.tile_gemm = !has_flag(argc, argv, "--no-tile-gemm");
         auto* g = new GpuModel();
         model.reset(g);
         if (!g->load_gpu(argv[2], o, go, dev.get(), &err)) { std::fprintf(stderr, "qe: %s\n", err.c_str()); return 1; }

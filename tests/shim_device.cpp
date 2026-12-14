@@ -77,6 +77,19 @@ static std::map<std::string, Fn>& table() {
     GEMM(IQ2_XST, "iq2_xs") GEMM(IQ2_ST, "iq2_s") GEMM(IQ3_XXST, "iq3_xxs") GEMM(IQ3_ST, "iq3_s")
     GEMM(IQ4_XST, "iq4_xs") GEMM(IQ1_ST, "iq1_s") GEMM(IQ1_MT, "iq1_m")
 #undef GEMM
+#define GEMMT(T, name)                                                                                             \
+    t["gemmt_" name] = [](const Launch& l) {                                                                       \
+        const uint ng = l.grid[0] * l.grid[1] * l.grid[2];                                                         \
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));                                                    \
+        run(l, [&](uint3 g, uint tid, uint, uint sg, uint3) {                                                      \
+            float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];            \
+            gemm_tile<T>(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GemvArgs>(l, 3), P<ulong>(l, 4),      \
+                         P<uint2>(l, 5), P<uint>(l, 6), P<uint>(l, 7), g, tid, sg, tgm);                           \
+        });                                                                                                        \
+    };
+    GEMMT(DQ_F32, "f32") GEMMT(DQ_F16, "f16") GEMMT(DQ_BF16, "bf16") GEMMT(DQ_Q4_0, "q4_0") GEMMT(DQ_Q8_0, "q8_0")
+    GEMMT(DQ_IQ4_NL, "iq4_nl") GEMMT(DQ_Q4_K, "q4_k") GEMMT(DQ_Q5_K, "q5_k") GEMMT(DQ_Q6_K, "q6_k") GEMMT(DQ_IQ4_XS, "iq4_xs")
+#undef GEMMT
     t["swiglu"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) { swiglu(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), g.x); }, true);
     };

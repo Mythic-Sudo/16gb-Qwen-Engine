@@ -138,6 +138,48 @@ Failures this round:
 - A variable named `nv` shadowed the delta-net head count in the new logits code; the compiler
   caught the type clash, and a second use was fixed by reading the code.
 
+## Round 5 (prompt kernels per chunk, still no Mac numbers)
+
+Iterations 42 to 44. Goal: the per-token pieces of the layer-major prefill. In round 4 a 1024-token
+chunk still issued about five delta-net launches per token per delta-net layer, seven attention
+launches per token per attention layer, and one router, one expert-mix and one shared-gate launch
+per token per MoE layer: about 1.3 million launches for a 15k prompt on this model (count from the
+code, not measured). Each launch costs encoder time on the Mac; the Mac run says how much.
+
+- 42 (kept): chunk kernels. `dn_scan` runs the gated delta rule over a whole chunk with each
+  32-column slice of the state in threadgroup memory (state crosses device memory twice per chunk
+  instead of twice per token); `dn_conv_seq`, `dn_qk_norm_seq`, `dn_unpack_seq` batch the rest of
+  the delta-net; attention gets batched q/k norms, `rope_seq`, `kv_store_q8_seq`, and
+  `attn_seq_partial` / `attn_seq_combine` (all query tokens of the chunk in one launch, 256 keys
+  per threadgroup, token batches sized to a 32 MB partial buffer); `router_topk_seq`,
+  `moe_combine_seq` and `add_sig_seq` do the MoE glue once per chunk. Launches per chunk drop to a
+  few dozen per layer. On the toy models through the shim the logits are bit-identical to the
+  round 4 path (300-token prompt, chunk 128, two attention key chunks, also with the partial
+  buffer forced down to 1 token per batch). `--no-seq-kernels` restores round 4.
+- 43 (kept): tiled prefill GEMM (`gemm_tile`): 32 rows x 32 tokens per threadgroup, each weight
+  sub-block decoded once into threadgroup memory per 32 tokens, products on 8x8 f32 simdgroup
+  matrices. Formats: F32, F16, BF16, Q4_0, Q8_0, IQ4_NL, Q4_K, Q5_K, Q6_K, IQ4_XS (others keep
+  `gemm_grp`). Used when a launch has 8 or more tokens per group on average, so MoE layers use it
+  when experts get enough tokens (about 32 per expert at chunk 1024, top-8 of 256). Verify passes
+  of speculative decoding keep the old kernel so they still match plain decode bit for bit.
+  Toy logits differ from the old path by 8e-6 to 2e-5 relative (summation order), same greedy ids.
+  The shim gained simdgroup-matrix emulation; `test_msl_logic` checks each tile decoder against
+  the format's dot product. `--no-tile-gemm` restores the old GEMM.
+- 44 (kept): `run_round5.sh` adds a cold-prefill A/B on the ~15k prompt: round 5, without tiles,
+  without chunk kernels, and both off (= round 4), with generated ids compared.
+
+Expected effect (estimate, not measured): the tiled GEMM removes most of the repeated weight
+decoding, which was the largest compute cost of prefill; the chunk kernels remove launch overhead
+and the per-token delta-net state traffic (about 1.8 TB over 15k tokens if it came from DRAM).
+Attention still reads the whole KV prefix once per query token (about 1.1 TB over 15k tokens,
+mostly from cache); query tiles that share key reads are the next step if the Mac shows it
+dominating.
+
+Failures this round:
+- None of the new kernels failed their first toy comparison. One design bug was caught by reading:
+  the batched unpack would have read past a row for layout 1 (no gate in the projection); it now
+  skips the gate range there.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

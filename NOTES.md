@@ -75,6 +75,13 @@ library. Python is used for tooling and tests only.
 - Sizing the expert cache from a peak memory budget after fixed costs: the same idea as
   llama.cpp's and MLX's memory planning in spirit; the formula here is this repo's own.
 
+- Tiled GEMM that decodes a weight tile once into threadgroup memory and multiplies it with
+  8x8 simdgroup matrices: Apple's Metal Shading Language specification (simdgroup_matrix) and the
+  general tiled-GEMM practice (for example the CUTLASS documentation). The kernel here is its own.
+- Chunk-wide delta-rule scan with the state kept on chip across tokens: the usual recurrent-scan
+  practice for linear attention (for example the flash-linear-attention project's write-ups).
+  This kernel walks tokens in order with the same per-token math as the decode kernel.
+
 ## Assumptions (to be checked against the round 1 dump)
 
 - The chat template is ChatML with `<think>` blocks and Qwen3-style `<tool_call>` text.

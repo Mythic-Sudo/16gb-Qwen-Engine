@@ -39,6 +39,19 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 5 run (one command, supersedes rounds 3 and 4)
+
+    ./run_round5.sh /path/to/model.gguf
+
+Everything round 4 did, plus a cold prefill of the ~15k-token prompt with the round 5 prompt
+kernels on, with `--no-tile-gemm`, with `--no-seq-kernels`, and with both off (the round 4 path),
+generated ids compared (`pf5_summary.txt`). Packs `results/round5_<host>_<time>.tar.gz`.
+`QUICK=1` for a short run.
+
+Flags (qe run and qe-server): `--no-tile-gemm` uses the per-token GEMM for prompt chunks;
+`--no-seq-kernels` uses per-token delta-net, attention and MoE-glue launches in prompt chunks.
+Both are on by default and only affect prompt processing.
+
 ## Round 4 run (one command, supersedes round 3)
 
     ./run_round4.sh /path/to/model.gguf

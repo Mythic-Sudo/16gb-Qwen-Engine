@@ -274,10 +274,29 @@ void GpuModel::gemv(const W& w, const DBuf& x, uint64_t xoff, const DBuf& y, uin
 
 // y row yi[t] = W x row xi[t] for every row of every group (see gemm_grp in kernels.metal)
 void GpuModel::gemm_raw(uint32_t type, const DBuf& wbuf, View offs, View grp, View xi, View yi, int ngroups, uint32_t nrows,
-                        uint32_t ncols, uint64_t row_bytes, uint32_t xs, uint32_t ys, View x, View y) {
+                        uint32_t ncols, uint64_t row_bytes, uint32_t xs, uint32_t ys, View x, View y, int avg_tok, int max_tok) {
     Launch l;
-    l.fn = "gemm_";
-    for (const char* p = qname(type); *p; ++p) l.fn += (char)std::tolower((unsigned char)*p);
+    std::string tn;
+    for (const char* p = qname(type); *p; ++p) tn += (char)std::tolower((unsigned char)*p);
+    if (tile_ok_ && gopt_.tile_gemm && avg_tok >= 8 && max_tok > 0 && ncols % 32 == 0 && dev_->has_kernel("gemmt_" + tn)) {
+        // one 32 x 32 output tile per threadgroup; grid y covers the largest group (others exit early)
+        GemvArgsH ga{nrows, ncols, row_bytes, 0, xs, ys};
+        l.fn = "gemmt_" + tn;
+        l.args = {B(wbuf), B(*x.b, x.off), B(*y.b, y.off), V(ga), B(*offs.b, offs.off), B(*grp.b, grp.off), B(*xi.b, xi.off),
+                  B(*yi.b, yi.off)};
+        l.grid[0] = (nrows + 31) / 32;
+        l.grid[1] = (uint32_t)(max_tok + 31) / 32;
+        l.grid[2] = (uint32_t)ngroups;
+        l.tg[0] = 128;
+        l.tg_mem = 2 * 32 * 32 * 4;
+        dev_->launch(l);
+        if (std::find(tile_types_said_.begin(), tile_types_said_.end(), tn) == tile_types_said_.end()) {
+            tile_types_said_.push_back(tn);
+            std::fprintf(stderr, "gpu: tiled prefill GEMM in use for %s weights\n", tn.c_str());
+        }
+        return;
+    }
+    l.fn = "gemm_" + tn;
     const uint32_t NR = 4, SG = (uint32_t)std::max(1, gopt_.gemv_sg);
     GemvArgsH ga{nrows, ncols, row_bytes, 0, xs, ys};
     l.args = {B(wbuf), B(*x.b, x.off), B(*y.b, y.off), V(ga), B(*offs.b, offs.off), B(*grp.b, grp.off), B(*xi.b, xi.off),
@@ -290,9 +309,9 @@ void GpuModel::gemm_raw(uint32_t type, const DBuf& wbuf, View offs, View grp, Vi
 
 // dense weight over the first nt rows of x (row stride xs floats) into y (row stride ys floats)
 void GpuModel::gemm(const W& w, const DBuf& x, uint32_t xs, const DBuf& y, uint64_t yoff, uint32_t ys, int nt) {
-    (void)nt;  // the dense group in GD_ holds the row count of the current chunk
+    // the dense group in GD_ holds the row count of the current chunk
     gemm_raw(w.type, arena_, {&offs_tab_, (uint64_t)w.slot * 8}, {&GD_, 0}, {&IDN_, 0}, {&IDN_, 0}, 1, (uint32_t)w.rows,
-             (uint32_t)w.cols, w.row_bytes, xs, ys, {&x, 0}, {&y, yoff});
+             (uint32_t)w.cols, w.row_bytes, xs, ys, {&x, 0}, {&y, yoff}, nt, nt);
 }
 
 void GpuModel::norm_rows(const DBuf& x, uint64_t xoff, const W& w, const DBuf& y, uint64_t yoff, int n, int nrows, int stride,
@@ -852,6 +871,7 @@ void GpuModel::forward_multi(const int32_t* toks, int n, int pos0, std::vector<i
 }
 
 void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<int32_t>* am, bool want_logits) {
+    tile_ok_ = !want_logits;  // verify passes keep the per-token GEMM (bit-identical to decode)
     const ArchConfig& c = cfg_;
     const int d = c.n_embd;
     // the device is idle here (every chunk and token ends with a flush): host writes are safe
@@ -920,6 +940,7 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
         gemm(output_, PA_, d, PLG_, 0, nvoc, nt);
     }
     flush();
+    tile_ok_ = false;
     stats.tokens += (uint64_t)nt;
     if (want_logits) {
         const float* lg = PLG_.as<float>();
@@ -1009,9 +1030,10 @@ void GpuModel::moe_batch(int il, int nt) {
                     ecache_->load_ahead(nl, all);
                 }
             }
-            uint32_t at = 0;
+            uint32_t at = 0, maxc = 0;
             for (size_t g = 0; g < G; ++g) {
                 const int e = es[g];
+                maxc = std::max(maxc, (uint32_t)by_e[(size_t)e].size());
                 grp[2 * g] = at;
                 grp[2 * g + 1] = (uint32_t)by_e[(size_t)e].size();
                 for (uint32_t p : by_e[(size_t)e]) { xt[at] = p / (uint32_t)topk; xp[at] = p; ++at; }
@@ -1029,20 +1051,21 @@ void GpuModel::moe_batch(int il, int nt) {
                     go[2 * G + g] = w.exp_arena_off[3] + (uint64_t)e * w.exp_stride[3];
                 }
             }
+            const int avg = (int)(at / (uint32_t)G);
             if (w.fused_gu) {
                 gemm_raw(w.eg_type, wb, {&GOFF_, 0}, {&GRP_, 0}, {&XT_, 0}, {&XP_, 0}, (int)G, 2 * ff, (uint32_t)d, w.eg_rb, d, 2 * ff,
-                         {&PB_, 0}, {&PHG_, 0});
+                         {&PB_, 0}, {&PHG_, 0}, avg, (int)maxc);
             } else {
                 gemm_raw(w.eg_type, wb, {&GOFF_, 0}, {&GRP_, 0}, {&XT_, 0}, {&XP_, 0}, (int)G, ff, (uint32_t)d, w.eg_rb, d, ff,
-                         {&PB_, 0}, {&PHG_, 0});
+                         {&PB_, 0}, {&PHG_, 0}, avg, (int)maxc);
                 gemm_raw(w.eu_type, wb, {&GOFF_, G * 8}, {&GRP_, 0}, {&XT_, 0}, {&XP_, 0}, (int)G, ff, (uint32_t)d, w.eg_rb, d, ff,
-                         {&PB_, 0}, {&PHU_, 0});
+                         {&PB_, 0}, {&PHU_, 0}, avg, (int)maxc);
             }
             // the down projection reads and writes pair rows
             if (w.fused_gu) swiglu(PHG_, 0, PHG_, (uint64_t)ff * 4, ff, 2 * ff, (uint32_t)(nt * topk));
             else swiglu(PHG_, 0, PHU_, 0, ff, ff, (uint32_t)(nt * topk));
             gemm_raw(w.ed_type, wb, {&GOFF_, 2 * G * 8}, {&GRP_, 0}, {&XP_, 0}, {&XP_, 0}, (int)G, (uint32_t)d, ff, w.ed_rb, ff, d,
-                     {&PHS_, 0}, {&PYS_, 0});
+                     {&PHS_, 0}, {&PYS_, 0}, avg, (int)maxc);
             if (b1 < used.size()) flush();  // the next batch rewrites the group tables
         }
         if (gopt_.seq_kernels) {

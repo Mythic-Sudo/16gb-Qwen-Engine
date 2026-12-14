@@ -168,4 +168,43 @@ inline float simd_max(float v) { return v; }
 inline uint simd_min(uint v) { return v; }
 inline void threadgroup_barrier(mem_flags) {}
 #endif
+// simdgroup matrices: every lane holds the whole 8x8 matrix and computes it alone (all lanes end
+// with the same values); in thread mode only lane 0 stores, so the shared destination sees one writer.
+struct ulong2 { ulong x, y; ulong2(ulong a = 0, ulong b = 0) : x(a), y(b) {} };
+template <class T, int R, int C> struct simdgroup_matrix { T m[R][C]; };
+typedef simdgroup_matrix<float, 8, 8> simdgroup_float8x8;
+template <class T, int R, int C> simdgroup_matrix<T, R, C> make_filled_simdgroup_matrix(T v) {
+    simdgroup_matrix<T, R, C> r;
+    for (int i = 0; i < R; ++i) for (int j = 0; j < C; ++j) r.m[i][j] = v;
+    return r;
+}
+template <class T, int R, int C, class P>
+inline void simdgroup_load(simdgroup_matrix<T, R, C>& d, const P* src, ulong epr = C, ulong2 org = ulong2(0, 0), bool tr = false) {
+    for (int i = 0; i < R; ++i)
+        for (int j = 0; j < C; ++j)
+            d.m[i][j] = tr ? T(src[(org.y + j) * epr + org.x + i]) : T(src[(org.y + i) * epr + org.x + j]);
+}
+template <class T, int R, int C, class P>
+inline void simdgroup_store(const simdgroup_matrix<T, R, C>& a, P* dst, ulong epr = C, ulong2 org = ulong2(0, 0), bool tr = false) {
+#ifdef QE_SHIM_THREADS
+    if (qe_shim::ctx && qe_shim::ctx->lane != 0) return;
+#endif
+    for (int i = 0; i < R; ++i)
+        for (int j = 0; j < C; ++j) {
+            if (tr) dst[(org.y + j) * epr + org.x + i] = P(a.m[i][j]);
+            else dst[(org.y + i) * epr + org.x + j] = P(a.m[i][j]);
+        }
+}
+template <class T, int R, int K, int C>
+inline void simdgroup_multiply_accumulate(simdgroup_matrix<T, R, C>& d, const simdgroup_matrix<T, R, K>& a,
+                                          const simdgroup_matrix<T, K, C>& b, const simdgroup_matrix<T, R, C>& c) {
+    simdgroup_matrix<T, R, C> r;
+    for (int i = 0; i < R; ++i)
+        for (int j = 0; j < C; ++j) {
+            T s = c.m[i][j];
+            for (int k = 0; k < K; ++k) s += a.m[i][k] * b.m[k][j];
+            r.m[i][j] = s;
+        }
+    d = r;
+}
 }

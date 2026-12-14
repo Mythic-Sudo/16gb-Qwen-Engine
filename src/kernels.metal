@@ -1150,3 +1150,149 @@ kernel void add_sig_seq(device float* x [[buffer(0)]], device const float* y [[b
     if (i >= dn.x * dn.y) return;
     x[i] += y[i] * (1.0f / (1.0f + exp(-s[i / dn.x])));
 }
+
+// ================================================================ tiled prefill GEMM (round 5)
+// For prompt chunks. A threadgroup of 128 threads (4 simdgroups) computes a 32-row x 32-token
+// output tile of one group (same group layout as gemm_grp). Per 32-wide k step it decodes the
+// 32 x 32 weight tile once into threadgroup memory and stages the 32 token rows next to it, then
+// each simdgroup multiplies a 16 x 16 block with 8x8 simdgroup matrices (f32). Weights are decoded
+// once per 32 tokens instead of once per token. Only formats with a deq8 below have this path;
+// the rest keep gemm_grp. Threadgroup memory: 2 * 32 * 32 floats.
+// deq8(b, ib, part, w): elements part*8 .. part*8+7 of 32-element sub-block ib of the block at b.
+struct DQ_F32 { static constant constexpr int BYTES = 128; static constant constexpr int SUBS = 1;
+    static void deq8(device const uchar* b, int, int part, thread float* w) {
+        device const float* p = (device const float*)b + 8 * part;
+        for (int j = 0; j < 8; ++j) w[j] = p[j]; } };
+struct DQ_F16 { static constant constexpr int BYTES = 64; static constant constexpr int SUBS = 1;
+    static void deq8(device const uchar* b, int, int part, thread float* w) {
+        device const half* p = (device const half*)b + 8 * part;
+        for (int j = 0; j < 8; ++j) w[j] = float(p[j]); } };
+struct DQ_BF16 { static constant constexpr int BYTES = 64; static constant constexpr int SUBS = 1;
+    static void deq8(device const uchar* b, int, int part, thread float* w) {
+        device const ushort* p = (device const ushort*)b + 8 * part;
+        for (int j = 0; j < 8; ++j) w[j] = as_type<float>(uint(p[j]) << 16); } };
+struct DQ_Q8_0 { static constant constexpr int BYTES = 34; static constant constexpr int SUBS = 1;
+    static void deq8(device const uchar* b, int, int part, thread float* w) {
+        const float d = rdh(b);
+        device const char* q = (device const char*)(b + 2) + 8 * part;
+        for (int j = 0; j < 8; ++j) w[j] = d * float(q[j]); } };
+struct DQ_Q4_0 { static constant constexpr int BYTES = 18; static constant constexpr int SUBS = 1;
+    static void deq8(device const uchar* b, int, int part, thread float* w) {
+        const float d = rdh(b);
+        device const uchar* q = b + 2 + 8 * (part & 1);
+        const int sh = part >= 2 ? 4 : 0;
+        for (int j = 0; j < 8; ++j) w[j] = d * (float((q[j] >> sh) & 15) - 8); } };
+struct DQ_IQ4_NL { static constant constexpr int BYTES = 18; static constant constexpr int SUBS = 1;
+    static void deq8(device const uchar* b, int, int part, thread float* w) {
+        const float d = rdh(b);
+        device const uchar* q = b + 2 + 8 * (part & 1);
+        const int sh = part >= 2 ? 4 : 0;
+        for (int j = 0; j < 8; ++j) w[j] = d * IQ4NL_V[(q[j] >> sh) & 15]; } };
+struct DQ_IQ4_XS { static constant constexpr int BYTES = 136; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int part, thread float* w) {
+        const float d = rdh(b);
+        const uint sh = rd16(b + 2);
+        const int ls = ((b[4 + ib / 2] >> (4 * (ib & 1))) & 15) | (int((sh >> (2 * ib)) & 3) << 4);
+        const float dl = d * float(ls - 32);
+        device const uchar* q = b + 8 + 16 * ib + 8 * (part & 1);
+        const int s4 = part >= 2 ? 4 : 0;
+        for (int j = 0; j < 8; ++j) w[j] = dl * IQ4NL_V[(q[j] >> s4) & 15]; } };
+struct DQ_Q4_K { static constant constexpr int BYTES = 144; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int part, thread float* w) {
+        const float d = rdh(b), dmin = rdh(b + 2);
+        int sc, mn; k_sm(ib, b + 4, sc, mn);
+        const float a = d * float(sc), m = dmin * float(mn);
+        device const uchar* q = b + 16 + 32 * (ib >> 1) + 8 * part;
+        const int shift = (ib & 1) * 4;
+        for (int j = 0; j < 8; ++j) w[j] = a * float((q[j] >> shift) & 15) - m; } };
+struct DQ_Q5_K { static constant constexpr int BYTES = 176; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int part, thread float* w) {
+        const float d = rdh(b), dmin = rdh(b + 2);
+        int sc, mn; k_sm(ib, b + 4, sc, mn);
+        const float a = d * float(sc), m = dmin * float(mn);
+        device const uchar* qh = b + 16 + 8 * part;
+        device const uchar* q = b + 48 + 32 * (ib >> 1) + 8 * part;
+        const int shift = (ib & 1) * 4;
+        for (int j = 0; j < 8; ++j) w[j] = a * float(((q[j] >> shift) & 15) | (((qh[j] >> ib) & 1) << 4)) - m; } };
+struct DQ_Q6_K { static constant constexpr int BYTES = 210; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int part, thread float* w) {
+        const int h = ib >> 2, qt = ib & 3;
+        device const uchar* ql = b + 64 * h + ((qt & 1) ? 32 : 0) + 8 * part;
+        device const uchar* qh = b + 128 + 32 * h + 8 * part;
+        device const char* sc = (device const char*)(b + 192 + 8 * h);
+        const float a = rdh(b + 208) * float(sc[(part >> 1) + 2 * qt]);
+        const int nsh = (qt >> 1) * 4, hsh = 2 * qt;
+        for (int j = 0; j < 8; ++j) w[j] = a * float(int(((ql[j] >> nsh) & 15) | (((qh[j] >> hsh) & 3) << 4)) - 32); } };
+
+template <typename T>
+kernel void gemm_tile(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
+                      device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
+                      device const ulong* offs [[buffer(4)]], device const uint2* grp [[buffer(5)]],
+                      device const uint* xi [[buffer(6)]], device const uint* yi [[buffer(7)]],
+                      uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint sg_id [[simdgroup_index_in_threadgroup]], threadgroup float* sm [[threadgroup(0)]]) {
+    const uint g = tg.z, row0 = tg.x * 32, tok0 = tg.y * 32;
+    const uint2 gr = grp[g];
+    if (tok0 >= gr.y || row0 >= a.nrows) return;  // uniform over the threadgroup
+    const uint ntok = min(32u, gr.y - tok0), nrow = min(32u, a.nrows - row0);
+    threadgroup float* Ws = sm;         // [row][k]
+    threadgroup float* Xs = sm + 1024;  // [token][k]
+    device const uchar* wz = w + offs[g];
+    const uint nsub = a.ncols / 32;
+    const uint r = tid / 4, part = tid % 4;
+    device const uchar* wrow = wz + ulong(row0 + min(r, nrow - 1)) * a.row_bytes;
+    device const float* xrow = x + ulong(xi[gr.x + tok0 + min(r, ntok - 1)]) * a.x_stride;
+    const uint sr = (sg_id / 2) * 16, st = (sg_id % 2) * 16;
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), c01 = c00, c10 = c00, c11 = c00;
+    for (uint sb = 0; sb < nsub; ++sb) {
+        float v[8];
+        const uint blk = sb / T::SUBS, ib = sb - blk * T::SUBS;
+        T::deq8(wrow + ulong(blk) * T::BYTES, int(ib), int(part), v);
+        for (int j = 0; j < 8; ++j) Ws[r * 32 + part * 8 + j] = r < nrow ? v[j] : 0.0f;
+        device const float* xp = xrow + sb * 32 + part * 8;
+        for (int j = 0; j < 8; ++j) Xs[r * 32 + part * 8 + j] = r < ntok ? xp[j] : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, Ws + (sr + 0) * 32 + kk, 32);
+            simdgroup_load(a1, Ws + (sr + 8) * 32 + kk, 32);
+            simdgroup_load(b0, Xs + (st + 0) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(b1, Xs + (st + 8) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // stage C [row][token] in Ws, then each thread writes 8 rows of one token
+    simdgroup_store(c00, Ws + (sr + 0) * 32 + st + 0, 32);
+    simdgroup_store(c01, Ws + (sr + 0) * 32 + st + 8, 32);
+    simdgroup_store(c10, Ws + (sr + 8) * 32 + st + 0, 32);
+    simdgroup_store(c11, Ws + (sr + 8) * 32 + st + 8, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t = tid / 4;
+    if (t < ntok) {
+        device float* yr = y + ulong(yi[gr.x + tok0 + t]) * a.y_stride + row0;
+        for (uint j = 0; j < 8; ++j) {
+            const uint rr = part * 8 + j;
+            if (rr < nrow) yr[rr] = Ws[rr * 32 + t];
+        }
+    }
+}
+
+#define QE_GEMM_TILE(T, name) \
+    template [[host_name("gemmt_" name)]] kernel void gemm_tile<T>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        device const uint2*, device const uint*, device const uint*, uint3, uint, uint, threadgroup float*);
+
+QE_GEMM_TILE(DQ_F32, "f32")
+QE_GEMM_TILE(DQ_F16, "f16")
+QE_GEMM_TILE(DQ_BF16, "bf16")
+QE_GEMM_TILE(DQ_Q4_0, "q4_0")
+QE_GEMM_TILE(DQ_Q8_0, "q8_0")
+QE_GEMM_TILE(DQ_IQ4_NL, "iq4_nl")
+QE_GEMM_TILE(DQ_Q4_K, "q4_k")
+QE_GEMM_TILE(DQ_Q5_K, "q5_k")
+QE_GEMM_TILE(DQ_Q6_K, "q6_k")
+QE_GEMM_TILE(DQ_IQ4_XS, "iq4_xs")

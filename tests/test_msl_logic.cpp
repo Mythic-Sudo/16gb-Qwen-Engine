@@ -7,8 +7,12 @@
 #include <vector>
 #include <cstdio>
 #include <algorithm>
+#include <type_traits>
 
-template <typename T>
+struct NoDQ {};
+// D: the tiled-GEMM decoder of the same format (gemm_tile's deq8); its 8-value pieces dotted with x
+// must give the same sub-block sums as T::dot
+template <typename T, typename D = NoDQ>
 static int check(uint32_t type, const char* name, std::mt19937& rng) {
     const int ncols = 1024;
     const qe::QTraits& q = qe::qtraits(type);
@@ -45,8 +49,22 @@ static int check(uint32_t type, const char* name, std::mt19937& rng) {
         }
         double err = std::fabs(got - ref) / std::max(std::fabs(ref), 0.1);
         if (!(err < 1e-4)) { if (fails++ < 2) std::printf("  %s trial %d: gpu-logic %.6g ref %.6g\n", name, trial, got, ref); }
+        if constexpr (!std::is_same<D, NoDQ>::value) {
+            static_assert(D::BYTES == T::BYTES && D::SUBS == T::SUBS, "tile decoder layout");
+            double gd = 0;
+            for (int sb = 0; sb < ncols / 32; ++sb) {
+                int blk = sb / D::SUBS, ib = sb % D::SUBS;
+                for (int part = 0; part < 4; ++part) {
+                    float w[8];
+                    D::deq8(row.data() + (size_t)blk * D::BYTES, ib, part, w);
+                    for (int j = 0; j < 8; ++j) gd += (double)w[j] * x[(size_t)sb * 32 + part * 8 + j];
+                }
+            }
+            double e2 = std::fabs(gd - ref) / std::max(std::fabs(ref), 0.1);
+            if (!(e2 < 1e-4)) { if (fails++ < 2) std::printf("  %s trial %d: tile decoder %.6g ref %.6g\n", name, trial, gd, ref); }
+        }
     }
-    std::printf("%s %-8s\n", fails ? "FAIL" : "ok  ", name);
+    std::printf("%s %-8s%s\n", fails ? "FAIL" : "ok  ", name, std::is_same<D, NoDQ>::value ? "" : " (+ tiled-GEMM decoder)");
     return fails ? 1 : 0;
 }
 
@@ -88,26 +106,26 @@ static int check_iq4xs_fast(std::mt19937& rng) {
 int main() {
     std::mt19937 rng(11);
     int f = 0;
-    f += check<F32T>(qe::T_F32, "F32", rng);
-    f += check<F16T>(qe::T_F16, "F16", rng);
-    f += check<BF16T>(qe::T_BF16, "BF16", rng);
-    f += check<Q4_0T>(qe::T_Q4_0, "Q4_0", rng);
+    f += check<F32T, DQ_F32>(qe::T_F32, "F32", rng);
+    f += check<F16T, DQ_F16>(qe::T_F16, "F16", rng);
+    f += check<BF16T, DQ_BF16>(qe::T_BF16, "BF16", rng);
+    f += check<Q4_0T, DQ_Q4_0>(qe::T_Q4_0, "Q4_0", rng);
     f += check<Q4_1T>(qe::T_Q4_1, "Q4_1", rng);
     f += check<Q5_0T>(qe::T_Q5_0, "Q5_0", rng);
     f += check<Q5_1T>(qe::T_Q5_1, "Q5_1", rng);
-    f += check<Q8_0T>(qe::T_Q8_0, "Q8_0", rng);
-    f += check<IQ4_NLT>(qe::T_IQ4_NL, "IQ4_NL", rng);
+    f += check<Q8_0T, DQ_Q8_0>(qe::T_Q8_0, "Q8_0", rng);
+    f += check<IQ4_NLT, DQ_IQ4_NL>(qe::T_IQ4_NL, "IQ4_NL", rng);
     f += check<Q2_KT>(qe::T_Q2_K, "Q2_K", rng);
     f += check<Q3_KT>(qe::T_Q3_K, "Q3_K", rng);
-    f += check<Q4_KT>(qe::T_Q4_K, "Q4_K", rng);
-    f += check<Q5_KT>(qe::T_Q5_K, "Q5_K", rng);
-    f += check<Q6_KT>(qe::T_Q6_K, "Q6_K", rng);
+    f += check<Q4_KT, DQ_Q4_K>(qe::T_Q4_K, "Q4_K", rng);
+    f += check<Q5_KT, DQ_Q5_K>(qe::T_Q5_K, "Q5_K", rng);
+    f += check<Q6_KT, DQ_Q6_K>(qe::T_Q6_K, "Q6_K", rng);
     f += check<IQ2_XXST>(qe::T_IQ2_XXS, "IQ2_XXS", rng);
     f += check<IQ2_XST>(qe::T_IQ2_XS, "IQ2_XS", rng);
     f += check<IQ2_ST>(qe::T_IQ2_S, "IQ2_S", rng);
     f += check<IQ3_XXST>(qe::T_IQ3_XXS, "IQ3_XXS", rng);
     f += check<IQ3_ST>(qe::T_IQ3_S, "IQ3_S", rng);
-    f += check<IQ4_XST>(qe::T_IQ4_XS, "IQ4_XS", rng);
+    f += check<IQ4_XST, DQ_IQ4_XS>(qe::T_IQ4_XS, "IQ4_XS", rng);
     f += check<IQ1_ST>(qe::T_IQ1_S, "IQ1_S", rng);
     f += check<IQ1_MT>(qe::T_IQ1_M, "IQ1_M", rng);
     f += check_iq4xs_fast<4>(rng);
