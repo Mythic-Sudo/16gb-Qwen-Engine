@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 7 run (one command, supersedes rounds 2 to 6)
+
+    ./run_round7.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
+
+About 1 hour (QUICK=1: shorter). Send back `results/round7_<host>_<time>.tar.gz`.
+Diagnostics on the CPU engine (map file lines): `opt debug_layers 4` runs only the first 4
+layers; `opt debug_skip delta,engram` leaves those sublayers out.
+
 ## Round 6 run (one command, supersedes rounds 2 to 5)
 
     ./run_round6.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf

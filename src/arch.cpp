@@ -3,6 +3,7 @@
 #include "quant.h"
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -259,6 +260,15 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
         if (m.opt("eg_pad", "ple_pad") == "skip") ple_pad = -1;
         ple_dil = m.opt("eg_dilation", "ngram") == "1" ? 1 : std::max(1, ple_ngram);
         eg_before = m.opt("eg_where", "before") != "after";
+    }
+    dbg_layers = std::atoi(m.opt("debug_layers", "-1").c_str());
+    {
+        const std::string sk = m.opt("debug_skip", "none");
+        dbg_skip = (sk.find("attn") != std::string::npos ? 1u : 0u) | (sk.find("delta") != std::string::npos ? 2u : 0u) |
+                   (sk.find("ffn") != std::string::npos ? 4u : 0u) | (sk.find("engram") != std::string::npos ? 8u : 0u);
+        if (dbg_layers >= 0 || dbg_skip)
+            log.push_back("DIAGNOSTIC: first " + (dbg_layers >= 0 ? std::to_string(dbg_layers) : std::string("all")) +
+                          " layers, skipping [" + sk + "] (CPU engine only; outputs are not the model's)");
     }
     if (engram()) {
         char b[256];

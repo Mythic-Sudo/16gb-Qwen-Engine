@@ -2,3 +2,5 @@ build/
 results/
 __pycache__/
 *.pyc
+src/metal_kernels.inc
+src/tensor_map_def.inc

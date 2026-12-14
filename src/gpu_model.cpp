@@ -70,6 +70,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         std::fprintf(stderr, "gpu: hyper-connection / per-layer-embedding math runs on the CPU between device steps "
                              "(extra syncs per layer until the real forms are known)\n");
     if (!o.kv_q8) { *err = "GPU path needs the 8-bit KV cache"; return false; }
+    if (c.dbg_layers >= 0 || c.dbg_skip) { *err = "debug_layers / debug_skip run on the CPU engine only (drop --gpu)"; return false; }
     if (c.n_head_kv > 0 && c.n_head / c.n_head_kv > 16) { *err = "GPU attention supports at most 16 query heads per KV head"; return false; }
     // the CPU state is not used on this path
     for (auto& s : ds_) { std::vector<float>().swap(s.conv); std::vector<float>().swap(s.S); }

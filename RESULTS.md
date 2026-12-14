@@ -218,6 +218,41 @@ Failures this round:
 - A text replace put a new member on a line of joined comments in `gpu_model.h`. Rewritten.
 - The shell cannot reach Hugging Face (proxy 403); model cards were read through a web fetch.
 
+## Round 6 on the Mac (measured on the Mac, 2026-12-14)
+
+The run took about one minute; most steps stopped early.
+- `qe-gpu test`: "kernel router_topk not found in the library". Cause: `src/metal_kernels.inc`,
+  the generated copy of the Metal source, was committed in round 1 and never regenerated. A
+  tarball gives every file the same time stamp, so make on the Mac saw it as up to date. Every
+  Metal run in rounds 2 to 6 therefore used the round 1 kernels; no kernel added after round 1
+  has ever run on Metal. The GEMV numbers from round 5 are from round 1 kernels.
+- Every Metal model run stopped at "no Metal kernel dn_conv" (same cause), so the variant search
+  produced nothing.
+- CPU engine, default reading, 32 tokens of plain English: mean NLL 13.09 (perplexity 483,000),
+  top-1 0.000, 17.7 s, peak RSS 6.9 GB. Random guessing gives 12.42, so some part of the layout
+  is read wrongly. Which part is not known yet.
+- The file was a different upload of the same architecture
+  (Qwen4-35B-A3B-Uncensored-Heretic-v3-GSQ-RCO-IQ3_XXS).
+
+## Round 7 (finding the wrong part, still nothing correct measured on the Mac)
+
+- 49 (kept): generated sources (`metal_kernels.inc`, `tensor_map_def.inc`) live in `build/` only
+  and are no longer in git. `tests/test_kernel_names.py` (part of make check) fails when a kernel
+  the host asks for is missing from `kernels.metal` or from the embedded copy, or when a
+  generated file appears in `src/`. `QE_METAL_WARNINGS=1` prints the Metal compiler's warnings.
+- 50 (kept): diagnostic options for the CPU engine: `debug_layers N` (run only the first N
+  layers, then the output mixer and head) and `debug_skip attn,delta,ffn,engram` (leave those
+  sublayers out). The device path refuses them.
+- 51 (kept): `tools/variant_search.py` searches by depth on the CPU engine (first 0, 1, 2, 4, 8,
+  16 layers, then all), so a wrong detail early in the stack cannot hide right choices later.
+  It also records a perplexity profile by depth and an ablation table for the best reading.
+  `run_round7.sh` runs it, then compares Metal with the CPU engine on the best reading.
+
+How to read round 7: with a correct reading, depth 0 (embedding straight to the head) should
+already land well under 12.4, and NLL should mostly fall as layers are added. The first depth
+where it jumps up points at the broken layer kind. In the ablation table, a sublayer kind whose
+removal lowers NLL is read wrongly.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.
@@ -231,5 +266,7 @@ Failures this round:
   the build. Moved the address-space macros after the shim's own code.
 - Without split-file support the engine would have read only the first shard of a split model.
   Found while writing the round 1b script; fixed in iteration 21.
+- A generated, committed copy of the Metal source went stale for five rounds (see round 6 on
+  the Mac). Generated files now live in build/ only, with a test.
 - A prefetch-queue limit of 1<<30 overflowed when multiplied by reads per expert, which disabled
   prefetch silently in the simulator. Fixed.

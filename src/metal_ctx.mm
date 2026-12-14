@@ -4,6 +4,7 @@
 #include "metal_kernels.inc"
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 
 namespace qe {
 
@@ -19,6 +20,7 @@ bool MetalCtx::init(std::string* err) {
         *err = std::string("Metal compile failed: ") + (e ? e.localizedDescription.UTF8String : "?");
         return false;
     }
+    if (e && getenv("QE_METAL_WARNINGS")) std::fprintf(stderr, "metal: compiler messages: %s\n", e.localizedDescription.UTF8String);
     return true;
 }
 

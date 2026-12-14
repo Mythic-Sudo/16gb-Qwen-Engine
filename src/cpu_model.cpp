@@ -777,10 +777,15 @@ void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
             if (r == 0 || !gr || cfg_.hc_init_copy) std::memcpy(&H[(size_t)r * d], x.data(), (size_t)d * 4);
     }
     HcCoef co;
-    for (int il = 0; il < cfg_.n_layer; ++il) {
+    const int nl_run = cfg_.dbg_layers >= 0 ? std::min(cfg_.dbg_layers, cfg_.n_layer) : cfg_.n_layer;
+    const unsigned skip = cfg_.dbg_skip;
+    for (int il = 0; il < nl_run; ++il) {
         const LayerDesc& L = cfg_.layers[il];
-        if (cfg_.eg_before && engram_at(il)) engram(il, pos, tok, H);
+        const bool eg_here = !(skip & 8u) && engram_at(il);
+        if (cfg_.eg_before && eg_here) engram(il, pos, tok, H);
         const float* xin = x.data();
+        const bool skip_mix = (skip & (L.kind == LayerKind::FULL_ATTN ? 1u : 2u)) != 0;
+        if (!skip_mix) {
         if (n > 1) { hc_pre(L, "hc_attn", H, co, in.data()); xin = in.data(); }
         if (gr) std::memcpy(a.data(), xin, (size_t)d * 4);  // the read is already normed
         else rmsnorm(xin, L.get("attn_norm"), a.data(), d, cfg_.norm_plus_one);
@@ -788,6 +793,8 @@ void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
         else delta_net(il, a.data(), t.data());
         if (n > 1) hc_post(H, co, t.data());
         else for (int i = 0; i < d; ++i) x[i] += t[i];
+        }
+        if (!(skip & 4u)) {
         if (n > 1) { hc_pre(L, "hc_ffn", H, co, in.data()); xin = in.data(); }
         else xin = x.data();
         if (gr) std::memcpy(bvec.data(), xin, (size_t)d * 4);
@@ -795,7 +802,8 @@ void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
         ffn(il, bvec.data(), t.data(), bvec.data());
         if (n > 1) hc_post(H, co, t.data());
         else for (int i = 0; i < d; ++i) x[i] += t[i];
-        if (!cfg_.eg_before && engram_at(il)) engram(il, pos, tok, H);
+        }
+        if (!cfg_.eg_before && eg_here) engram(il, pos, tok, H);
         if (ple) {
             if (n > 1) ple_apply(il, H.data(), n);
             else ple_apply(il, x.data(), 1);

@@ -49,6 +49,8 @@ struct ArchConfig {
     int64_t ple_pad = -1;
     std::vector<int64_t> ple_mult, ple_off, ple_vocab;
     int eg_hash = 0;  // 0 xor_cur_first, 1 xor_old_first, 2 add_cur_first
+    int dbg_layers = -1;   // diagnostics: run only the first N layers (CPU engine), -1 = all
+    unsigned dbg_skip = 0;  // diagnostics: 1 attention, 2 delta-net, 4 ffn/MoE, 8 n-gram memory sublayers skipped (CPU engine)
     bool eg_before = true;
     // sparse attention (QSA) metadata: indexer loaded, attention computed dense for now
     int idx_heads = 0, idx_dim = 0, idx_topk = 0;

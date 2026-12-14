@@ -1,7 +1,9 @@
 # HANDOFF
 
-State after round 6 (2026-12-14, iterations 0 to 48). Round 6 is packaged and waits for a run on
-the Mac (`./run_round6.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 5). Work pauses after each round on
+State after round 7 (2026-12-14, iterations 0 to 51). Round 7 is packaged and waits for a run on
+the Mac (`./run_round7.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 6). Important: no
+Metal kernel added after round 1 has run on the Mac yet (stale generated file, fixed in round 7),
+and the CPU engine's reading of the real model is still wrong (NLL 13.1 against 12.4 random). Work pauses after each round on
 the user's request (credit limits). Read this first when picking the work up.
 
 ## Where things are
@@ -49,6 +51,15 @@ the user's request (credit limits). Read this first when picking the work up.
 3. Token embedding rows by pread instead of mmap (smaller RSS).
 4. Shim adapter for the fast IQ4_XS GEMV, so the toy tests cover it (Metal covers it in `qe-gpu test`).
 5. Repack tool: one read per expert (simulated +2.5%).
+
+## Round 7 (`./run_round7.sh model-00001-of-00002.gguf`)
+
+Finds the wrongly read part on the CPU engine: variant search by depth, a depth profile and an
+ablation table (`model1/vs/variant_search.json`, printed in `summary.txt`). Then Metal against the
+CPU engine on the best reading; this is the first run of the current kernels on Metal, so expect
+`metal: pipeline ... failed:` or "Metal compile failed" lines in `gpu_test.txt` and fix those first.
+If no option brings NLL well under 12.4, the profile and ablation point at the layer kind whose
+math needs another look (delta-net, attention, MoE, gated residual read, n-gram memory).
 
 ## Round 6 (`./run_round6.sh model-00001-of-00002.gguf`)
 

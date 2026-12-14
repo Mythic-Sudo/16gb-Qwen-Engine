@@ -33,15 +33,15 @@ build:
 	mkdir -p build
 
 build/%.o: src/%.cpp src/*.h | build
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -Ibuild -c $< -o $@
 
 ifeq ($(UNAME),Darwin)
 DEVICE_OBJ = build/metal_device.o build/metal_ctx.o
 DEVICE_LIBS = $(FRAMEWORKS)
 build/metal_device.o: src/metal_device.mm src/metal_ctx.h src/device.h | build
 	$(CXX) $(OBJCXXFLAGS) -Isrc -c $< -o $@
-build/metal_ctx.o: src/metal_ctx.mm src/metal_ctx.h src/metal_kernels.inc | build
-	$(CXX) $(OBJCXXFLAGS) -Isrc -c $< -o $@
+build/metal_ctx.o: src/metal_ctx.mm src/metal_ctx.h build/metal_kernels.inc | build
+	$(CXX) $(OBJCXXFLAGS) -Isrc -Ibuild -c $< -o $@
 else
 DEVICE_OBJ =
 DEVICE_LIBS =
@@ -73,16 +73,18 @@ build/cpubw: hwbench/cpubw.cpp | build
 build/metalbench: hwbench/metalbench.mm | build
 	$(CXX) $(OBJCXXFLAGS) $< -o $@ $(FRAMEWORKS)
 
-build/qe-gpu: src/gpu_test.mm src/metal_ctx.mm src/metal_kernels.inc src/*.h $(CORE_OBJ) | build
-	$(CXX) $(OBJCXXFLAGS) -Isrc src/gpu_test.mm src/metal_ctx.mm $(CORE_OBJ) -o $@ $(FRAMEWORKS) $(LDFLAGS)
+build/qe-gpu: src/gpu_test.mm src/metal_ctx.mm build/metal_kernels.inc src/*.h $(CORE_OBJ) | build
+	$(CXX) $(OBJCXXFLAGS) -Isrc -Ibuild src/gpu_test.mm src/metal_ctx.mm $(CORE_OBJ) -o $@ $(FRAMEWORKS) $(LDFLAGS)
 
-# Metal shader source is embedded as a string and compiled at runtime (no Metal toolchain needed)
-src/tensor_map_def.inc: src/tensor_map.def
+# Generated sources live in build/ only and are never shipped: a tarball gives every file the
+# same time stamp, so a shipped copy would look up to date and hide newer kernels (round 6 bug).
+build/tensor_map_def.inc: src/tensor_map.def | build
 	python3 -c "import sys;d=open('src/tensor_map.def').read();sys.stdout.write('static const char* QE_TENSOR_MAP_DEF = R\"QEMAP('+d+')QEMAP\";\n')" > $@
 
-build/arch.o: src/tensor_map_def.inc
+build/arch.o: build/tensor_map_def.inc
 
-src/metal_kernels.inc: src/kernels.metal tools/embed.py
+# Metal shader source is embedded as a string and compiled at runtime (no Metal toolchain needed)
+build/metal_kernels.inc: src/kernels.metal src/iq_tables.inc tools/embed.py | build
 	python3 tools/embed.py src/kernels.metal QE_METAL_SRC > $@
 
 build/test_msl_logic: tests/test_msl_logic.cpp src/kernels.metal src/iq_tables.inc tests/msl_check.sh $(CORE_OBJ) | build
@@ -94,6 +96,7 @@ build/test_msl_exec: tests/test_msl_exec.cpp src/kernels.metal src/iq_tables.inc
 	clang++ -O1 -std=c++17 -Wno-unknown-attributes -Itests/msl_shim -Isrc -Ibuild tests/test_msl_exec.cpp -o $@ -lpthread
 
 check: all build/test_msl_logic build/test_msl_exec
+	$(PYTHON) tests/test_kernel_names.py
 	./build/test_quant
 	./build/test_msl_logic
 	./build/test_msl_exec
