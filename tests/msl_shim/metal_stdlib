@@ -133,6 +133,7 @@ inline uint popcount(uint v) { return __builtin_popcount(v); }
 inline float rsqrt(float v) { return 1.0f / std::sqrt(v); }
 using std::exp; using std::fabs; using std::log; using std::pow; using std::rint; using std::sqrt; using std::max; using std::min;
 enum class mem_flags { mem_threadgroup, mem_device };
+namespace precise { inline float divide(float x, float y) { return x / y; } }
 #ifdef QE_SHIM_THREADS
 inline float simd_sum(float v) {
     auto* c = qe_shim::ctx;

@@ -154,3 +154,6 @@ opt eg_hash           xor_cur_first  # xor_cur_first: x_t*m0 ^ x_t-1*m1 ^ .. | x
 opt eg_pad            ple_pad    # id before the first token: ple_pad (ple.eos_token_id) | skip (zero rows)
 opt eg_dilation       ngram      # n-gram conv dilation: ngram (= ple.ngram_size) | 1
 opt eg_where          before     # n-gram memory added to the streams: before | after the layer
+opt eg_gate           signed_sqrt  # n-gram gate: signed_sqrt (sigmoid(sign(s)sqrt|s|)) | sigmoid
+opt eg_eos            reset      # ple.eos_token_id restarts n-gram history and conv taps: reset | off
+opt dn_gate           auto       # delta-net output gate: auto (sigmoid for qwen4*, else silu) | sigmoid | silu

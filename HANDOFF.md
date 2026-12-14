@@ -1,10 +1,11 @@
 # HANDOFF
 
-State after round 7 (2026-12-14, iterations 0 to 51). Round 7 is packaged and waits for a run on
-the Mac (`./run_round7.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 6). Important: no
-Metal kernel added after round 1 has run on the Mac yet (stale generated file, fixed in round 7),
-and the CPU engine's reading of the real model is still wrong (NLL 13.1 against 12.4 random). Work pauses after each round on
-the user's request (credit limits). Read this first when picking the work up.
+State after round 8 (2026-12-14, iterations 0 to 57). Round 8 is packaged and waits for a run on
+the Mac (`./run_round8.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 7). Round 7 showed
+Metal and the CPU engine agree, but the reading of the real model gave near-random predictions.
+Round 8 fixes three formulas found in public framework docs (delta-net sigmoid output gate,
+n-gram signed-sqrt gate, n-gram eos reset). Whether that is enough is unmeasured. Work pauses
+after each round on the user's request (credit limits). Read this first when picking the work up.
 
 ## Where things are
 
@@ -51,6 +52,15 @@ the user's request (credit limits). Read this first when picking the work up.
 3. Token embedding rows by pread instead of mmap (smaller RSS).
 4. Shim adapter for the fast IQ4_XS GEMV, so the toy tests cover it (Metal covers it in `qe-gpu test`).
 5. Repack tool: one read per expert (simulated +2.5%).
+
+## Round 8 (`./run_round8.sh model-00001-of-00002.gguf`)
+
+Mean NLL with the fixed defaults on CPU and Metal, then each fix undone (shows which fix moved
+NLL), then a full-depth search. If NLL is still near 12.4, the next suspects in order: the
+n-gram hash form (xor vs add, token order; the docs only say signed int64 overflow), the
+gated-residual split of the 260 down rows, the attention q/gate layout, v-head mapping in the
+delta-net. Public API pages used: NVIDIA Megatron-Bridge `modeling_qwen4_exp.*` and NeMo
+AutoModel `qwen3_8_flash_next.*` (Qwen3.8-Flash-Next is the same model family as Qwen4-Exp).
 
 ## Round 7 (`./run_round7.sh model-00001-of-00002.gguf`)
 

@@ -5,7 +5,7 @@ a measurement. Round 1's run (`./run_round1.sh`) dumps the real GGUF header and 
 `tools/limits.py` then recomputes all of this from facts. Those recomputed files land in
 `results/round1_*/model*/limits.md` and replace the tables below in round 2.
 
-## Known limits of the round 6 engine on the real Qwen4 layout
+## Known limits of the round 8 engine on the real Qwen4 layout
 
 These are facts about the code, not estimates.
 - The sparse attention indexer (top 2048 cells per query) is not implemented. Attention runs
@@ -19,9 +19,10 @@ These are facts about the code, not estimates.
 - The MTP block (blk.40) is skipped. It could later serve as a draft model.
 - The n-gram memory reads its rows with pread from the 10.7 GiB table, so the table is not
   mapped into the resident set.
-- Details the public descriptions leave open (stream split order, norm form, hash form, pad id,
-  convolution dilation, where the memory is added) are options chosen by perplexity in round 6.
-  Until the Mac picks them, greedy ids are not expected to match the reference.
+- Details the public descriptions leave open (stream split order, hash combine and token order,
+  attention q/gate layout, delta-net v-head mapping) are options chosen by perplexity. As of
+  round 7 the engine's predictions on the real model were near random; round 8 fixes three
+  formulas but is unmeasured. Until NLL is well under random, greedy ids will not match.
 
 ## Method
 

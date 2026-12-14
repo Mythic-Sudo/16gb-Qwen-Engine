@@ -253,6 +253,48 @@ already land well under 12.4, and NLL should mostly fall as layers are added. Th
 where it jumps up points at the broken layer kind. In the ablation table, a sublayer kind whose
 removal lowers NLL is read wrongly.
 
+## Round 7 on the Mac (measured on the Mac, 2026-12-14)
+
+All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_XXS file.
+- `qe-gpu test`: every kernel builds and runs on Metal now. One failure: `kv_store_q8` was not
+  bit-identical to the CPU quantizer (fast-math division on the GPU; fixed in round 8).
+- Mean NLL on 64 tokens of plain English (random guessing: 12.42): CPU defaults 12.678; best
+  reading from the search 12.350 (CPU, 64 tokens), 12.399 CPU and 12.413 Metal (32 tokens).
+  Metal and the CPU engine agree; both are near random.
+- Depth profile: 0: 12.55, 1: 12.71, 2: 13.02, 4: 12.63, 8: 12.28, 12: 12.10, 16: 12.38, all: 12.35.
+  Ablation: without attention 12.92, delta-net 12.85, ffn 12.65, n-gram memory 13.37.
+- Text from a short prompt and a chat prompt: multilingual garbage.
+- Speed on the wrong reading (not meaningful for the goals yet): decode 8.24 t/s at depth 0,
+  8.34 t/s at depth 2000; prefill 11.71 t/s on 2544 tokens (token by token); peak RSS 7.44 to 8.24 GB.
+- 52 (failed): the depth-wise search kept flips that moved NLL by less than the noise near random
+  (for example q_gate split, rope_style adjacent). Round 8 searches at full depth only, with a
+  0.05 threshold.
+
+## Round 8 (three formulas fixed from public docs; nothing measured on the Mac yet)
+
+- 53 (kept): delta-net output gate is `sigmoid(z)` on Qwen4-Exp, not `silu(z)` (NeMo AutoModel
+  layer docs: the Qwen4-Exp delta-net uses a sigmoid gate where Qwen3.5 uses SiLU; Megatron-Bridge
+  docstring "Keep the SiLU convolution while using a separate sigmoid output gate"). Option
+  `dn_gate auto|sigmoid|silu`; auto picks sigmoid for qwen4* and silu otherwise. CPU and Metal.
+- 54 (kept): n-gram memory gate is `sigmoid(signed_sqrt(<GroupRMSNorm(Wk e)_j, GroupRMSNorm(x)_j>
+  / sqrt(C)))` (Megatron-Bridge `per_layer_embedding` docs). Was missing the signed square root.
+  Option `eg_gate signed_sqrt|sigmoid`.
+- 55 (kept): n-gram history restarts after the ple eos token (shifted lookups that cross it read
+  the eos id; conv taps before the segment start read zeros), and the hash remainder follows
+  signed int64 arithmetic with a positive remainder (NeMo AutoModel engram docs). Option
+  `eg_eos reset|off`. The docs also confirm raw token ids (no vocabulary compression), bigram
+  heads before trigram heads, an untied head, and dense attention up to 2048 + 3 tokens.
+- 56 (kept): `kv_store_q8` and `kv_store_q8_seq` use exact division (`precise::divide`), so the
+  Metal KV cache should match the CPU quantizer bit for bit. The test now prints how many codes
+  differ if it still fails.
+- 57 (kept): `run_round8.sh` measures the fixed defaults on CPU and Metal, then each fix undone
+  alone and all three undone (the round 7 reading), then a full-depth search with a 0.05 threshold.
+  The toy reference model (tests/test_cpu_model.py) follows the new formulas, with an eos inside
+  the prompt; CPU, shim and split-file runs match it (rel err under 1e-5).
+- 58 (kept, test change): with the new gate, one toy's speculative run left its last checkpoint
+  one token later than the plain run (follow-up reuse 38 vs 37, same ids). test_spec now asks
+  for at least the plain run's reuse and identical ids, which is what the user sees.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

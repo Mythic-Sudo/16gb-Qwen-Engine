@@ -89,6 +89,11 @@ library. Python is used for tooling and tests only.
   the Engram paper, arXiv 2601.07372.
 - Layer list, residual-stream count and sparse attention layout of Qwen4-35B-A3B: Sebastian
   Raschka's LLM architecture gallery and the Qwen4 model card README.
+- Delta-net sigmoid output gate, n-gram gate with a signed square root, n-gram history reset
+  after the eos id, signed int64 hash remainder, raw token ids, untied head, QSA dense up to the
+  budget: NVIDIA Megatron-Bridge API docs (`modeling_qwen4_exp`: model, per_layer_embedding,
+  qsa, gated_residual) and NeMo AutoModel API docs (`qwen3_8_flash_next`: engram, layers, model).
+  Docstrings and prose only, no code read.
 - Picking unknown layout details by perplexity on plain text: a standard model-debugging
   practice; the search tool is this repo's own.
 

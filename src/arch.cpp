@@ -257,10 +257,19 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
     {
         std::string h = m.opt("eg_hash", "xor_cur_first");
         eg_hash = h == "xor_old_first" ? 1 : h == "add_cur_first" ? 2 : 0;
+        ple_eos = ple_pad;
         if (m.opt("eg_pad", "ple_pad") == "skip") ple_pad = -1;
         ple_dil = m.opt("eg_dilation", "ngram") == "1" ? 1 : std::max(1, ple_ngram);
         eg_before = m.opt("eg_where", "before") != "after";
+        eg_signed_sqrt = m.opt("eg_gate", "signed_sqrt") != "sigmoid";
+        eg_reset_eos = m.opt("eg_eos", "reset") != "off";
     }
+    {   // Qwen4-Exp: sigmoid gate (NeMo AutoModel / Megatron-Bridge docs); Qwen3-Next / 3.5: silu
+        const bool q4 = arch.find("qwen4") != std::string::npos;
+        const std::string g = m.opt("dn_gate", "auto");
+        dn_gate_sigmoid = g == "auto" ? q4 : g == "sigmoid";
+    }
+    log.push_back(std::string("delta-net output gate: ") + (dn_gate_sigmoid ? "sigmoid(z)" : "silu(z)"));
     dbg_layers = std::atoi(m.opt("debug_layers", "-1").c_str());
     {
         const std::string sk = m.opt("debug_skip", "none");
@@ -272,9 +281,10 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
     }
     if (engram()) {
         char b[256];
-        std::snprintf(b, sizeof b, "n-gram memory: orders 2..%d, %d heads each, row dim %d, conv %d dilation %d, hash %s, pad id %lld, %s the layer",
+        std::snprintf(b, sizeof b, "n-gram memory: orders 2..%d, %d heads each, row dim %d, conv %d dilation %d, hash %s, pad id %lld, %s the layer, gate %s, eos %s",
                       ple_ngram, ple_heads, ple_dim, ple_convk, ple_dil, eg_hash == 1 ? "xor_old_first" : eg_hash == 2 ? "add_cur_first" : "xor_cur_first",
-                      (long long)ple_pad, eg_before ? "before" : "after");
+                      (long long)ple_pad, eg_before ? "before" : "after", eg_signed_sqrt ? "sigmoid(signed_sqrt)" : "sigmoid",
+                      eg_reset_eos ? "resets history" : "ignored");
         log.push_back(b);
     }
     if (idx_topk > 0) log.push_back("sparse attention indexer present (top " + std::to_string(idx_topk) + "): attention runs dense; exact only up to " +

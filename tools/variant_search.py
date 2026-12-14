@@ -14,7 +14,11 @@ and an ablation table (each kind of sublayer left out) for the best reading.
 
 Usage: python3 tools/variant_search.py MODEL.gguf --out DIR [--qe build/qe] [-n 64]
                                        [--depths 0,1,2,4,8,16,all] [--timeout 900] [--passes 1]
+                                       [--min-gain 0.01]
                                        [-- extra qe flags]
+
+--min-gain: keep a value only when it lowers the mean NLL by more than this (round 8 uses 0.05
+at full depth, because flips at shallow depths in round 7 were noise near random).
 
 Writes DIR/variant_search.json (every run) and DIR/best.map (a tensor map file for --map).
 Original code.
@@ -52,6 +56,9 @@ OPTIONS = [
     ("rope_style", ["adjacent"]),
     ("ssm_a", ["a", "a_log"]),
     ("router", ["softmax", "sigmoid_norm"]),
+    ("dn_gate", ["silu"]),
+    ("eg_gate", ["sigmoid"]),
+    ("eg_eos", ["off"]),
 ]
 
 
@@ -68,6 +75,7 @@ def main():
     out = arg("--out", "variant_search")
     qe = arg("--qe", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "qe"))
     n, timeout, passes = arg("-n", "64"), int(arg("--timeout", "900")), int(arg("--passes", "1"))
+    min_gain = float(arg("--min-gain", "0.01"))
     depths = [None if x == "all" else int(x) for x in arg("--depths", "0,1,2,4,8,16,all").split(",")]
     os.makedirs(out, exist_ok=True)
     text_path = os.path.join(out, "ppl_text.txt")
@@ -122,7 +130,7 @@ def main():
                     trial = dict(best)
                     trial[name] = v
                     s_ = score(trial, depth, tag="search")
-                    if s_ is not None and s_ < cur - 0.01:
+                    if s_ is not None and s_ < cur - min_gain:
                         best, cur, changed = trial, s_, True
                         print("  kept %s=%s (%s)" % (name, v, dname), flush=True)
             if not changed:

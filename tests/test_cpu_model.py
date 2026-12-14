@@ -258,7 +258,9 @@ class Ref:
             self.S[il][h] = S
             o[h] = S.T @ q[kh]
         zz = z.reshape(NV, DV)
-        o = np.stack([self.rms(o[h], W[p + "ssm_norm.weight"], plus_one=False) * zz[h] / (1 + np.exp(-zz[h])) for h in range(NV)])
+        # every toy says arch qwen4exp, whose delta-net output gate is sigmoid(z) (Qwen3-Next uses silu(z))
+        gate = lambda t: 1 / (1 + np.exp(-t))
+        o = np.stack([self.rms(o[h], W[p + "ssm_norm.weight"], plus_one=False) * gate(zz[h]) for h in range(NV)])
         return W[p + "ssm_out.weight"] @ o.reshape(-1)
 
     def ffn(self, il, x):
@@ -293,7 +295,18 @@ class Ref:
 
     def engram(self, il, H, pos):
         np, W, p = self.np, self.W, "blk.%d." % il
-        tok = lambda q: self.hist[q] if q >= 0 else PPAD
+        def tok(q):  # shift back from pos; history restarts after the eos (= pad) id
+            for r in range(pos - 1, q - 1, -1):
+                if r < 0:
+                    return PPAD
+                if self.hist[r] == PPAD:
+                    return PPAD
+            return self.hist[q]
+        seg0 = 0
+        for r in range(pos, max(0, pos - 3 * PN), -1):
+            if self.hist[r - 1] == PPAD:
+                seg0 = r
+                break
         e = []
         for o in range(2, PN + 1):
             mix = 0
@@ -310,13 +323,15 @@ class Ref:
         wq, wk, wc = (W[p + n].reshape(HN, D) for n in ("ple_norm_query.weight", "ple_norm_key.weight", "ple_norm_conv.weight"))
         cw = W[p + "ple_conv1d.weight"].reshape(HN, D, 4)
         for m in range(HN):
-            al = 1 / (1 + np.exp(-(rn(H[m], wq[m]) @ rn(k[m], wk[m])) / np.sqrt(D)))
+            sc = (rn(H[m], wq[m]) @ rn(k[m], wk[m])) / np.sqrt(D)
+            sc = np.sign(sc) * np.sqrt(abs(sc))  # signed square root
+            al = 1 / (1 + np.exp(-sc))
             u = al * v
             self.egc[(pos, m)] = rn(u, wc[m])
             y = np.zeros(D)
             for j in range(4):
                 q = pos - (3 - j) * PN
-                if q >= 0:
+                if q >= seg0:
                     y += cw[m, :, j] * self.egc[(q, m)]
             H[m] = H[m] + y / (1 + np.exp(-y)) + u
 
@@ -383,6 +398,8 @@ def main():
             skv["split.tensors.count"] = len(T)
             write_gguf(split_paths[i], skv, part)
         prompt = [int(t) for t in rng.integers(0, 256, 23)]
+        if variant == "real":
+            prompt[14] = PPAD  # an eos inside the prompt: the n-gram history and conv restart after it
         n = 12
         for kv_q8, extra, split in ((False, [], False), (True, [], False), (True, ["--expert-cache-gb", "0.0001"], False),
                                     (True, ["--expert-cache-gb", "0.0001", "--no-prefetch"], False),

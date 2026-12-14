@@ -494,7 +494,7 @@ void GpuModel::delta_mid(int il, View proj, View z, View ba, View out) {
     {
         Launch l;
         l.fn = "rms_norm_gate";
-        NormArgsH na{(uint32_t)dv, (uint32_t)nv, c.rms_eps, 0.0f, 1u, (uint32_t)dv};
+        NormArgsH na{(uint32_t)dv, (uint32_t)nv, c.rms_eps, 0.0f, c.dn_gate_sigmoid ? 3u : 1u, (uint32_t)dv};
         l.args = {B(do_), B(arena_, w.ssm_norm.off), B(*zsrc.b, zsrc.off), B(*out.b, out.off), V(na)};
         l.grid[0] = (uint32_t)nv;
         dev_->launch(l);
@@ -558,7 +558,7 @@ bool GpuModel::delta_seq(int il, int nt, uint32_t prow) {
     {
         Launch l;
         l.fn = "rms_norm_gate";  // rows are (token, v head); in place on PO2_
-        NormArgsH na{(uint32_t)dv, (uint32_t)(nv * nt), c.rms_eps, 0.0f, 1u, (uint32_t)dv};
+        NormArgsH na{(uint32_t)dv, (uint32_t)(nv * nt), c.rms_eps, 0.0f, c.dn_gate_sigmoid ? 3u : 1u, (uint32_t)dv};
         l.args = {B(PO2_), B(arena_, w.ssm_norm.off), B(PZ_), B(PO2_), V(na)};
         l.grid[0] = (uint32_t)(nv * nt);
         dev_->launch(l);

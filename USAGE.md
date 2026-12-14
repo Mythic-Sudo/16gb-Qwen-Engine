@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 8 run (one command, supersedes rounds 2 to 7)
+
+    ./run_round8.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
+
+About 1 hour (SKIP_SEARCH=1 skips the 25-minute search). Send back
+`results/round8_<host>_<time>.tar.gz`. New map options: `opt dn_gate silu` (old delta-net gate),
+`opt eg_gate sigmoid` (no signed square root), `opt eg_eos off` (no history reset at eos).
+
 ## Round 7 run (one command, supersedes rounds 2 to 6)
 
     ./run_round7.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf

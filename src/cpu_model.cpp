@@ -423,7 +423,8 @@ void CpuModel::delta_net(int il, const float* a, float* out) {
     for (int h = 0; h < nv; ++h) {
         float* oh = &o[(size_t)h * dv];
         rmsnorm(oh, L.get("ssm_norm"), oh, dv, false);
-        for (int j = 0; j < dv; ++j) oh[j] *= silu(z[(size_t)h * dv + j]);
+        if (cfg_.dn_gate_sigmoid) for (int j = 0; j < dv; ++j) oh[j] *= sigm(z[(size_t)h * dv + j]);
+        else for (int j = 0; j < dv; ++j) oh[j] *= silu(z[(size_t)h * dv + j]);
     }
     const GTensor* wo = L.get("ssm_out");
     matvec(wo, 0, wo->ne[1], o.data(), out);
@@ -694,7 +695,7 @@ bool CpuModel::engram_at(int il) const {
 // order o = 2..N and head h: hash the last o token ids with the per-position multipliers, take it
 // modulo the head's table size, add the head offset, read that 128-wide row of the shared table.
 // e = rows of all heads; k = W_K e (one key per stream), v = W_V e (shared);
-// alpha_m = sigmoid(<RMSNorm(H_m), RMSNorm(k_m)> / sqrt(d)); u_m = alpha_m v;
+// alpha_m = sigmoid(signed_sqrt(<RMSNorm(H_m), RMSNorm(k_m)> / sqrt(d))); u_m = alpha_m v;
 // c_m = RMSNorm(u_m); y_m = causal depthwise conv (kernel K, dilation) over c_m; H_m += silu(y_m) + u_m.
 void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
     const LayerDesc& L = cfg_.layers[il];
@@ -702,7 +703,24 @@ void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
     const int nh = (N - 1) * hp, E = nh * pd, K = cfg_.ple_convk, dil = cfg_.ple_dil;
     if ((int)eg_hist_.size() <= pos) eg_hist_.resize((size_t)pos + 1, 0);
     eg_hist_[(size_t)pos] = tok;
-    auto tok_at = [&](int p) -> int64_t { return p >= 0 ? (int64_t)eg_hist_[(size_t)p] : cfg_.ple_pad; };
+    // Token `shift` steps back; crossing the start of the sequence, or (eg_eos reset) passing a
+    // ple.eos_token_id token, gives the pad id (Megatron-Bridge docs: "Token shift steps back, or
+    // eos_token_id when that crosses a segment start").
+    const int64_t eos = cfg_.ple_eos;
+    auto back = [&](int shift) -> int64_t {
+        for (int j = 1; j <= shift; ++j) {
+            const int p = pos - j;
+            if (p < 0) return cfg_.ple_pad;
+            if (cfg_.eg_reset_eos && eos >= 0 && (int64_t)eg_hist_[(size_t)p] == eos) return eos;
+        }
+        return (int64_t)eg_hist_[(size_t)(pos - shift)];
+    };
+    auto tok_at = [&](int p) -> int64_t { return back(pos - p); };
+    // first position of the current segment (conv taps before it read zeros)
+    int seg0 = 0;
+    if (cfg_.eg_reset_eos && eos >= 0)
+        for (int p = pos; p > 0 && p > pos - (K - 1) * dil; --p)
+            if ((int64_t)eg_hist_[(size_t)(p - 1)] == eos) { seg0 = p; break; }
     const GTensor* pe = cfg_.gt("ple_embd");
     const uint64_t rb = qrow_bytes(pe->type, pd);
     std::vector<float> e((size_t)E, 0.f);
@@ -718,7 +736,12 @@ void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
         }
         for (int h = 0; h < hp; ++h) {
             const int hh = (o - 2) * hp + h;
-            const uint64_t row = (uint64_t)cfg_.ple_off[(size_t)hh] + mix % (uint64_t)cfg_.ple_vocab[(size_t)hh];
+            // signed int64 arithmetic with a positive remainder (NeMo AutoModel docs: "signed int64
+            // overflow, positive remainders"); identical to unsigned for xor, differs for add on overflow
+            const int64_t pm = (int64_t)cfg_.ple_vocab[(size_t)hh];
+            int64_t rem = (int64_t)mix % pm;
+            if (rem < 0) rem += pm;
+            const uint64_t row = (uint64_t)cfg_.ple_off[(size_t)hh] + (uint64_t)rem;
             QE_CHECK(file_.read_at(*pe, row * rb, raw.data(), rb), "n-gram table read failed");
             dequant_row(pe->type, raw.data(), &e[(size_t)hh * pd], pd);
         }
@@ -743,7 +766,9 @@ void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
         double dot = 0;
         for (int i = 0; i < d; ++i)
             dot += (double)(h[i] * sh * (vq[(size_t)m * d + i] + aq)) * (km[i] * sk * (vk[(size_t)m * d + i] + ak));
-        const float al = sigm((float)(dot / std::sqrt((double)d)));
+        double sc = dot / std::sqrt((double)d);
+        if (cfg_.eg_signed_sqrt) sc = sc < 0 ? -std::sqrt(-sc) : std::sqrt(sc);  // signed square root
+        const float al = sigm((float)sc);
         float* um = &u[(size_t)m * d];
         for (int i = 0; i < d; ++i) um[i] = al * v[i];
         const float su = rms(um);
@@ -753,7 +778,7 @@ void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
         float y = 0;
         for (int j = 0; j < K; ++j) {
             const int p = pos - (K - 1 - j) * dil;
-            if (p < 0) continue;
+            if (p < seg0) continue;
             y += cw[(size_t)ch * K + j] * eg_ring_[(size_t)(p % eg_ring_n_) * n * d + ch];
         }
         H[(size_t)ch] += silu(y) + u[(size_t)ch];

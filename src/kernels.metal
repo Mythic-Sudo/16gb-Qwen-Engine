@@ -515,7 +515,8 @@ kernel void rms_norm_rows(device const float* x [[buffer(0)]], device const floa
     for (uint i = lane; i < a.n; i += 32) yr[i] = xr[i] * sc * (a.has_w ? w[i] + a.add : 1.0f);
 }
 
-// y = rmsnorm(x) * w * silu(z)  (delta-net output gate; weights not zero-centered)
+// y = rmsnorm(x) * w * gate(z)  (delta-net output gate; weights not zero-centered)
+// gate: sigmoid(z) when bit 1 of has_w is set (Qwen4-Exp), else silu(z)
 kernel void rms_norm_gate(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
                           device const float* z [[buffer(2)]], device float* y [[buffer(3)]],
                           constant NormArgs& a [[buffer(4)]],
@@ -527,7 +528,8 @@ kernel void rms_norm_gate(device const float* x [[buffer(0)]], device const floa
     const float sc = rsqrt(s / float(a.n) + a.eps);
     for (uint i = lane; i < a.n; i += 32) {
         float zz = z[ulong(row) * a.stride + i];
-        y[ulong(row) * a.stride + i] = xr[i] * sc * (w[i] + a.add) * (zz / (1.0f + exp(-zz)));
+        const float sg = 1.0f / (1.0f + exp(-zz));
+        y[ulong(row) * a.stride + i] = xr[i] * sc * (w[i] + a.add) * ((a.has_w & 2u) ? sg : zz * sg);
     }
 }
 
@@ -562,7 +564,8 @@ kernel void kv_store_q8(device const float* k [[buffer(0)]], device const float*
     float m = 0;
     for (uint i = lane; i < d; i += 32) m = max(m, fabs(src[i]));
     m = simd_max(m);
-    const float s = m / 127.0f, inv = s > 0 ? 1.0f / s : 0.0f;
+    // exact IEEE division (fast-math division is approximate) so the cache matches the CPU quantizer bit for bit
+    const float s = precise::divide(m, 127.0f), inv = s > 0 ? precise::divide(1.0f, s) : 0.0f;
     device char* dst = (isv ? vc : kc) + (ulong(a.pos) * a.nkv + h) * d;
     for (uint i = lane; i < d; i += 32) dst[i] = char(rint(src[i] * inv));
     if (lane == 0) (isv ? vs : ks)[ulong(a.pos) * a.nkv + h] = s;
@@ -997,7 +1000,8 @@ kernel void kv_store_q8_seq(device const float* k [[buffer(0)]], device const fl
     float m = 0;
     for (uint i = lane; i < d; i += 32) m = max(m, fabs(src[i]));
     m = simd_max(m);
-    const float sc = m / 127.0f, inv = sc > 0 ? 1.0f / sc : 0.0f;
+    // exact IEEE division (fast-math division is approximate) so the cache matches the CPU quantizer bit for bit
+    const float sc = precise::divide(m, 127.0f), inv = sc > 0 ? precise::divide(1.0f, sc) : 0.0f;
     device char* dst = (isv ? vc : kc) + (ulong(pos) * a.nkv + h) * d;
     for (uint i = lane; i < d; i += 32) dst[i] = char(rint(src[i] * inv));
     if (lane == 0) (isv ? vs : ks)[ulong(pos) * a.nkv + h] = sc;

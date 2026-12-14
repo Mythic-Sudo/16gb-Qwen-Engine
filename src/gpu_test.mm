@@ -202,6 +202,18 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
                     !std::memcmp(vs.contents, rvs.data(), 4ull * store_check * nkv);
         if (T == 300) {
             std::printf("%s kv_store_q8 bit-identical to the CPU quantizer (%u tokens)\n", same ? "ok  " : "FAIL", store_check);
+            if (!same) {  // say how far off: differing int8 codes and the largest scale difference
+                size_t nk = (size_t)store_check * nkv * hd, nv = (size_t)store_check * nkv * hdv, bad = 0;
+                int worst = 0;
+                const int8_t *gk = (const int8_t*)kc.contents, *gv = (const int8_t*)vc.contents;
+                for (size_t i = 0; i < nk; ++i) if (gk[i] != rk[i]) { ++bad; worst = std::max(worst, std::abs(gk[i] - rk[i])); }
+                for (size_t i = 0; i < nv; ++i) if (gv[i] != rv[i]) { ++bad; worst = std::max(worst, std::abs(gv[i] - rv[i])); }
+                double sd = 0;
+                const float *gks = (const float*)ks.contents, *gvs = (const float*)vs.contents;
+                for (size_t i = 0; i < (size_t)store_check * nkv; ++i)
+                    sd = std::max(sd, (double)std::max(std::fabs(gks[i] - rks[i]), std::fabs(gvs[i] - rvs[i])));
+                std::printf("     %zu of %zu codes differ (largest by %d), largest scale difference %.3g\n", bad, nk + nv, worst, sd);
+            }
             fails += !same;
         }
         // fill the rest of the cache from the reference

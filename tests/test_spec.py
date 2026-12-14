@@ -8,7 +8,8 @@ CPU-thread shim (also with a 1-slot expert cache) and Metal on the Mac, and chec
     drafts are accepted and rejected at every position of a verify pass and ids still match,
   - prompt lookup proposes drafts on a repetitive prompt (ids identical, acceptance not required:
     a random toy model rarely repeats itself),
-  - a follow-up prompt that continues the generation reuses the same prefix as without drafts."""
+  - a follow-up prompt that continues the generation reuses at least the prefix it reuses without
+    drafts (a verify pass can leave a later checkpoint) and gives the same ids."""
 import os, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,7 +75,7 @@ def main():
             out2 = [int(x) for x in r2.stdout.split()[0].strip("[]").split(",") if x] if r2.returncode == 0 else None
             m2 = re.search(r"(\d+) of (\d+) drafts accepted", r2.stderr)
             lookup = "prompt lookup %s drafts, ids %s" % (m2.group(2) if m2 else "0", "same" if out2 == out0 else "DIFFER")
-            ok = out0 == out1 and out2 == out0 and acc > 0 and acc < dr and rr > 0 and reuse(r0b.stderr) == reuse(r1.stderr) and same_follow
+            ok = out0 == out1 and out2 == out0 and acc > 0 and acc < dr and rr > 0 and all(b >= a for a, b in zip(reuse(r0b.stderr), reuse(r1.stderr))) and len(reuse(r1.stderr)) == len(reuse(r0b.stderr)) and same_follow
             print("test_spec: %-5s %-20s oracle drafts: ids %s, %d passes, %d of %d accepted, %d re-runs, follow-up reuse %s vs %s, "
                   "follow-up ids %s; %s %s" % (variant, name, "same" if out0 == out1 else "DIFFER", passes, acc, dr, rr, reuse(r1.stderr),
                                               reuse(r0b.stderr), "same" if same_follow else "DIFFER", lookup, "OK" if ok else "FAIL"))
