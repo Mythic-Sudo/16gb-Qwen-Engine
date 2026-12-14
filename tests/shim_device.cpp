@@ -96,19 +96,22 @@ static std::map<std::string, Fn>& table() {
     t["add_scaled"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) { add_scaled(P<float>(l, 0), P<float>(l, 1), *P<float>(l, 2), g.x); }, true);
     };
+    t["copy_rows"] = [](const Launch& l) {
+        run(l, [&](uint3, uint, uint, uint, uint3 g) { copy_rows(P<float>(l, 0), P<float>(l, 1), *P<RowCopyArgs>(l, 2), uint2{g.x, g.y}); }, true);
+    };
     t["gr_norm"] = [](const Launch& l) {
         run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
             gr_norm(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), g.x, lane);
         });
     };
     t["gr_gate"] = [](const Launch& l) {
-        run(l, [&](uint3, uint, uint, uint, uint3 g) { gr_gate(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), g.x); }, true);
+        run(l, [&](uint3, uint, uint, uint, uint3 g) { gr_gate(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), uint2{g.x, g.y}); }, true);
     };
     t["gr_mix"] = [](const Launch& l) {
-        run(l, [&](uint3, uint, uint, uint, uint3 g) { gr_mix(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), g.x); }, true);
+        run(l, [&](uint3, uint, uint, uint, uint3 g) { gr_mix(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), uint2{g.x, g.y}); }, true);
     };
     t["gr_post"] = [](const Launch& l) {
-        run(l, [&](uint3, uint, uint, uint, uint3 g) { gr_post(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), g.x); }, true);
+        run(l, [&](uint3, uint, uint, uint, uint3 g) { gr_post(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), uint2{g.x, g.y}); }, true);
     };
     t["rms_norm_rows"] = [](const Launch& l) {
         run(l, [&](uint3 g, uint, uint lane, uint, uint3) {

@@ -14,7 +14,7 @@
 #
 #   ./run_round9.sh /path/to/model-00001-of-00002.gguf
 #
-# Takes about 1.5 hours. Optional environment:
+# Takes about 1.5 to 2 hours. Optional environment:
 #   REF_BIN_DIR=dir   folder holding llama-server / llama-perplexity (otherwise searched for)
 #   SKIP_REF=1        skip the reference engine steps
 #   SKIP_SEARCH=1     skip the variant search (about 30 minutes)
@@ -181,6 +181,15 @@ cat src/cpu_model.cpp HANDOFF.md NOTES.md 2>/dev/null | head -c 200000 >"$OUT/lo
 PROMPT=$(python3 -c "import sys; print(open(sys.argv[1], errors='replace').read()[:int(sys.argv[2])*4])" "$OUT/long_prompt.txt" "$PF_TOKENS")
 limit 3600 "$M/prefill_real.txt" ./build/qe run "$MODEL" -p "$PROMPT" -n 32 --map "$GBEST" $G --json "$M/prefill_real.json"
 grep prefill "$M/prefill_real.txt.err" | tee -a "$LOG"
+# the same prompt token by token (the round 8 path): the chunked prompt must give the same ids
+limit 3600 "$M/prefill_real_tbt.txt" ./build/qe run "$MODEL" -p "$PROMPT" -n 32 --map "$GBEST" $G --prefill-chunk 0 --json "$M/prefill_real_tbt.json"
+grep prefill "$M/prefill_real_tbt.txt.err" | tee -a "$LOG"
+# a 15k-token prompt (the target size), chunked; prompt speed and peak memory
+PROMPT15=$(python3 -c "import sys; t=open(sys.argv[1], errors='replace').read(); print((t * 4)[:60000])" "$OUT/long_prompt.txt")
+limit 1800 "$M/prefill_15k.txt" ./build/qe run "$MODEL" -p "$PROMPT15" -n 16 --map "$GBEST" $G --json "$M/prefill_15k.json"
+grep prefill "$M/prefill_15k.txt.err" | tee -a "$LOG"
+if cmp -s "$M/prefill_real.txt" "$M/prefill_real_tbt.txt"; then echo "chunked prompt: same ids as token by token" | tee -a "$LOG"
+else echo "chunked prompt: ids DIFFER from token by token (see prefill_real*.txt)" | tee -a "$LOG"; fi
 
 step "summary"
 python3 - "$OUT" <<'PY' | tee "$OUT/summary.txt" | tee -a "$LOG"
@@ -227,7 +236,7 @@ except Exception as e:
 for n in ("gen_short_s0", "gen_story_s0", "gen_chat_s0", "gen_chat_s4", "best_story", "best_chat"):
     try: print("%s: %r" % (n, open(os.path.join(m, n + ".text"), errors="replace").read()[:300]))
     except OSError: print("%s: no result" % n)
-for n in ("decode_0", "decode_0_hostgr", "decode_2000", "prefill_real"):
+for n in ("decode_0", "decode_0_hostgr", "decode_2000", "prefill_real", "prefill_real_tbt", "prefill_15k"):
     try:
         d = json.load(open(os.path.join(m, n + ".json")))
         r = rss(os.path.join(m, n + ".txt"))

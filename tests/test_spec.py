@@ -38,8 +38,9 @@ def main():
         return 0
     fails = 0
     tmp = tempfile.mkdtemp()
-    for variant in ("flat", "qkvz"):
-        rng = np.random.default_rng(77 if variant == "flat" else 78)
+    variants = os.environ.get("QE_SPEC_VARIANTS", "flat,qkvz,real").split(",")
+    for variant in variants:
+        rng = np.random.default_rng({"flat": 77, "qkvz": 78}.get(variant, 79))
         kv, T, _ = tc.build(np, quants, rng, variant)
         path = os.path.join(tmp, "toy_spec_%s.gguf" % variant)
         write_gguf(path, kv, T)

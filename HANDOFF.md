@@ -64,8 +64,9 @@ Reading the results, in order:
 - `drops`: layers whose removal lowers the error; look at that layer kind's math first.
 - Variant search: any new option kept (delta-net beta/q-scale/l2, mixer reduce, down scale).
 - Speed: decode_0 against decode_0_hostgr shows what the device gated residual gained, and the
-  two must give the same ids. Next speed steps: the MoE routing sync per layer, then batched
-  prefill with the gated residual and n-gram memory (prefill still runs token by token).
+  two must give the same ids. prefill_real and prefill_15k show the chunked prompt speed;
+  prefill_real_tbt is the same prompt token by token and should give the same ids. Next speed
+  step: the MoE routing sync per layer (40 per token), then the n-gram gate on the device.
 
 ## Round 8 (`./run_round8.sh model-00001-of-00002.gguf`)
 

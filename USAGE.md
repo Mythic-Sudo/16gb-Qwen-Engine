@@ -43,7 +43,7 @@ table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 mi
 
     ./run_round9.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
 
-About 1.5 hours. Send back `results/round9_<host>_<time>.tar.gz`. Optional: `SKIP_SEARCH=1`,
+About 1.5 to 2 hours. Send back `results/round9_<host>_<time>.tar.gz`. Optional: `SKIP_SEARCH=1`,
 `SKIP_DROP=1` (per-layer scan), `SKIP_REF=1` (no llama.cpp comparison), `REF_BIN_DIR=...`
 (folder with llama-server and llama-perplexity, if the script does not find them).
 New flags: `--host-gr` (gated-residual math on the CPU, the round 8 path). `qe ppl` takes

@@ -110,6 +110,9 @@ protected:
     bool zero_centred(const GTensor* w);  // gated-residual / n-gram norm weights stored as w (scale 1+w)
     // n-gram memory (Engram-style) of layer il at position pos, added to the streams H
     void engram(int il, int pos, int32_t tok, std::vector<float>& H);
+    int engram_dim() const;
+    void engram_gather(int pos, int32_t tok, float* e);
+    void engram_apply(int il, int pos, const float* k, const float* v, float* H);
     bool engram_at(int il) const;
     std::vector<int32_t> eg_hist_;  // token at each position (n-gram keys)
     std::vector<float> eg_ring_;    // normed gated values of the last eg_ring_n_ positions (conv input)

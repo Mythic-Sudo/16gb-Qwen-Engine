@@ -702,8 +702,20 @@ bool CpuModel::engram_at(int il) const {
 // c_m = RMSNorm(u_m); y_m = causal depthwise conv (kernel K, dilation) over c_m; H_m += silu(y_m) + u_m.
 void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
     const LayerDesc& L = cfg_.layers[il];
-    const int n = cfg_.hc_n, d = cfg_.n_embd, pd = cfg_.ple_dim, N = cfg_.ple_ngram, hp = cfg_.ple_heads;
-    const int nh = (N - 1) * hp, E = nh * pd, K = cfg_.ple_convk, dil = cfg_.ple_dil;
+    const int n = cfg_.hc_n, d = cfg_.n_embd;
+    std::vector<float> e((size_t)engram_dim()), k((size_t)n * d), v((size_t)d);
+    engram_gather(pos, tok, e.data());
+    matvec(L.get("eg_key"), 0, (int64_t)n * d, e.data(), k.data());
+    matvec(L.get("eg_value"), 0, d, e.data(), v.data());
+    engram_apply(il, pos, k.data(), v.data(), H.data());
+}
+
+int CpuModel::engram_dim() const { return (cfg_.ple_ngram - 1) * cfg_.ple_heads * cfg_.ple_dim; }
+
+// table rows of the hashed n-grams ending at pos (records tok in the history); e: engram_dim() floats
+void CpuModel::engram_gather(int pos, int32_t tok, float* eo) {
+    const int pd = cfg_.ple_dim, N = cfg_.ple_ngram, hp = cfg_.ple_heads;
+    const int nh = (N - 1) * hp, E = nh * pd;
     if ((int)eg_hist_.size() <= pos) eg_hist_.resize((size_t)pos + 1, 0);
     eg_hist_[(size_t)pos] = tok;
     // Token `shift` steps back; crossing the start of the sequence, or (eg_eos reset) passing a
@@ -719,14 +731,10 @@ void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
         return (int64_t)eg_hist_[(size_t)(pos - shift)];
     };
     auto tok_at = [&](int p) -> int64_t { return back(pos - p); };
-    // first position of the current segment (conv taps before it read zeros)
-    int seg0 = 0;
-    if (cfg_.eg_reset_eos && eos >= 0)
-        for (int p = pos; p > 0 && p > pos - (K - 1) * dil; --p)
-            if ((int64_t)eg_hist_[(size_t)(p - 1)] == eos) { seg0 = p; break; }
     const GTensor* pe = cfg_.gt("ple_embd");
     const uint64_t rb = qrow_bytes(pe->type, pd);
-    std::vector<float> e((size_t)E, 0.f);
+    std::fill(eo, eo + E, 0.f);
+    float* e = eo;
     std::vector<uint8_t> raw(rb);
     for (int o = 2; o <= N; ++o) {
         if (pos - (o - 1) < 0 && cfg_.ple_pad < 0) continue;  // incomplete n-gram, no pad id: zero rows
@@ -746,12 +754,21 @@ void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
             if (rem < 0) rem += pm;
             const uint64_t row = (uint64_t)cfg_.ple_off[(size_t)hh] + (uint64_t)rem;
             QE_CHECK(file_.read_at(*pe, row * rb, raw.data(), rb), "n-gram table read failed");
-            dequant_row(pe->type, raw.data(), &e[(size_t)hh * pd], pd);
+            dequant_row(pe->type, raw.data(), e + (size_t)hh * pd, pd);
         }
     }
-    std::vector<float> k((size_t)n * d), v((size_t)d), qn((size_t)d), kn((size_t)d);
-    matvec(L.get("eg_key"), 0, (int64_t)n * d, e.data(), k.data());
-    matvec(L.get("eg_value"), 0, d, e.data(), v.data());
+}
+
+// key gate per stream, value, conv over the recent gated values; adds into the n streams H
+void CpuModel::engram_apply(int il, int pos, const float* k, const float* v, float* H) {
+    const LayerDesc& L = cfg_.layers[il];
+    const int n = cfg_.hc_n, d = cfg_.n_embd, K = cfg_.ple_convk, dil = cfg_.ple_dil;
+    const int64_t eos = cfg_.ple_eos;
+    // first position of the current segment (conv taps before it read zeros)
+    int seg0 = 0;
+    if (cfg_.eg_reset_eos && eos >= 0)
+        for (int p = pos; p > 0 && p > pos - (K - 1) * dil; --p)
+            if ((int64_t)eg_hist_[(size_t)(p - 1)] == eos) { seg0 = p; break; }
     const GTensor *wq = L.get("eg_norm_q"), *wk = L.get("eg_norm_k"), *wc = L.get("eg_norm_c");
     const std::vector<float>&vq = vec(wq), &vk = vec(wk), &vc = vec(wc), &cw = vec(L.get("eg_conv"));
     const float aq = zero_centred(wq) ? 1.f : 0.f, ak = zero_centred(wk) ? 1.f : 0.f, ac = zero_centred(wc) ? 1.f : 0.f;
@@ -763,7 +780,7 @@ void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
     float* cur = &eg_ring_[(size_t)(pos % eg_ring_n_) * n * d];
     std::vector<float> u((size_t)n * d);
     for (int m = 0; m < n; ++m) {
-        const float* h = &H[(size_t)m * d];
+        const float* h = H + (size_t)m * d;
         const float* km = &k[(size_t)m * d];
         const float sh = rms(h), sk = rms(km);
         double dot = 0;
@@ -784,7 +801,7 @@ void CpuModel::engram(int il, int pos, int32_t tok, std::vector<float>& H) {
             if (p < seg0) continue;
             y += cw[(size_t)ch * K + j] * eg_ring_[(size_t)(p % eg_ring_n_) * n * d + ch];
         }
-        H[(size_t)ch] += silu(y) + u[(size_t)ch];
+        H[ch] += silu(y) + u[(size_t)ch];
     }
 }
 

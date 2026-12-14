@@ -334,6 +334,18 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - 64 (failure, fixed): the first device version gave wrong logits on the toy model, because the
   GEMV kernels need input lengths in whole 32-value blocks and the toy rank was 8. The engine now
   checks this and keeps the CPU path when it fails.
+- 65 (kept): prompt chunks run layer-major on the device for this model too. Before, the gated
+  residual, the n-gram memory and the flat `[q|k|v|z]` projection sent every prompt token through
+  the per-token path (round 8: 12.4 t/s on a 2544-token prompt). Now the gated residual runs per
+  chunk (GEMMs for the down and up projections), the flat projection's z block is copied out for
+  the chunk delta-net kernels, and the n-gram memory runs per chunk with one sync at its layer.
+  Toy model on the shim: same greedy ids chunked and token by token. Real-model prompt speed is
+  unmeasured; the round measures it at about 2000 and about 15000 tokens and compares the ids with
+  a token-by-token run.
+- 66 (kept): the n-gram memory's key and value projections (about 41 MB of BF16 weights read per
+  token) moved from the CPU to the device: the table rows are gathered on the CPU when the token or
+  chunk starts, the projections run as a GEMV or GEMM at its layer, and only the gate and the short
+  convolution stay on the CPU. Same logits on the toy model.
 
 ## Failures and fixes so far
 

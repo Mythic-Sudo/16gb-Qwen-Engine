@@ -65,12 +65,16 @@ private:
         uint64_t exp_arena_off[4] = {0, 0, 0, 0};  // without the cache: gate, up, gate_up, down tensor offsets
         uint64_t exp_stride[4] = {0, 0, 0, 0};
         GrW gr_attn, gr_ffn;
+        W eg_key, eg_value;  // n-gram memory key / value projections (device path)
     };
 
     W add_weight(const GTensor* t, bool as_vec);
     GrW add_gr(const GTensor* norm, const GTensor* down, const GTensor* up);
-    void gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates);
-    void gr_post_dev(const DBuf& out);
+    // nt == 0: one decode token (H_, XN_, ...); nt > 0: the first nt rows of a prompt chunk (PH_, PXN_, ...)
+    void gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt = 0);
+    void gr_post_dev(const DBuf& out, int nt = 0);
+    void host_engram_rows(int il, const int32_t* toks, int pos0, int nt);
+    bool chunk_ok() const;
     void gemv(const W& w, const DBuf& x, uint64_t xoff, const DBuf& y, uint64_t yoff);
     void gemv_raw(uint32_t type, const DBuf& wbuf, const DBuf& offs, uint64_t offs_at, int nmat, uint32_t nrows, uint32_t ncols,
                   uint64_t row_bytes, uint32_t x_stride, uint32_t y_stride, const DBuf& x, uint64_t xoff, const DBuf& y, uint64_t yoff);
@@ -103,6 +107,11 @@ private:
     GrW gr_out_;
     bool dev_gr_ = false;  // gated residual runs on the device (H_ holds the streams)
     DBuf H_, XN_, DW_, R_, G_, WG_;
+    DBuf PH_, PXN_, PDW_, PR_, PG_, PWG_;  // the same for prompt chunks
+    bool dev_eg_ = false;  // n-gram key / value projections on the device (gather and gate stay on the CPU)
+    DBuf EGE_, EGK_, EGV_, PEGE_, PEGK_, PEGV_;
+    void engram_dev(int il, const int32_t* toks, int pos0, int nt);
+    uint32_t gr_rows_ = 0, gr_rank_ = 0;  // largest down rows / rank
     // arena of resident weights (host memory wrapped as one device buffer)
     uint8_t* arena_host_ = nullptr;
     uint64_t arena_bytes_ = 0;

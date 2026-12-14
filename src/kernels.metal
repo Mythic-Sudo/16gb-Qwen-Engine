@@ -806,19 +806,28 @@ kernel void router_topk(device const float* logits [[buffer(0)]], device int* id
 }
 
 // x += y * scale (residual add with optional weight)
+// y[t*n + i] = x[t*xs + i] for i < n (gid.y = row): pulls a column block out of wider rows
+struct RowCopyArgs { uint n; uint xs; };
+kernel void copy_rows(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant RowCopyArgs& a [[buffer(2)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= a.n) return;
+    y[ulong(gid.y) * a.n + gid.x] = x[ulong(gid.y) * a.xs + gid.x];
+}
+
 // ================================================================ gated residual (qwen4exp hyper-connections)
 // The n residual streams live on the device as H (n rows of d floats). Read for a sublayer:
 //   xn_i = RMSNorm(H_i) * (w_i + add);  dw = W_down xn (scaled by dinv here);  r = silu(dw[roff..])
 //   g = W_up r;  in = rinv * sum_i sigmoid(g_i) * xn_i;  write gate_i = 2 sigmoid(dw[woff + i])
 // Post step after the sublayer: H_i += gate_i * out.
-struct GrArgs { uint d; uint n; uint R; uint roff; uint woff; uint has_w; float dinv; float rinv; float eps; float add; };
+// Prompt chunks: grid y (or the row index of gr_norm) walks the tokens; dws = floats per token in dw.
+struct GrArgs { uint d; uint n; uint R; uint roff; uint woff; uint has_w; float dinv; float rinv; float eps; float add; uint dws; };
 
-// one simdgroup per stream: xn row i = H row i normed, times its own weight row
+// one simdgroup per (token, stream) row: xn row = H row normed, times the weight row of its stream
 kernel void gr_norm(device const float* H [[buffer(0)]], device const float* w [[buffer(1)]], device float* xn [[buffer(2)]],
                     constant GrArgs& a [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]]) {
     device const float* h = H + ulong(row) * a.d;
-    device const float* wr = w + ulong(row) * a.d;
+    device const float* wr = w + ulong(row % a.n) * a.d;
     device float* y = xn + ulong(row) * a.d;
     float s = 0;
     for (uint i = lane; i < a.d; i += 32) s += h[i] * h[i];
@@ -829,7 +838,11 @@ kernel void gr_norm(device const float* H [[buffer(0)]], device const float* w [
 
 // threads 0..R-1: r = silu(dinv * dw[roff + j]); threads R..R+n-1: write gates
 kernel void gr_gate(device const float* dw [[buffer(0)]], device float* r [[buffer(1)]], device float* wg [[buffer(2)]],
-                    constant GrArgs& a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+                    constant GrArgs& a [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x;
+    dw += ulong(gid.y) * a.dws;
+    r += ulong(gid.y) * a.R;
+    wg += ulong(gid.y) * a.n;
     if (i < a.R) {
         const float v = dw[a.roff + i] * a.dinv;
         r[i] = v / (1.0f + exp(-v));
@@ -841,8 +854,12 @@ kernel void gr_gate(device const float* dw [[buffer(0)]], device float* r [[buff
 
 // in[k] = rinv * sum_i sigmoid(g[i*d + k]) * xn[i*d + k]
 kernel void gr_mix(device const float* g [[buffer(0)]], device const float* xn [[buffer(1)]], device float* in [[buffer(2)]],
-                   constant GrArgs& a [[buffer(3)]], uint k [[thread_position_in_grid]]) {
+                   constant GrArgs& a [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint k = gid.x;
     if (k >= a.d) return;
+    g += ulong(gid.y) * a.n * a.d;
+    xn += ulong(gid.y) * a.n * a.d;
+    in += ulong(gid.y) * a.d;
     float acc = 0;
     for (uint i = 0; i < a.n; ++i) {
         const ulong o = ulong(i) * a.d + k;
@@ -853,9 +870,10 @@ kernel void gr_mix(device const float* g [[buffer(0)]], device const float* xn [
 
 // H[i*d + k] += wg[i] * t[k]
 kernel void gr_post(device float* H [[buffer(0)]], device const float* wg [[buffer(1)]], device const float* t [[buffer(2)]],
-                    constant GrArgs& a [[buffer(3)]], uint idx [[thread_position_in_grid]]) {
+                    constant GrArgs& a [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint idx = gid.x;
     if (idx >= a.n * a.d) return;
-    H[idx] += wg[idx / a.d] * t[idx % a.d];
+    H[ulong(gid.y) * a.n * a.d + idx] += wg[ulong(gid.y) * a.n + idx / a.d] * t[ulong(gid.y) * a.d + idx % a.d];
 }
 
 kernel void add_scaled(device float* x [[buffer(0)]], device const float* y [[buffer(1)]],
