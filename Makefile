@@ -84,9 +84,10 @@ build/tensor_map_def.inc: src/tensor_map.def | build
 build/arch.o: build/tensor_map_def.inc
 
 # Metal shader source is embedded as a string and compiled at runtime (no Metal toolchain needed)
-build/metal_kernels.inc: src/kernels.metal src/kernels_mpp.metal src/iq_tables.inc tools/embed.py | build
+build/metal_kernels.inc: src/kernels.metal src/kernels_mpp.metal src/kernels_mpp_attn.metal src/iq_tables.inc tools/embed.py | build
 	python3 tools/embed.py src/kernels.metal QE_METAL_SRC > $@
 	python3 tools/embed.py src/kernels_mpp.metal QE_METAL_MPP_SRC >> $@
+	python3 tools/embed.py src/kernels_mpp_attn.metal QE_METAL_ATT_SRC >> $@
 
 build/test_msl_logic: tests/test_msl_logic.cpp src/kernels.metal src/iq_tables.inc tests/msl_check.sh $(CORE_OBJ) | build
 	bash tests/msl_check.sh

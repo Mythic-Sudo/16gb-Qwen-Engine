@@ -25,43 +25,60 @@ bool MetalCtx::init(std::string* err) {
     return true;
 }
 
-bool MetalCtx::load_optional() {
-    if (opt_tried) return lib_opt != nil;
-    opt_tried = true;
-    if (getenv("QE_NO_TENSOR_OPS")) { opt_err = "turned off by QE_NO_TENSOR_OPS"; return false; }
+// Compiles kernels.metal plus one extra source as Metal 4.0. Returns nil (and sets *why) on failure.
+static id<MTLLibrary> compile_metal4(id<MTLDevice> dev, const char* const* extra, size_t nextra, const char* what,
+                                     std::string* why) {
     auto t0 = std::chrono::steady_clock::now();
     std::string src;
     for (const char* part : QE_METAL_SRC_PARTS) src += part;
     src += "\n";
-    for (const char* part : QE_METAL_MPP_SRC_PARTS) src += part;
+    for (size_t i = 0; i < nextra; ++i) src += extra[i];
     MTLCompileOptions* o = [MTLCompileOptions new];
     @try {
         o.languageVersion = (MTLLanguageVersion)((4u << 16) | 0u);  // Metal 4.0: tensor operations
     } @catch (NSException* ex) {
-        opt_err = "this OS has no Metal 4 shading language";
-        std::fprintf(stderr, "metal: optional tensor-op kernels unavailable: %s\n", opt_err.c_str());
-        return false;
+        *why = "this OS has no Metal 4 shading language";
+        std::fprintf(stderr, "metal: optional %s unavailable: %s\n", what, why->c_str());
+        return nil;
     }
     NSError* e = nil;
-    lib_opt = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:o error:&e];
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:o error:&e];
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (!lib_opt) {
-        opt_err = e ? e.localizedDescription.UTF8String : "unknown compile error";
-        std::string shown = opt_err.size() > 1500 ? opt_err.substr(0, 1500) + " ..." : opt_err;
+    if (!lib) {
+        *why = e ? e.localizedDescription.UTF8String : "unknown compile error";
+        std::string shown = why->size() > 1500 ? why->substr(0, 1500) + " ..." : *why;
         for (char& c : shown) if (c == '\n') c = ' ';
-        std::fprintf(stderr, "metal: optional tensor-op kernels unavailable: %s\n", shown.c_str());
-        return false;
+        std::fprintf(stderr, "metal: optional %s unavailable: %s\n", what, shown.c_str());
+        return nil;
     }
-    std::fprintf(stderr, "metal: optional tensor-op kernels compiled (%.1f s)\n", sec);
-    return true;
+    std::fprintf(stderr, "metal: optional %s compiled (%.1f s)\n", what, sec);
+    return lib;
+}
+
+bool MetalCtx::load_optional() {
+    if (opt_tried) return lib_opt != nil;
+    opt_tried = true;
+    if (getenv("QE_NO_TENSOR_OPS")) { opt_err = "turned off by QE_NO_TENSOR_OPS"; return false; }
+    lib_opt = compile_metal4(dev, QE_METAL_MPP_SRC_PARTS, sizeof(QE_METAL_MPP_SRC_PARTS) / sizeof(QE_METAL_MPP_SRC_PARTS[0]),
+                             "tensor-op kernels", &opt_err);
+    return lib_opt != nil;
+}
+
+bool MetalCtx::load_att() {
+    if (att_tried) return lib_att != nil;
+    att_tried = true;
+    if (getenv("QE_NO_TENSOR_OPS")) { att_err = "turned off by QE_NO_TENSOR_OPS"; return false; }
+    lib_att = compile_metal4(dev, QE_METAL_ATT_SRC_PARTS, sizeof(QE_METAL_ATT_SRC_PARTS) / sizeof(QE_METAL_ATT_SRC_PARTS[0]),
+                             "tensor-op attention kernels", &att_err);
+    return lib_att != nil;
 }
 
 id<MTLComputePipelineState> MetalCtx::pipe(const std::string& name) {
     auto it = pipes.find(name);
     if (it != pipes.end()) return it->second;
-    const bool opt = name.compare(0, 6, "gemmm_") == 0;
-    if (opt && !load_optional()) { pipes[name] = nil; return nil; }
-    id<MTLFunction> fn = [(opt ? lib_opt : lib) newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+    const bool opt = name.compare(0, 6, "gemmm_") == 0, att = name.compare(0, 5, "attm_") == 0;
+    if ((opt && !load_optional()) || (att && !load_att())) { pipes[name] = nil; return nil; }
+    id<MTLFunction> fn = [(opt ? lib_opt : att ? lib_att : lib) newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
     if (!fn) {
         std::fprintf(stderr, "metal: kernel %s not found in the library\n", name.c_str());
         pipes[name] = nil;

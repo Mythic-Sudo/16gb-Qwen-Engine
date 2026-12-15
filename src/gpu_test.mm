@@ -439,6 +439,96 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
                               kn.c_str(), T, nt, okm ? "true" : "false", m1 * 1e3, s1 * 1e3);
                 *js += b;
             }
+            // round 20: tensor-op kernel (attm_256, 8 tokens per threadgroup of 8 simdgroups) with the
+            // chunk above and with one chunk for all keys; checks the first and the last token
+            {
+                auto refk = [&](uint32_t nk) {  // reference output for the shared query over the first nk keys
+                    std::vector<float> r(nh * hdv);
+                    for (uint32_t h = 0; h < nh; ++h) {
+                        const uint32_t kh = h / G;
+                        std::vector<double> sc(nk);
+                        double mx = -1e300, L = 0;
+                        for (uint32_t t = 0; t < nk; ++t) {
+                            double sum = 0;
+                            const int8_t* kr = &rk[((size_t)t * nkv + kh) * hd];
+                            for (uint32_t d = 0; d < hd; ++d) sum += (double)qp[h * 2 * hd + d] * kr[d];
+                            sc[t] = sum * rks[t * nkv + kh] * scale;
+                            mx = std::max(mx, sc[t]);
+                        }
+                        for (auto& v : sc) { v = std::exp(v - mx); L += v; }
+                        std::vector<double> o(hdv, 0.0);
+                        for (uint32_t t = 0; t < nk; ++t) {
+                            const int8_t* vr = &rv[((size_t)t * nkv + kh) * hdv];
+                            const double w = sc[t] * rvs[t * nkv + kh];
+                            for (uint32_t d = 0; d < hdv; ++d) o[d] += w * vr[d];
+                        }
+                        for (uint32_t d = 0; d < hdv; ++d) {
+                            const double g = qp[h * 2 * hd + hd + d];
+                            r[h * hdv + d] = (float)(o[d] / L / (1 + std::exp(-g)));
+                        }
+                    }
+                    return r;
+                };
+                const std::vector<float> ref0 = refk(T0);
+                id<MTLComputePipelineState> pa = m.pipe("attm_256");
+                if (pa == nil || pa.maxTotalThreadsPerThreadgroup < 256) {
+                    std::printf("skip attm_256 (tensor-op attention: %s)\n", pa == nil ? (m.att_err.empty() ? "not compiled" : m.att_err.substr(0, 300).c_str()) : "max threads below 256");
+                } else {
+                    id<MTLBuffer> qh = m.buffer(2ull * nt * nkv * 8 * hd);
+                    for (uint32_t chx : {ch, T}) {
+                        const uint32_t ncx = (T + chx - 1) / chx;
+                        id<MTLBuffer> pox = m.buffer(4ull * nt * nh * ncx * hdv), pmlx = m.buffer(8ull * nt * nh * ncx);
+                        AttnArgsH ax{nh, nkv, hd, hdv, T0, chx, scale, 2 * hd};
+                        SeqArgsH sx{nt, qrow, ncx, 0};
+                        CombSeqH csx{nt, T0, chx, ncx, qrow, nh * hdv};
+                        std::memset(o3.contents, 0, o3.length);
+                        auto bq = [&](id<MTLComputeCommandEncoder> e) {
+                            [e setBuffer:qs offset:0 atIndex:0]; [e setBuffer:qh offset:0 atIndex:1];
+                            [e setBytes:&ax length:sizeof ax atIndex:2]; [e setBytes:&sx length:sizeof sx atIndex:3];
+                        };
+                        auto ba = [&](id<MTLComputeCommandEncoder> e) {
+                            [e setBuffer:qh offset:0 atIndex:0]; [e setBuffer:kc offset:0 atIndex:1];
+                            [e setBuffer:ks offset:0 atIndex:2]; [e setBuffer:vc offset:0 atIndex:3];
+                            [e setBuffer:vs offset:0 atIndex:4]; [e setBuffer:pox offset:0 atIndex:5];
+                            [e setBuffer:pmlx offset:0 atIndex:6]; [e setBytes:&ax length:sizeof ax atIndex:7];
+                            [e setBytes:&sx length:sizeof sx atIndex:8];
+                        };
+                        auto bc = [&](id<MTLComputeCommandEncoder> e) {
+                            [e setBuffer:pox offset:0 atIndex:0]; [e setBuffer:pmlx offset:0 atIndex:1];
+                            [e setBuffer:qs offset:4 * hd atIndex:2]; [e setBuffer:o3 offset:0 atIndex:3];
+                            [e setBytes:&ca length:sizeof ca atIndex:4]; [e setBytes:&csx length:sizeof csx atIndex:5];
+                        };
+                        const MTLSize ga = MTLSizeMake(nkv, ncx, (nt + 7) / 8), ta = MTLSizeMake(256, 1, 1);
+                        double sq = run_k(m, "attm_qh", bq, MTLSizeMake(hd, 8 * nkv, nt), MTLSizeMake(256, 1, 1), true, 0, 1);
+                        run_k(m, "attm_256", ba, ga, ta, false, 25600, 1);
+                        run_k(m, "attn_seq_combine", bc, MTLSizeMake(hdv, nh, nt), MTLSizeMake(64, 1, 1), true, 0, 1);
+                        const double eL = max_rel_err((float*)o3.contents + (size_t)(nt - 1) * nh * hdv, ref.data(), ref.size());
+                        const double e0 = max_rel_err((float*)o3.contents, ref0.data(), ref0.size());
+                        const double ta1 = run_k(m, "attm_256", ba, ga, ta, false, 25600, 3);
+                        // matrix-unit kernel with the same chunk, for the time
+                        const uint32_t tgm = (16 * 256 + 8 * 320) * 4;
+                        auto bm = [&](id<MTLComputeCommandEncoder> e) {
+                            [e setBuffer:qs offset:0 atIndex:0]; [e setBuffer:kc offset:0 atIndex:1];
+                            [e setBuffer:ks offset:0 atIndex:2]; [e setBuffer:vc offset:0 atIndex:3];
+                            [e setBuffer:vs offset:0 atIndex:4]; [e setBuffer:pox offset:0 atIndex:5];
+                            [e setBuffer:pmlx offset:0 atIndex:6]; [e setBytes:&ax length:sizeof ax atIndex:7];
+                            [e setBytes:&sx length:sizeof sx atIndex:8];
+                        };
+                        const double tm1 = m.pipe("attn_mma8_256") != nil
+                                               ? run_k(m, "attn_mma8_256", bm, MTLSizeMake(nkv, ncx, (nt + 7) / 8), MTLSizeMake(256, 1, 1), false, tgm, 3)
+                                               : 0.0;
+                        const bool oka = eL < 2e-2 && e0 < 2e-2;  // half-precision inputs
+                        fails += !oka;
+                        std::printf("%s attm_256 tensor-op attention, prompt: %u tokens ending at T=%-5u chunk %-5u rel err first %.2e last %.2e  "
+                                    "%.2f ms pass 1 + %.2f ms q prep (attn_mma8 %.2f ms, %.1fx)\n",
+                                    oka ? "ok  " : "FAIL", nt, T, chx, e0, eL, ta1 * 1e3, sq * 1e3, tm1 * 1e3, tm1 / std::max(ta1 + sq, 1e-9));
+                        char b[320];
+                        std::snprintf(b, sizeof b, ", {\"kernel\": \"attm_256\", \"T\": %u, \"nt\": %u, \"chunk\": %u, \"ok\": %s, \"pass1_ms\": %.4f, \"qprep_ms\": %.4f, \"mma8_pass1_ms\": %.4f}",
+                                      T, nt, chx, oka ? "true" : "false", ta1 * 1e3, sq * 1e3, tm1 * 1e3);
+                        *js += b;
+                    }
+                }
+            }
         }
     }
     *js += "]";

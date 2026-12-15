@@ -554,6 +554,32 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - `qe run --ids-file` for prompts too long for the command line. run_round19.sh adds a real
   60000-token prompt with 64 decode tokens after it, and puts the 64k numbers first.
 
+### Round 17 measured on the Mac (Claude Code session, IQ3_XXS model)
+
+- Decode 20.3 t/s short, 12.3 t/s at 15k (matrix-unit attention; flash 10.6), 8.7 t/s at 64k
+  (115 ms a token: device busy 80, expert reads 28). Peak 8.0 GB. Perplexity nll 1.0115 on Metal.
+- Tensor-op prompt GEMMs (--tensor-gemm): GPU test about 6 TFLOP/s against 0.35 for the simdgroup
+  tiles, rel err 3e-4, same ids on every check. Prompt 369 t/s at 3.2k and 251 t/s at 21k with
+  --tensor-gemm --moe-span 4096 (default path 246 and 204). At 21k: 83.7 s, device 68.3, host 11.7.
+- MTP draft block: best reading agrees with the model's next token 45% of the time (model top-1 on
+  the text 62%). Next-layer expert guesses: top-8 recall 0.61, top-12 0.72.
+
+### Iterations 97 to 99 (round 20, unmeasured on Metal)
+
+- 97: tensor-op GEMMs on by default (--no-tensor-gemm), from 32 tokens per expert, MoE spans of 4096
+  prompt tokens (all measured better in round 17).
+- 98: --tensor-attn: prompt attention on tensor operations (kernels_mpp_attn.metal, its own library
+  so a compile failure leaves the GEMMs). 8 query tokens x 8 heads = 64 rows per threadgroup, 32
+  keys per tile, S = Q K^T and O += P V as half-input matmuls with float accumulators, online softmax
+  on one thread per row. The accumulators' element-to-row layout is not documented; the kernel reads
+  it by loading a table of row numbers into an accumulator. qe-gpu test checks the first and last
+  prompt token against the CPU and times it next to attn_mma8. Off by default until measured.
+- 99: prompt attention picks longer key chunks while at least 256 threadgroups stay (--attn-tgs 0 =
+  fixed 2048-key chunks). At 60k context the fixed chunks gave 30 partial results per token and head
+  and batches of about 64 tokens; one or two chunks give batches of 1024 or more. Shim ids unchanged.
+- tests/test_kernel_names.py no longer overwrites build/metal_kernels.inc (it dropped the optional
+  libraries' sources) and knows template instance names.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

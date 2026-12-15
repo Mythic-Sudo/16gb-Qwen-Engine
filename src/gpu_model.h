@@ -14,8 +14,10 @@ struct GpuOptions {
     int gemv_sg = 4;          // simdgroups per GEMV threadgroup
     int prefill_chunk = 1024; // prompt tokens per layer-major prefill chunk (0: token by token)
     bool tile_gemm = true;    // tiled simdgroup-matrix GEMM for prompt chunks where the format has one
-    bool tensor_gemm = false; // prompt GEMMs on Metal 4 tensor operations (kernels_mpp.metal) where they compile
-    int tensor_gemm_min = 16; // ... for groups that average at least this many tokens
+    bool tensor_gemm = true;  // prompt GEMMs on Metal 4 tensor operations (kernels_mpp.metal) where they compile
+    int tensor_gemm_min = 32; // ... for groups that average at least this many tokens
+    bool tensor_attn = false; // prompt attention on Metal 4 tensor operations (kernels_mpp_attn.metal)
+    int attn_tgs = 256;       // prompt attention: use longer key chunks while at least this many threadgroups stay (0 = fixed chunks)
     int tile_shape = 0;       // 0: 32x32 tiles (default: round 13 Mac, 222 t/s at 3.2k vs 72 for 2; round 12: 161 for 1); 1: 64 rows x 32 tokens; 2: 64x64 when a group averages 48+ tokens
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
     bool dev_gr = true;       // gated-residual (hyper-connection) math on the device (false: on the CPU between device steps)
@@ -31,7 +33,7 @@ struct GpuOptions {
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
     int dec_splits = 256;     // long-context decode attention (attn_dec): about this many key chunks per kv head, 0 = off
     bool mma_decode = true;   // decode attention on the matrix-unit kernel (attn_mma4), 64 keys per threadgroup
-    int moe_span = 2048;      // in layer-major spans: run each layer's MoE over this many prompt tokens at once
+    int moe_span = 4096;      // in layer-major spans: run each layer's MoE over this many prompt tokens at once
                               // (more tokens per expert in one GEMM; 0 or <= the chunk: per chunk)
     int super_chunk = 8192;   // prompt tokens run layer by layer through all their chunks (each layer's experts
                               // then load once for the whole span; 0: one chunk at a time)
@@ -181,6 +183,8 @@ private:
     DBuf PX_, PA_, PB_, PT_, PQ_, PK_, PV_, PO_, PCS_, PPROJ_, PZ_, PBA_, PO2_, PRL_, PIDS_, PWTS_, PSG_;
     DBuf PHG_, PHU_, PHS_, PYS_, IDN_, GD_, XT_, XP_, GRP_, GOFF_;
     DBuf PDX_, PPO_, PPML_;  // chunk kernels: delta-net conv rows, attention partials
+    DBuf PQH_;               // tensor-op prompt attention: query rows in half (attm_qh)
+    int qh_tokens_ = 0;      // tokens PQH_ holds
     int seq_chunk_ = 256;                       // keys per threadgroup in the chunk attention kernel
     std::vector<std::string> tile_types_said_;
     bool tile_ok_ = false;    // this chunk may use gemm_tile (off in verify passes, which must match decode bit for bit)

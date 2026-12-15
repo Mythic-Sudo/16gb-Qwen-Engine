@@ -18,6 +18,13 @@ struct MetalCtx {
     bool opt_tried = false;
     std::string opt_err;
     bool load_optional();
+    // optional third library: kernels.metal plus kernels_mpp_attn.metal (prompt attention on tensor
+    // operations), compiled on the first request for an "attm_" kernel, apart from the GEMM library so
+    // a failure in one leaves the other
+    id<MTLLibrary> lib_att = nil;
+    bool att_tried = false;
+    std::string att_err;
+    bool load_att();
 
     bool init(std::string* err);
     id<MTLComputePipelineState> pipe(const std::string& name);  // nil if missing

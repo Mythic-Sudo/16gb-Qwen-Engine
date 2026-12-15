@@ -7,6 +7,11 @@ import os, re, subprocess, sys
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 src = open(os.path.join(root, "src", "kernels.metal")).read()
 have = set(re.findall(r"kernel\s+void\s+(\w+)", src))
+# template instances are named by host_name("...") or by a quoted name passed to an instancing macro
+have |= set(re.findall(r'"([a-z][a-z0-9_]*)"\)', src))
+for extra in ("kernels_mpp.metal", "kernels_mpp_attn.metal"):  # optional libraries (tensor operations)
+    t = open(os.path.join(root, "src", extra)).read()
+    have |= set(re.findall(r"kernel\s+void\s+(\w+)", t)) | set(re.findall(r'"([a-z][a-z0-9_]*)"\)', t))
 want = set()
 for f in ("gpu_model.cpp", "gpu_test.mm", "metal_device.mm"):
     p = os.path.join(root, "src", f)
@@ -17,14 +22,13 @@ for f in ("gpu_model.cpp", "gpu_test.mm", "metal_device.mm"):
         if not n.endswith("_"):  # prefixes completed at run time (gemm_<format>)
             want.add(n)
 missing = sorted(want - have)
-inc = os.path.join(root, "build", "metal_kernels.inc")
-subprocess.run([sys.executable, os.path.join(root, "tools", "embed.py"), os.path.join(root, "src", "kernels.metal"), "QE_METAL_SRC"],
-               stdout=open(inc, "w"), check=True)
-emb = open(inc).read()
+# embed into a scratch file: build/metal_kernels.inc also holds the optional libraries' sources
+emb = subprocess.run([sys.executable, os.path.join(root, "tools", "embed.py"), os.path.join(root, "src", "kernels.metal"), "QE_METAL_SRC"],
+                     stdout=subprocess.PIPE, check=True).stdout.decode()
 # names cut by a chunk boundary still compile (the chunks are joined); check on the joined text
 joined = "".join(re.findall(r'R"QEMSL\((.*?)\)QEMSL"', emb, re.S))
 emb_have = set(re.findall(r"kernel\s+void\s+(\w+)", joined))
-stale = sorted(have - emb_have)
+stale = sorted(set(re.findall(r"kernel\s+void\s+(\w+)", src)) - emb_have)
 for n in missing:
     print("FAIL host asks for kernel %s, which kernels.metal does not define" % n)
 for n in stale:

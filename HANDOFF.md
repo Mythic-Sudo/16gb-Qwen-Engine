@@ -1,12 +1,15 @@
 # HANDOFF
 
-State after round 19 (2026-12-15, iterations 0 to 96). Code lives in the private GitHub repo
+State after round 20 (2026-12-15, iterations 0 to 99). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
 ### What changed since round 11, and what is untested
 
 - Targets are now at 64k context (user, 2026-12-15): decode over 30 t/s, prompt over 600 t/s.
+- Round 20: tensor-op GEMMs default, moe-span 4096, --tensor-attn (prompt attention on tensor
+  operations, own library, off), longer prompt key chunks (--attn-tgs). Unmeasured. Round 17 on the
+  Mac: 64k decode 8.7 t/s, prompt 251 t/s at 21k with tensor-op GEMMs, MTP agreement 45%.
 - Round 19: split-K decode attention kernel attn_dec (default, --dec-splits 0 = off), concurrent
   decode encoder (--concurrent, off), qe run --ids-file, a real 60k-token prompt in the run script.
   Unmeasured. Round 14 on the Mac: 64k decode 5.5 t/s.

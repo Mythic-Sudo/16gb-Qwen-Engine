@@ -358,6 +358,10 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
                 const size_t po_bytes = std::max(per_tok, std::min(P * per_tok, po_cap));
                 PPO_ = dev_->alloc(po_bytes);
                 PPML_ = dev_->alloc(po_bytes / (size_t)hdv * 2 + 8);
+                if (g.tensor_attn && hd == 256 && hdv == 256 && nh % std::max(1, nkv) == 0 && nh / std::max(1, nkv) <= 8) {
+                    qh_tokens_ = (int)std::min<size_t>(P, 2048);
+                    PQH_ = dev_->alloc((size_t)qh_tokens_ * std::max(1, nkv) * 8 * hd * 2);
+                }
             }
         }
         double ws = 0;
@@ -1033,13 +1037,51 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
         l.grid[2] = (uint32_t)nt;
         dev_->launch(l);
     }
+    // tensor-op kernel (--tensor-attn): 8 query tokens per threadgroup of 8 simdgroups
+    const bool tatt = gopt_.tensor_attn && qh_tokens_ > 0 && PQH_.host && dev_->has_kernel("attm_256") &&
+                      dev_->has_kernel("attm_qh") && dev_->max_threads("attm_256") >= 256u;
+    const uint32_t tok_per_tg = tatt ? 8u : !mma.empty() ? (mma[8] == '8' ? 8u : 4u) : 4u;
+    if ((tatt || !mma.empty()) && gopt_.attn_tgs > 0) {
+        // fewer, longer key chunks while the grid keeps at least attn_tgs threadgroups: each chunk
+        // writes a partial result per token and head, so long prompts spent most of the time there
+        const uint32_t per_chunk = (uint32_t)nkv * (((uint32_t)nt + tok_per_tg - 1) / tok_per_tg);
+        const uint32_t want = std::max<uint32_t>(1, ((uint32_t)gopt_.attn_tgs + per_chunk - 1) / per_chunk);
+        const uint32_t tend_all = (uint32_t)(pos0 + nt);
+        uint32_t s2 = (tend_all + want - 1) / want;
+        s2 = (s2 + 63) / 64 * 64;
+        sch = std::max(sch, s2);
+    }
     const uint32_t nchs_all = ((uint32_t)(pos0 + nt) + sch - 1) / sch;
     const size_t per_tok = (size_t)nh * nchs_all * hdv * 4;
-    const int bmax = (int)std::max<size_t>(1, PPO_.bytes / per_tok);
+    int bmax = (int)std::max<size_t>(1, PPO_.bytes / per_tok);
+    if (tatt) bmax = std::min(bmax, qh_tokens_);
     for (int tb = 0; tb < nt; tb += bmax) {
         const int bn = std::min(bmax, nt - tb);
         const uint32_t T0 = (uint32_t)(pos0 + tb + 1), nchs = ((uint32_t)(pos0 + tb + bn) + sch - 1) / sch;
-        if (!mma.empty()) {
+        if (tatt) {
+            AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T0, sch, 1.0f / std::sqrt((float)hd), qstride};
+            {
+                Launch l;
+                l.fn = "attm_qh";
+                l.args = {B(PQ_, (uint64_t)tb * qrow * 4), B(PQH_), V(aa), V(SeqArgsH{(uint32_t)bn, qrow, nchs, 0})};
+                l.grid[0] = (uint32_t)hd;
+                l.grid[1] = 8u * (uint32_t)nkv;
+                l.grid[2] = (uint32_t)bn;
+                l.tg[0] = (uint32_t)std::min(hd, 256);
+                l.by_threads = true;
+                dev_->launch(l);
+            }
+            Launch l;
+            l.fn = "attm_256";
+            l.args = {B(PQH_), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(PPO_), B(PPML_), V(aa),
+                      V(SeqArgsH{(uint32_t)bn, qrow, nchs, 0})};
+            l.grid[0] = (uint32_t)nkv;
+            l.grid[1] = nchs;
+            l.grid[2] = ((uint32_t)bn + 7) / 8;
+            l.tg[0] = 256;
+            l.tg_mem = 25600;
+            dev_->launch(l);
+        } else if (!mma.empty()) {
             Launch l;
             l.fn = mma;
             AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T0, sch, 1.0f / std::sqrt((float)hd), qstride};
@@ -1093,7 +1135,9 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     static bool said = false;
     if (!said) {
         said = true;
-        if (!mma.empty())
+        if (tatt)
+            std::fprintf(stderr, "gpu: tensor-op attention (attm_256) in use for prompt chunks (keys per threadgroup %u)\n", sch);
+        else if (!mma.empty())
             std::fprintf(stderr, "gpu: matrix-unit attention (%s) in use for prompt chunks (keys per threadgroup %u)\n", mma.c_str(), sch);
         else
             std::fprintf(stderr, "gpu: %s attention kernels in use for prompt chunks (keys per %s %u)\n", flash ? "register-resident" : "chunk",

@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 20 run (supersedes rounds 2 to 19)
+
+    git pull && ./run_round20.sh /path/to/model-00001-of-00002.gguf
+
+Everything from round 19, with tensor-op GEMMs as the default (`--no-tensor-gemm` compared) and
+`--tensor-attn` (prompt attention on tensor operations) compared on a 2.5k, 15k and 60k prompt and in
+the perplexity. `--attn-tgs 0` gives round 19's fixed prompt key chunks.
+
 ## Round 19 run (supersedes rounds 2 to 18)
 
     git pull && ./run_round19.sh /path/to/model-00001-of-00002.gguf
