@@ -71,6 +71,12 @@ public:
     // hand the GPU the queued work every N launches without waiting (0: only at flush), so the GPU
     // runs while the host still encodes the rest of the step
     int commit_every = 0;
+    // concurrent: one concurrent compute encoder with a buffer barrier before every launch, except a
+    // launch made right after overlap_next was set: it is independent of every launch since the last
+    // barrier (reads none of their outputs, writes nothing they touch), so the GPU may run them together.
+    // launch() clears overlap_next. Devices without concurrency ignore both.
+    bool concurrent = false;
+    bool overlap_next = false;
     std::map<std::string, std::pair<double, uint64_t>> kernel_s;
 };
 

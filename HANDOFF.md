@@ -1,10 +1,15 @@
 # HANDOFF
 
-State after round 18 (2026-12-15, iterations 0 to 94). Code lives in the private GitHub repo
+State after round 19 (2026-12-15, iterations 0 to 96). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
 ### What changed since round 11, and what is untested
+
+- Targets are now at 64k context (user, 2026-12-15): decode over 30 t/s, prompt over 600 t/s.
+- Round 19: split-K decode attention kernel attn_dec (default, --dec-splits 0 = off), concurrent
+  decode encoder (--concurrent, off), qe run --ids-file, a real 60k-token prompt in the run script.
+  Unmeasured. Round 14 on the Mac: 64k decode 5.5 t/s.
 
 - Round 18: 32x32 prompt tiles default (round 13 Mac: 222 t/s), prompt experts demoted in the
   cache after a prompt (--no-prefill-demote). Unmeasured.

@@ -118,6 +118,18 @@ static std::map<std::string, Fn>& table() {
     AMMA(256, 4, "attn_mma4_256") AMMA(256, 8, "attn_mma8_256") AMMA(128, 4, "attn_mma4_128") AMMA(128, 8, "attn_mma8_128")
     AMMA(64, 4, "attn_mma4_64") AMMA(64, 8, "attn_mma8_64") AMMA(16, 4, "attn_mma4_16") AMMA(16, 8, "attn_mma8_16")
 #undef AMMA
+#define ADEC(HD, name)                                                                                                 \
+    t[name] = [](const Launch& l) {                                                                                    \
+        const uint ng = l.grid[0] * l.grid[1] * l.grid[2];                                                             \
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));                                                        \
+        run(l, [&](uint3 g, uint tid, uint lane, uint sg, uint3) {                                                     \
+            float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];                \
+            attn_dec<HD, HD>(P<float>(l, 0), P<char>(l, 1), P<float>(l, 2), P<char>(l, 3), P<float>(l, 4), P<float>(l, 5), \
+                             P<float>(l, 6), *P<AttnArgs>(l, 7), *P<SeqArgs>(l, 8), g, tid, sg, lane, tgm);           \
+        });                                                                                                            \
+    };
+    ADEC(256, "attn_dec_256") ADEC(128, "attn_dec_128")
+#undef ADEC
 #define GEMM(T, name)                                                                                              \
     t["gemm_" name] = [](const Launch& l) {                                                                        \
         const uint sgs = l.tg[0] / 32;                                                                             \
@@ -348,26 +360,45 @@ public:
         }
     }
     void launch(const Launch& l) override {
+        // concurrent mode: launches marked independent (overlap_next) are held with the launch that
+        // opened their group and run in reverse order at the next barrier, so a launch wrongly marked
+        // independent reads stale data here, as it could on the GPU
+        const bool ov = overlap_next;
+        overlap_next = false;
+        if (!concurrent) { launch0(l); return; }
+        if (!ov) release();
+        grp_.push_back(l);
+    }
+    void release() {
+        std::vector<Launch> g;
+        g.swap(grp_);
+        for (size_t i = g.size(); i-- > 0;) launch0(g[i]);
+    }
+    void launch0(const Launch& l) {
         if (q_.empty()) run(l);
         else q_.push_back({0, 0, l});
     }
     // events: launches queue up behind a wait the host has not signalled yet
     bool has_events() const override { return true; }
     void gpu_signal(uint64_t v) override {
+        release();
         if (q_.empty()) dev_v_ = std::max(dev_v_, v);
         else q_.push_back({1, v, Launch()});
     }
     void gpu_wait(uint64_t v) override {
+        release();
         if (q_.empty() && host_v_ >= v) return;
         q_.push_back({2, v, Launch()});
     }
     void host_signal(uint64_t v) override { host_v_ = std::max(host_v_, v); drain(); }
     void host_wait(uint64_t v) override {
+        release();
         drain();
         QE_CHECK(dev_v_ >= v, "shim device: host waits for %llu, device stopped at %llu", (unsigned long long)v,
                  (unsigned long long)dev_v_);
     }
     void flush() override {
+        release();
         drain();
         QE_CHECK(q_.empty(), "shim device: flush while the device waits for the host");
     }
@@ -376,6 +407,7 @@ public:
     uint64_t launches = 0;
 
 private:
+    std::vector<Launch> grp_;  // concurrent mode: the launches since the last barrier
     struct Item { int kind; uint64_t v; Launch l; };  // kind 0 launch, 1 signal, 2 wait
     void drain() {
         while (!q_.empty()) {

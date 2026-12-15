@@ -305,6 +305,7 @@ int main(int argc, char** argv) {
     bool stub = false;
     CpuOptions copt;
     GpuOptions gopt;
+    bool concurrent = false;  // --concurrent: independent decode launches may run together
     int commit_every = 48;  // --commit-every N: hand queued work to the GPU every N launches (0: at each sync)
 #ifdef __APPLE__
     bool gpu = true;   // Metal by default on the Mac; --cpu selects the CPU reference engine
@@ -337,6 +338,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-seq-kernels") gopt.seq_kernels = false;
         else if (a == "--host-gr") gopt.dev_gr = false;
         else if (a == "--commit-every") commit_every = std::atoi(next().c_str());
+        else if (a == "--concurrent") concurrent = true;
         else if (a == "--no-tile-gemm") gopt.tile_gemm = false;
         else if (a == "--tensor-gemm") gopt.tensor_gemm = true;
         else if (a == "--tensor-gemm-min") gopt.tensor_gemm_min = std::atoi(next().c_str());
@@ -349,6 +351,7 @@ int main(int argc, char** argv) {
         else if (a == "--event-moe") gopt.event_moe = true;
         else if (a == "--super-chunk") gopt.super_chunk = std::atoi(next().c_str());
         else if (a == "--no-mma-decode") gopt.mma_decode = false;
+        else if (a == "--dec-splits") gopt.dec_splits = std::atoi(next().c_str());
         else if (a == "--no-wide-norm") gopt.wide_norm = false;
         else if (a == "--moe-span") gopt.moe_span = std::atoi(next().c_str());
         else if (a == "--no-fast-q8") gopt.fast_q8 = false;
@@ -358,7 +361,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec") copt.spec_k = std::atoi(next().c_str());
         else if (a == "--no-prefetch") copt.prefetch = false;
         else if (a == "--no-prefill-demote") copt.prefill_demote = false;
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--tensor-gemm] [--tensor-gemm-min 16] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--moe-span 2048] [--no-mma-decode] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--spec 4] [--no-prefetch] [--no-prefill-demote]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--tensor-gemm] [--tensor-gemm-min 16] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--moe-span 2048] [--no-mma-decode] [--dec-splits 256|0] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--spec 4] [--no-prefetch] [--no-prefill-demote]\n", a.c_str()); return 1; }
     }
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
     std::unique_ptr<Backend> be;
@@ -371,6 +374,7 @@ int main(int argc, char** argv) {
             dev.reset(make_metal_device(&err));
             if (!dev) { std::fprintf(stderr, "[qe-server] no Metal device: %s\n", err.c_str()); return 1; }
             dev->commit_every = commit_every;
+            dev->concurrent = concurrent;
             auto* m = new GpuModel();
             if (!m->load_gpu(model, copt, gopt, dev.get(), &err)) { std::fprintf(stderr, "[qe-server] %s\n", err.c_str()); delete m; return 1; }
             be.reset(m);

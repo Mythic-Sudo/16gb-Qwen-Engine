@@ -36,10 +36,10 @@ static void usage() {
         "  arch <model.gguf> [--map file]      resolved layer description and unmapped tensors\n"
         "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [run flags]   teacher-forced perplexity\n"
         "  mtp-test <model.gguf> [-p text | --file f] [-n 96] [--variant name] [run flags]   MTP draft agreement per variant\n"
-        "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
+        "  run <model.gguf> [-p text | --ids 1,2,3 | --ids-file f] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--no-prefill-demote] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--tensor-gemm] [--tensor-gemm-min 16] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--moe-span 2048] [--no-mma-decode] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--tensor-gemm] [--tensor-gemm-min 16] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--moe-span 2048] [--no-mma-decode] [--dec-splits 256|0] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
@@ -448,6 +448,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.seq_kernels = !has_flag(argc, argv, "--no-seq-kernels");
         go.dev_gr = !has_flag(argc, argv, "--host-gr");
         dev->commit_every = std::atoi(arg_after(argc, argv, "--commit-every", "48").c_str());
+        dev->concurrent = has_flag(argc, argv, "--concurrent");
         go.fast_q6k = !has_flag(argc, argv, "--no-fast-q6k");
         go.overlap_io = !has_flag(argc, argv, "--no-overlap-io");
         go.gemv1_rows = std::atoi(arg_after(argc, argv, "--gemv1-rows", "4096").c_str());
@@ -457,6 +458,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         if (has_flag(argc, argv, "--event-moe")) go.event_moe = true;
         go.super_chunk = std::atoi(arg_after(argc, argv, "--super-chunk", "8192").c_str());
         go.mma_decode = !has_flag(argc, argv, "--no-mma-decode");
+        go.dec_splits = std::atoi(arg_after(argc, argv, "--dec-splits", "256").c_str());
         go.wide_norm = !has_flag(argc, argv, "--no-wide-norm");
         go.moe_span = std::atoi(arg_after(argc, argv, "--moe-span", "2048").c_str());
         go.fast_q8 = !has_flag(argc, argv, "--no-fast-q8");
@@ -486,6 +488,20 @@ static int cmd_run(int argc, char** argv) {
     CpuModel& M = *model;
     std::vector<int32_t> ids;
     std::string idstr = arg_after(argc, argv, "--ids", "");
+    {   // --ids-file F: prompt token ids from a file (any separators, for prompts too long for argv)
+        const std::string idf = arg_after(argc, argv, "--ids-file", "");
+        if (idstr.empty() && !idf.empty()) {
+            FILE* f = std::fopen(idf.c_str(), "rb");
+            if (!f) { std::fprintf(stderr, "qe: cannot read %s\n", idf.c_str()); return 1; }
+            std::string num;
+            for (int ch; (ch = std::fgetc(f)) != EOF;) {
+                if (ch >= '0' && ch <= '9') { num += (char)ch; continue; }
+                if (!num.empty()) { idstr += idstr.empty() ? num : "," + num; num.clear(); }
+            }
+            if (!num.empty()) idstr += idstr.empty() ? num : "," + num;
+            std::fclose(f);
+        }
+    }
     if (!idstr.empty()) {
         for (size_t p = 0; p < idstr.size();) {
             size_t q = idstr.find(',', p);

@@ -29,6 +29,7 @@ struct GpuOptions {
     int mma_attn = 8;         // prompt-chunk attention on the matrix units, query tokens per threadgroup (4 or 8; 0: off)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
+    int dec_splits = 256;     // long-context decode attention (attn_dec): about this many key chunks per kv head, 0 = off
     bool mma_decode = true;   // decode attention on the matrix-unit kernel (attn_mma4), 64 keys per threadgroup
     int moe_span = 2048;      // in layer-major spans: run each layer's MoE over this many prompt tokens at once
                               // (more tokens per expert in one GEMM; 0 or <= the chunk: per chunk)
@@ -97,6 +98,8 @@ private:
     void gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt = 0);
     void gr_post_dev(const DBuf& out, int nt = 0);
     void gr_flush_post();                 // launch a deferred gr_post (fuse_gr) on its own
+    // the next launch is independent of every launch since the last barrier (concurrent encoder only)
+    void ov() { dev_->overlap_next = dev_->concurrent; }
     void prefill_layer(int il, const int32_t* toks, int nt, int pos0, int part = 0);  // part 1: up to the MoE input, 2: after the MoE
 
     void prefill_super(const int32_t* toks, int n, int pos0);

@@ -709,8 +709,8 @@ void GpuModel::flush() {
 void GpuModel::attn_layer(int il, int pos) {
     const LayerW& w = lw_[il];
     gemv(w.wq, a_, 0, qf_, 0);
-    gemv(w.wk, a_, 0, k_, 0);
-    gemv(w.wv, a_, 0, v_, 0);
+    ov(); gemv(w.wk, a_, 0, k_, 0);
+    ov(); gemv(w.wv, a_, 0, v_, 0);
     attn_mid(il, pos, {&qf_, 0}, {&k_, 0}, {&v_, 0}, {&o_, 0}, {&cs_, 0});
     gemv(w.wo, o_, 0, t_, 0);
 }
@@ -726,9 +726,10 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     if (c.q_gate == ArchConfig::QG_PER_HEAD) { qstride = 2 * hd; gate_off = (uint64_t)hd * 4; has_gate = true; }
     else if (c.q_gate == ArchConfig::QG_SPLIT) { gate_off = (uint64_t)nh * hd * 4; has_gate = true; }
     norm_rows(*q.b, q.off, w.q_norm, *q.b, q.off, hd, nh, (int)qstride, c.norm_plus_one);
-    norm_rows(*k.b, k.off, w.k_norm, *k.b, k.off, hd, nkv, hd, c.norm_plus_one);
+    ov(); norm_rows(*k.b, k.off, w.k_norm, *k.b, k.off, hd, nkv, hd, c.norm_plus_one);
     if (rd >= 2) {
         for (int which = 0; which < 2; ++which) {
+            if (which) ov();  // rope of k: independent of rope of q
             Launch l;
             l.fn = "rope";
             RopeArgsH ra{(uint32_t)(which ? nkv : nh), (uint32_t)hd, (uint32_t)rd, c.rope_neox ? 1u : 0u, which ? (uint32_t)hd : qstride};
@@ -749,8 +750,29 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
         l.grid[1] = 2;
         dev_->launch(l);
     }
-    const uint32_t T = (uint32_t)pos + 1, chunk = (uint32_t)gopt_.attn_chunk, nch = (T + chunk - 1) / chunk;
+    uint32_t T = (uint32_t)pos + 1, chunk = (uint32_t)gopt_.attn_chunk, nch = (T + chunk - 1) / chunk;
     QE_CHECK((int)nch <= max_chunks_, "position past the context");
+    const int G = nh / std::max(1, nkv);
+    const std::string dk = "attn_dec_" + std::to_string(hd);
+    if (gopt_.dec_splits > 0 && nh % std::max(1, nkv) == 0 && G <= 8 && hd == hdv && hd % 128 == 0 && dev_->has_kernel(dk)) {
+        // round 19: every lane scores its own key, chunks sized so a long context makes about
+        // dec_splits chunks per kv head (round 13 Mac: 64-key chunks took decode to 5.6 t/s at 64k)
+        const uint32_t base = (uint32_t)std::max(32, (gopt_.attn_chunk + 31) / 32 * 32);
+        const uint32_t want = (T + (uint32_t)gopt_.dec_splits - 1) / (uint32_t)gopt_.dec_splits;
+        chunk = std::max(base, (want + 31) / 32 * 32);
+        nch = (T + chunk - 1) / chunk;
+        Launch l;
+        l.fn = dk;
+        AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T, chunk, 1.0f / std::sqrt((float)hd), qstride};
+        l.args = {B(*q.b, q.off), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(po_), B(pml_), V(aa), V(SeqArgsH{1, 0, nch, 0})};
+        l.grid[0] = (uint32_t)nkv;
+        l.grid[1] = (nch + 3) / 4;
+        l.tg[0] = 128;
+        l.tg_mem = (uint32_t)(8 * hd * 4);
+        dev_->launch(l);
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "gpu: long-context decode attention (%s, about %d chunks per kv head)\n", dk.c_str(), gopt_.dec_splits); }
+    } else {
     std::string dmma;
     if (gopt_.mma_decode && gopt_.mma_attn > 0 && nh % std::max(1, nkv) == 0 && nh / std::max(1, nkv) <= 8 && hd == hdv) {
         dmma = "attn_mma4_" + std::to_string(hd);
@@ -793,6 +815,7 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
         l.tg_mem = 4 * (G * hd + G * chunk);
         dev_->launch(l);
     }
+    }
     {
         Launch l;
         l.fn = "attn_combine";
@@ -814,12 +837,13 @@ void GpuModel::delta_layer(int il) {
     else if (w.qkvz_flat) gemv(w.qkv, a_, 0, dproj_, 0);  // z rows follow the conv channels
     else {
         gemv(w.qkv, a_, 0, dproj_, 0);
-        gemv(w.z, a_, 0, dz_, 0);
+        ov(); gemv(w.z, a_, 0, dz_, 0);
     }
-    if (w.ba) gemv(w.ba, a_, 0, dba_, 0);
+    // the projections all read a_ and write their own buffers
+    if (w.ba) { ov(); gemv(w.ba, a_, 0, dba_, 0); }
     else {
-        gemv(w.beta, a_, 0, dba_, 0);
-        gemv(w.alpha, a_, 0, dba_, (uint64_t)nv * 4);
+        ov(); gemv(w.beta, a_, 0, dba_, 0);
+        ov(); gemv(w.alpha, a_, 0, dba_, (uint64_t)nv * 4);
     }
     const uint64_t zoff = (uint64_t)(2 * c.ssm_nk * c.ssm_dk + nv * c.ssm_dv) * 4;
     if (w.qkvz_flat) delta_mid(il, {&dproj_, 0}, {&dproj_, zoff}, {&dba_, 0}, {&do2_, 0});
@@ -1098,6 +1122,13 @@ void GpuModel::ffn_layer(int il) {
         const int E = c.n_expert, topk = c.n_expert_used;
         const uint32_t mode = c.router == "sigmoid_norm" ? 2u : c.router == "softmax" ? 1u : 0u;
         gemv(w.router, b_, 0, pred_logits_, 0);
+        // next MoE layer's router on this input: a guess at its experts (prefetch, recall stats);
+        // it writes the second half of pred_logits_, so it may run beside this layer's router
+        int nl = -1;
+        if ((ecache_ && opt_.prefetch) || trace_routing)
+            for (int j = il + 1; j < c.n_layer; ++j)
+                if (c.layers[j].moe()) { nl = j; break; }
+        if (nl >= 0) { ov(); gemv(lw_[nl].router, b_, 0, pred_logits_, (uint64_t)E * 4); }
         {
             Launch l;
             l.fn = "router_topk";
@@ -1105,12 +1136,6 @@ void GpuModel::ffn_layer(int il) {
             l.args = {B(pred_logits_), B(rids_, (uint64_t)il * topk * 4), B(rwts_, (uint64_t)il * topk * 4), V(ta)};
             dev_->launch(l);
         }
-        // next MoE layer's router on this input: a guess at its experts (prefetch, recall stats)
-        int nl = -1;
-        if ((ecache_ && opt_.prefetch) || trace_routing)
-            for (int j = il + 1; j < c.n_layer; ++j)
-                if (c.layers[j].moe()) { nl = j; break; }
-        if (nl >= 0) gemv(lw_[nl].router, b_, 0, pred_logits_, (uint64_t)E * 4);
         // event_moe: no round trip here; the GPU signals the router, runs the shared expert, then
         // waits for the host's offsets twice (cached experts, then the ones still loading)
         const bool ev = event_moe();
@@ -1178,9 +1203,10 @@ void GpuModel::ffn_layer(int il) {
             const uint32_t sff = (uint32_t)w.sh_gate.rows;
             const uint64_t go = (uint64_t)topk * 2 * max_ff_ * 4, uo = (uint64_t)topk * max_ff_ * 4;
             gemv(w.sh_gate, b_, 0, hg_, go);
-            gemv(w.sh_up, b_, 0, hu_, uo);
+            ov(); gemv(w.sh_up, b_, 0, hu_, uo);
             swiglu(hg_, go, hu_, uo, sff, sff, 1, uo);
             gemv(w.sh_down, hs_, uo, ys_, yo);
+            if (w.sh_gate_inp) ov();  // reads b_, writes sgl_ only
             if (w.sh_gate_inp)
                 gemv_raw(T_F32, arena_, offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8, 1, 1, (uint32_t)d, (uint64_t)d * 4, 0, 0, b_, 0, sgl_, 0);
         }
@@ -1189,6 +1215,9 @@ void GpuModel::ffn_layer(int il) {
             const int n = bq - a;
             if (n <= 0) return;
             const uint64_t A = (uint64_t)a;
+            // the routed rows of hg_ / hu_ / hs_ / ys_ are not the shared expert's (row topk), and the
+            // shared expert's last launches read b_ / hs_ row topk only
+            ov();
             if (w.fused_gu) {
                 gemv_raw(w.eg_type, wb, tab, eo_at + A * 8, n, 2 * ff, (uint32_t)d, w.eg_rb, 0, 2 * ff, b_, 0, hg_, A * 2 * ff * 4,
                          (uint64_t)topk * 2 * ff);
@@ -1196,6 +1225,7 @@ void GpuModel::ffn_layer(int il) {
             } else {
                 gemv_raw(w.eg_type, wb, tab, eo_at + A * 8, n, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hg_, A * ff * 4,
                          (uint64_t)topk * ff);
+                ov();
                 gemv_raw(w.eu_type, wb, tab, eo_at + ((uint64_t)topk + A) * 8, n, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hu_,
                          A * ff * 4, (uint64_t)topk * ff);
                 swiglu(hg_, A * ff * 4, hu_, A * ff * 4, ff, ff, (uint32_t)n, A * ff * 4);
@@ -1260,7 +1290,7 @@ void GpuModel::ffn_layer(int il) {
     } else if (w.ffn_gate) {
         const uint32_t ff = (uint32_t)w.ffn_gate.rows;
         gemv(w.ffn_gate, b_, 0, hg_, 0);
-        gemv(w.ffn_up, b_, 0, hu_, 0);
+        ov(); gemv(w.ffn_up, b_, 0, hu_, 0);
         swiglu(hg_, 0, hu_, 0, ff, ff, 1);
         gemv(w.ffn_down, hs_, 0, t_, 0);
     } else {

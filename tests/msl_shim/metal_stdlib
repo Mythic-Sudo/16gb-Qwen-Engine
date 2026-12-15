@@ -162,6 +162,14 @@ inline uint simd_min(uint v) {
     c->sg->bar.wait();
     return s;
 }
+inline float simd_shuffle(float v, ushort i) {
+    auto* c = qe_shim::ctx;
+    c->sg->f[c->lane] = v;
+    c->sg->bar.wait();
+    const float r = c->sg->f[i & 31];
+    c->sg->bar.wait();
+    return r;
+}
 inline float simd_shuffle_xor(float v, ushort m) {
     auto* c = qe_shim::ctx;
     c->sg->f[c->lane] = v;
@@ -177,6 +185,7 @@ inline float simd_sum(float v) { return v; }
 inline float simd_max(float v) { return v; }
 inline uint simd_min(uint v) { return v; }
 inline float simd_shuffle_xor(float v, ushort) { return v; }
+inline float simd_shuffle(float v, ushort) { return v; }
 inline void threadgroup_barrier(mem_flags) {}
 inline void simdgroup_barrier(mem_flags) {}
 #endif

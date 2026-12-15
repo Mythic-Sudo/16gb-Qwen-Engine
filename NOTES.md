@@ -76,6 +76,8 @@ library. Python is used for tooling and tests only.
 - Predict the next MoE layer's experts by applying its router to the current input:
   Pre-gated MoE (Hwang et al., 2024) and AdapMoE-style expert prefetching.
 - Gated delta rule for the linear-attention layers: Gated Delta Networks (Yang et al., 2024).
+- Concurrent command encoding with explicit barriers between dependent launches: Apple Metal
+  documentation (MTLDispatchTypeConcurrent).
   The engine follows the formulas, written independently.
 - Hyper-connections (several residual streams mixed by static and dynamic weights): Zhu et al.,
   "Hyper-Connections" (2024). The exact form in this model is assumed until the dump arrives.

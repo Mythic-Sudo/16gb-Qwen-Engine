@@ -1511,6 +1511,104 @@ kernel void attn_flash(device const float* q [[buffer(0)]], device const char* k
     }
 }
 
+// Long-context decode attention, pass 1 (round 19). One query token; grid (kv head, chunk groups of 4),
+// 128 threads; simdgroup sg of threadgroup y takes key chunk c = 4y + sg (a.chunk keys, a multiple of
+// 32). The G <= 8 query heads of the kv head sit in threadgroup memory (8 * HD floats). Per block of 32
+// keys every lane scores its own key for all G heads (no cross-lane sums), the block's maximum per
+// head is one simd_max, and for the values each lane owns HDV / 32 output dims and takes the 32
+// probabilities by shuffles. K and V rows are read once each per token, 4 bytes at a time. Writes the
+// same partials as attn_flash mode 0 (unnormalized output, max, sum) for attn_combine.
+inline float qe_b0(uint w) { return float(int(w << 24) >> 24); }
+inline float qe_b1(uint w) { return float(int(w << 16) >> 24); }
+inline float qe_b2(uint w) { return float(int(w << 8) >> 24); }
+inline float qe_b3(uint w) { return float(int(w) >> 24); }
+template <uint HD, uint HDV>
+kernel void attn_dec(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
+                     device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
+                     device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
+                     device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                     constant SeqArgs& s [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], threadgroup float* qs [[threadgroup(0)]]) {
+    constexpr uint NV = HDV / 32;  // output dims per lane (HDV a multiple of 128: whole words per lane)
+    const uint kh = tg.x, G = a.nh / a.nkv, nchs = s.y_stride;
+    for (uint e = tid; e < 8 * HD; e += 128) {
+        const uint g = e / HD, d = e - g * HD;
+        qs[e] = g < G ? q[ulong(kh * G + g) * a.q_stride + d] * a.scale : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint c = tg.y * 4 + sg, T = a.T;
+    const uint t0 = c * a.chunk;
+    if (c >= nchs || t0 >= T) return;  // uniform over the simdgroup
+    const uint t1 = min(T, t0 + a.chunk);
+    float m[8], l[8], pr[8], o[8][NV];
+    for (uint g = 0; g < 8; ++g) {
+        m[g] = -INFINITY;
+        l[g] = 0.0f;
+        for (uint i = 0; i < NV; ++i) o[g][i] = 0.0f;
+    }
+    for (uint b0 = t0; b0 < t1; b0 += 32) {
+        const uint t = b0 + lane;
+        const bool ok = t < t1;
+        float sc[8];
+        for (uint g = 0; g < 8; ++g) sc[g] = 0.0f;
+        if (ok) {
+            const ulong row = ulong(t) * a.nkv + kh;
+            device const uint* kr = (device const uint*)(kc + row * HD);
+            for (uint i = 0; i < HD / 4; ++i) {
+                const uint w = kr[i];
+                const float k0 = qe_b0(w), k1 = qe_b1(w), k2 = qe_b2(w), k3 = qe_b3(w);
+                for (uint g = 0; g < G; ++g) {
+                    threadgroup const float* qg = qs + g * HD + 4 * i;
+                    sc[g] += qg[0] * k0 + qg[1] * k1 + qg[2] * k2 + qg[3] * k3;
+                }
+            }
+            const float sk = ks[row];
+            for (uint g = 0; g < 8; ++g) sc[g] *= sk;
+        }
+        for (uint g = 0; g < G; ++g) {
+            const float sv = ok ? sc[g] : -INFINITY;
+            const float mn = max(m[g], simd_max(sv));
+            const float corr = exp(m[g] - mn);
+            const float p = ok ? exp(sv - mn) : 0.0f;
+            l[g] = l[g] * corr + p;
+            for (uint i = 0; i < NV; ++i) o[g][i] *= corr;
+            m[g] = mn;
+            pr[g] = p;
+        }
+        const uint nb = min(32u, t1 - b0);
+        for (uint j = 0; j < nb; ++j) {
+            const ulong row = ulong(b0 + j) * a.nkv + kh;
+            device const uint* vr = (device const uint*)(vc + row * HDV) + lane * (NV / 4);
+            const float svs = vs[row];
+            float vv[NV];
+            for (uint i = 0; i < NV / 4; ++i) {
+                const uint w = vr[i];
+                vv[4 * i] = qe_b0(w) * svs;
+                vv[4 * i + 1] = qe_b1(w) * svs;
+                vv[4 * i + 2] = qe_b2(w) * svs;
+                vv[4 * i + 3] = qe_b3(w) * svs;
+            }
+            for (uint g = 0; g < G; ++g) {
+                const float pj = simd_shuffle(pr[g], (ushort)j);
+                for (uint i = 0; i < NV; ++i) o[g][i] += pj * vv[i];
+            }
+        }
+    }
+    for (uint g = 0; g < G; ++g) {
+        const ulong hc = ulong(kh * G + g) * nchs + c;
+        for (uint i = 0; i < NV; ++i) po[hc * HDV + lane * NV + i] = o[g][i];
+        const float L = simd_sum(l[g]);
+        if (lane == 0) { pml[hc * 2] = m[g]; pml[hc * 2 + 1] = L; }
+    }
+}
+#define QE_ATTN_DEC(HD, HDV, name) \
+    template [[host_name(name)]] kernel void attn_dec<HD, HDV>( \
+        device const float*, device const char*, device const float*, device const char*, device const float*, \
+        device float*, device float*, constant AttnArgs&, constant SeqArgs&, uint3, uint, uint, uint, threadgroup float*);
+QE_ATTN_DEC(256, 256, "attn_dec_256")
+QE_ATTN_DEC(128, 128, "attn_dec_128")
+
 // Prompt-chunk attention on the matrix units (pass 1, same output format as attn_flash mode 1).
 // Threadgroup = (kv head kh, key chunk c, NSG query tokens); simdgroup sg takes token tg.z * NSG + sg and
 // holds its G <= 8 query heads as the 8 rows of 8x8 matrices: Q (pre-scaled, zero rows past G) and the

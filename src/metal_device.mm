@@ -68,7 +68,11 @@ public:
     void launch(const Launch& l) override {
         id<MTLComputePipelineState> p = m_.pipe(l.fn);
         QE_CHECK(p != nil, "no Metal kernel %s", l.fn.c_str());
+        const bool ov = overlap_next;
+        overlap_next = false;
         open_encoder();
+        if (enc_conc_ && enc_n_ > 0 && !ov) [enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        ++enc_n_;
         [enc_ setComputePipelineState:p];
         for (size_t i = 0; i < l.args.size(); ++i) {
             const KArg& a = l.args[i];
@@ -174,7 +178,11 @@ private:
     }
     void open_encoder() {
         open_cb();
-        if (!enc_) @autoreleasepool { enc_ = [cb_ computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial]; }
+        if (!enc_) @autoreleasepool {
+            enc_conc_ = concurrent && !per_kernel;
+            enc_ = [cb_ computeCommandEncoderWithDispatchType:enc_conc_ ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+            enc_n_ = 0;
+        }
     }
     void end_encoder() {
         if (enc_) [enc_ endEncoding];
@@ -187,6 +195,8 @@ private:
     std::vector<std::pair<void*, size_t>> maps_;
     id<MTLCommandBuffer> cb_ = nil;
     id<MTLComputeCommandEncoder> enc_ = nil;
+    bool enc_conc_ = false;  // enc_ is a concurrent encoder
+    int enc_n_ = 0;          // launches in enc_
     std::vector<id<MTLCommandBuffer>> sent_;  // committed early, not yet waited for
     int queued_ = 0;
 };

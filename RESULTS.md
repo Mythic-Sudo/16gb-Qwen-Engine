@@ -530,6 +530,30 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - run_round18.sh drops the measured event hand-over and round 11 kernel runs, and decodes 128 tokens
   after each prompt to show the effect.
 
+### Round 14 measured on the Mac (Claude Code session, IQ3_XXS model)
+
+- Decode 18.8 t/s at short context, 17.8 t/s over 256 tokens, 5.5 t/s at 64k context. Peak 8.33 GB.
+- Layer-major spans raise expert reads after a prompt: 24.9 ms a token against 14.7 without them,
+  37.8 against 16.5 after 15k (round 18 demotes prompt experts for this). 32x32 tiles 223 t/s.
+- All id checks gave the same ids.
+
+### Iterations 95 and 96 (round 19, unmeasured on Metal)
+
+- 95: decode attention at long context. New kernel attn_dec: a simdgroup takes one key chunk and
+  works through it 32 keys at a time; each lane scores its own key for all 8 query heads of the kv
+  head (no cross-lane sums per key), one simd_max per head per block, values by shuffles with each lane
+  owning 8 output dims. Keys split into about 256 chunks per kv head (--dec-splits, 0 = round 16
+  kernels). Reason (estimate): at 64k the old kernels did 8 simd_sums per key or kept 1 of 4
+  simdgroups busy; 64k decode was 5.5 t/s with 142 ms a token of device time. Kernel test matches
+  the reference at chunks 32, 64, 96, 160 and 320 (max rel err 6e-7).
+- 96: --concurrent (off by default): decode launches run in a concurrent encoder with a buffer
+  barrier before each, except launches marked independent (k and v projections, k norm and rope,
+  delta-net gate projections, shared expert up and gate, next-layer router). The shim runs held
+  launches in reverse order to catch a wrong mark: a deliberately wrong mark changed the ids, the
+  real marks did not.
+- `qe run --ids-file` for prompts too long for the command line. run_round19.sh adds a real
+  60000-token prompt with 64 decode tokens after it, and puts the 64k numbers first.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

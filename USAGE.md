@@ -39,6 +39,15 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 19 run (supersedes rounds 2 to 18)
+
+    git pull && ./run_round19.sh /path/to/model-00001-of-00002.gguf
+
+64k numbers first: decode at 64000 tokens of context with the new split attention kernel, the round
+16 kernels (`--dec-splits 0`) and `--concurrent`, then a real 60000-token prompt with 64 decode
+tokens after it. SKIP64=1 leaves the long prompt out. Long prompts from a file of ids:
+`qe run MODEL --ids-file ids.txt --gpu`.
+
 ## Round 18 run (supersedes rounds 2 to 17)
 
     git pull && ./run_round18.sh /path/to/model-00001-of-00002.gguf
