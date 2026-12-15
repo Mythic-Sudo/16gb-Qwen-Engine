@@ -360,6 +360,50 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   nothing ran on the GPU until each sync). Off by default because it is unmeasured on Metal; the
   round runs it once with N = 48 and compares ids and speed with the default.
 
+## Round 9 on the Mac (measured on the Mac, 2026-12-15)
+
+- Best reading: mean NLL 1.357 with `rope_style neox`, `ssm_a a`, `eg_where before`. CPU and
+  Metal agree. The chat output with that reading was coherent; with the round 9 defaults it was
+  still garbled, so those three defaults were the wrong part.
+- Decode: 16.89 t/s, 59.2 ms per token = 43.7 ms blocked on the device (36.4 ms busy) + 13.4 ms
+  expert reads + 2.1 ms host. 1367 launches and 42 syncs per token. `--commit-every 48`: 17.24
+  t/s, same ids.
+- Device time by kernel (profile mode, ms per token): gemv_q6_k 7.20, gemv_q8_0 5.03 (280
+  launches), gemv_q5_k 3.61, iq3_s 2.27, attention 2.26, gated-residual norm 1.86, IQ4_XS 1.85,
+  f32 1.59. Q6_K ran at about 67 GB/s against about 130 GB/s for the synthetic best.
+- Prompt: 2544 tokens at 87.2 t/s (round 8: 12.4), peak 8.44 GB. The tiled GEMM had no IQ3 decoders,
+  so the experts fell back to the grouped GEMM. The 15k-token prompt was stopped at 1800 s: the
+  chunk attention kernel re-read every key per query and grew with the square of the length.
+- Memory: 5.6 GB peak at decode, 8.4 GB at prefill.
+
+## Round 10 (round 9 best reading as defaults, decode kernels, long prompts; not measured on the Mac)
+
+- 70 (kept): the round 9 best reading is the default (`rope_style neox`, `ssm_a a`,
+  `eg_where before`). The variant search now tries the old readings as alternatives. The toy
+  reference model follows the new defaults; all toy tests pass.
+- 71 (kept): three kernel changes for decode, each with a flag to turn it off:
+  - Q6_K GEMV (`gemv_q6_k_fast_r2/_r4`): 16 lanes per 256-value block, 32-bit loads of the low and
+    high bits, one scale per 16 values. Bit-for-bit sums against the scalar reference in the logic
+    test. Estimate: Q6_K from about 67 to about 120 GB/s, about 3.5 ms per token less.
+    `--no-fast-q6k` turns it off.
+  - One-row GEMV (`gemv1_*`) for matrices with fewer than 4096 rows, so the 280 small Q8_0
+    launches per token use 32 lanes per row instead of a full threadgroup per row block.
+    `--gemv1-rows 0` turns it off.
+  - Register-resident attention (`attn_flash`): one simdgroup holds the query heads of one KV head
+    in registers, streams the keys of its chunk once with an online softmax, and writes the same
+    partial results as the split-K kernel. Used for decode (chunks of up to 4 per threadgroup) and
+    for prompt chunks (4 tokens per threadgroup, chunks of 2048 keys). Matches double precision
+    within 3.4e-7 on the shim. Estimate: 15k-token prompt attention from about 39 minutes to about
+    10 s. `--no-flash-attn` turns it off.
+  - `--commit-every 48` is now the default (round 9: same ids, 2% faster).
+- 72 (kept): tiled prompt GEMM decoders for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S and IQ1_M,
+  so the expert GEMMs in prompt chunks no longer fall back to the grouped GEMM. Each decoder matches
+  the CPU dequantizer in the logic test. `qe-gpu test` times the new kernels against the old ones
+  on Metal. The prompt now prints a time split (device, expert reads, host), and
+  `--profile-prefill` prints device time by kernel per 1000 prompt tokens.
+- Note: the fast Q6_K and one-row GEMV sum in a different order than the old kernels, so a greedy id
+  can differ after many tokens on a near tie. The round compares ids for each change.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

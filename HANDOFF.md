@@ -1,12 +1,11 @@
 # HANDOFF
 
-State after round 9 (2026-12-15, iterations 0 to 69). Round 9 is packaged and waits for a run on
-the Mac (`./run_round9.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 8). Round 8 on the
-Mac reached NLL 2.56 (random: 12.42) with the best variant reading, now the default, but
-generation still loops, so one part is still read wrongly. Round 9 adds sharper checks (logit
-scale, error by position, per-layer drop scan, more variants, a llama.cpp reference if the Mac
-has one) and moves the gated-residual math to the GPU (decode speed). Read this first when
-picking the work up.
+State after round 10 (2026-12-15, iterations 0 to 72). Round 10 is packaged and waits for a run
+on the Mac (`./run_round10.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 9). Round 9 on
+the Mac reached NLL 1.357 with a reading that gave coherent chat; that reading is now the default.
+Round 10 adds faster decode kernels (Q6_K GEMV, one-row GEMV, register-resident attention) and
+fixes the long-prompt path (attention that streams keys once, tiled GEMM for the IQ expert
+formats). Read this first when picking the work up.
 
 ## Where things are
 
@@ -53,6 +52,22 @@ picking the work up.
 3. Token embedding rows by pread instead of mmap (smaller RSS).
 4. Shim adapter for the fast IQ4_XS GEMV, so the toy tests cover it (Metal covers it in `qe-gpu test`).
 5. Repack tool: one read per expert (simulated +2.5%).
+
+## Round 10 (`./run_round10.sh model-00001-of-00002.gguf`)
+
+Reading the results, in order:
+- ppl_gpu and the chat lines: the new defaults should give about 1.36 and readable chat. If chat
+  is still garbled, compare with round 9's best_chat run (same reading, other code paths).
+- Lines ending "same ids" or "ids DIFFER": each new kernel against the old one. A difference late
+  in a 64-token run on a near tie is rounding; a difference in the first tokens is a bug, so turn
+  that kernel off by default.
+- decode_0 against round 9's 16.9 t/s, and the kernel table: what is left of q6_k and q8_0.
+- decode_15000 against decode_15000_oldattn: attention cost at the target context.
+- prefill_real and the prefill split and kernel table: what the prompt spends time on now.
+- prefill_15k: t/s and peak RSS at the target prompt size (goal above 600 t/s, under 10 GB).
+Next steps by likely size: the MoE routing sync per layer (40 per token) and the expert reads
+(13 ms per token in round 9); a half-precision tile path for prompt GEMMs; the sparse attention
+indexer for contexts above 2048 tokens (see LIMITS.md).
 
 ## Round 9 (`./run_round9.sh model-00001-of-00002.gguf`)
 

@@ -52,6 +52,11 @@ library. Python is used for tooling and tests only.
 - One simdgroup per few rows with simd_sum reductions for quantized GEMV: general Metal practice.
 - Split-K decode attention (keys split into chunks, partial softmax per chunk, log-sum-exp merge):
   Flash-Decoding (Dao et al., 2023).
+- Attention that streams keys once with a running maximum and sum (online softmax), keeping the
+  output in registers: FlashAttention (Dao et al., 2022) and the online softmax of Milakov and
+  Gimelshein (2018). The Metal kernel `attn_flash` is my own code.
+- One-row GEMV for small matrices and wider loads for Q6_K: general GPU tuning practice (memory
+  coalescing); the kernels are my own.
 - Serve all query heads of a kv head from one K/V read in decode attention: grouped-query
   attention (Ainslie et al., 2023) and its common decode kernels.
 - LRFU replacement (one decayed score combining recency and frequency): Lee et al., "LRFU: A

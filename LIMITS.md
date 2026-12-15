@@ -5,9 +5,14 @@ a measurement. Round 1's run (`./run_round1.sh`) dumps the real GGUF header and 
 `tools/limits.py` then recomputes all of this from facts. Those recomputed files land in
 `results/round1_*/model*/limits.md` and replace the tables below in round 2.
 
-## Known limits of the round 8 engine on the real Qwen4 layout
+## Known limits of the round 10 engine on the real Qwen4 layout
 
 These are facts about the code, not estimates.
+- Round 10: attention is still dense. The new register-resident attention makes long prompts
+  fast, but for contexts above 2048 tokens the result differs from a reference that uses the
+  sparse indexer (top 2048). The 15k-token prompt test measures speed and memory, not exactness.
+- Round 10: prompts now run layer-major in chunks on the device for this layout (round 9: 87 t/s
+  on 2544 tokens). The items below marked round 8 are kept for history.
 - The sparse attention indexer (top 2048 cells per query) is not implemented. Attention runs
   dense, which equals the sparse result only while the context is at most 2048 tokens. Past
   that the outputs differ from the reference. The indexer scoring rule is not in any public

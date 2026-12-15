@@ -39,6 +39,21 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 10 run (one command, supersedes rounds 2 to 9)
+
+    ./run_round10.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
+
+About 1 hour (estimate). Send back `results/round10_<host>_<time>.tar.gz`. Optional:
+`SKIP_CHECK=1`, `SKIP_15K=1` (skip the 15k-token prompt), `RUN_SEARCH=1` (short variant search).
+New flags for `qe run` and `qe-server`:
+- `--no-fast-q6k`: the old Q6_K GEMV.
+- `--gemv1-rows N`: one-row GEMV for matrices with fewer than N rows (default 4096; 0 turns it off).
+- `--no-flash-attn`: the old split-K decode attention and chunk attention.
+- `--flash-chunk N`: keys per attention chunk in prompts (default 2048).
+- `--commit-every N`: now 48 by default; 0 waits for each sync as before.
+- `--profile-prefill` (`qe run`): device time by kernel during the prompt, per 1000 tokens.
+The prompt now always prints a time split: blocked on the device, expert reads, other host work.
+
 ## Round 9 run (one command, supersedes rounds 2 to 8)
 
     ./run_round9.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
