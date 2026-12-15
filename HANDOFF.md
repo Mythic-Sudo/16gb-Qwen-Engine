@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 27 (2026-12-15, iterations 0 to 107). Code lives in the private GitHub repo
+State after round 28 (2026-12-15, iterations 0 to 108). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
@@ -8,6 +8,12 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
 
 - Targets are now at 64k context (user, 2026-12-15): decode over 30 t/s, prompt over 600 t/s.
 - Bar from the user: MoEShift decodes about 20 t/s at 64k on the same Mac.
+- Agent use (user, 2026-12-15): time to first token on an agent turn matters as much as decode;
+  MoEShift takes about 3 s. Prefix reuse already keeps KV and recurrent-state snapshots
+  (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
+- Round 28: defaults --dec-kernel 7 and --io-piece-kb 512 (round 26 Mac: 20.2 t/s at 64k);
+  attention kernels 8/9 with parallel softmax; concurrent encoder on the best 64k setup; a 2.5k
+  prefill profile. Unmeasured.
 - Round 27: pipelined MoE hand-over in decode (--pipe-moe 1|2, off; Device::hold, wait_sent,
   spin_wait; GpuModel::pipe_fill / pipe_drain). The script picks the faster of off/1/2 at 64k and
   uses it with the fastest attention kernel for _best and the decode after the 60k prompt. Also

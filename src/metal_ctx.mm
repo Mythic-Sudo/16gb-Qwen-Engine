@@ -76,7 +76,7 @@ bool MetalCtx::load_att() {
 id<MTLLibrary> MetalCtx::load_dec(const std::string& name) {
     auto it = lib_dec.find(name);
     if (it != lib_dec.end()) return it->second;
-    int v = name == "attd16_256" ? 1 : name == "attd8_256" ? 2 : name == "attd16s8_256" ? 3 : 0;
+    int v = name == "attd16_256" ? 1 : name == "attd8_256" ? 2 : name == "attd16s8_256" ? 3 : name == "attd16s8p_256" ? 4 : name == "attd16p_256" ? 5 : 0;
     id<MTLLibrary> l = nil;
     if (getenv("QE_NO_TENSOR_OPS")) dec_err = "turned off by QE_NO_TENSOR_OPS";
     else if (v == 0) dec_err = "unknown decode attention kernel " + name;

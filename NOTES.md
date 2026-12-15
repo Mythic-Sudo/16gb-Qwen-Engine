@@ -138,6 +138,10 @@ library. Python is used for tooling and tests only.
   the CPU does no encoding while the GPU idles: general GPU command-buffer practice, own code.
 - Warming an expert cache from the routing of the last prompt tokens: own reasoning from round 23
   (decode right after a long prompt read 3x more expert bytes), general cache-warming practice.
+- Softmax reductions spread over the lanes of a row with simd shuffles: general GPU reduction
+  practice (butterfly reductions), own code.
+- Measuring an agent turn as prompt + reply + new tokens with prefix reuse: the coordinator's
+  suggestion for this project; own code.
 - Decoding each weight once for all tokens of a small batch (verify passes): the general idea of
   batched GEMV in speculative decoding, from the speculative decoding papers (Leviathan et al. 2023).
 

@@ -832,10 +832,11 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     const int dkn = gopt_.dec_kernel;
     std::string dk = (dkn == 2 ? "attn_dec2_" : dkn == 3 ? "attn_dec3_" : dkn == 4 ? "attn_dec4_" : "attn_dec_") + std::to_string(hd);
     uint32_t dqb = 0, dnsg = 0;
-    if (dkn >= 5 && dkn <= 7 && hd == 256 && hdv == 256) {
-        const std::string tn = dkn == 5 ? "attd16_256" : dkn == 6 ? "attd8_256" : "attd16s8_256";
+    // 8 / 9: as 7 / 5 with the softmax on all threads (round 28: attd16s8p_256, attd16p_256)
+    if (dkn >= 5 && dkn <= 9 && hd == 256 && hdv == 256) {
+        const std::string tn = dkn == 5 ? "attd16_256" : dkn == 6 ? "attd8_256" : dkn == 7 ? "attd16s8_256" : dkn == 8 ? "attd16s8p_256" : "attd16p_256";
         dqb = dkn == 6 ? 8u : 16u;
-        dnsg = dkn == 7 ? 8u : 4u;
+        dnsg = (dkn == 7 || dkn == 8) ? 8u : 4u;
         if (dev_->has_kernel(tn) && dev_->max_threads(tn) >= 32u * dnsg) dk = tn;
         else {
             dqb = dnsg = 0;

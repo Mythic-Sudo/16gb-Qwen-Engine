@@ -37,9 +37,10 @@ static void usage() {
         "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [run flags]   teacher-forced perplexity\n"
         "  mtp-test <model.gguf> [-p text | --file f] [-n 96] [--variant name] [run flags]   MTP draft agreement per variant\n"
         "  run <model.gguf> [-p text | --ids 1,2,3 | --ids-file f] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
-        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 256] [--no-prefill-demote] [--tail-warm -1|0|N] [--json out.json] [--trace routing.txt]\n"
+        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm -1|0|N] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..7] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
+        "      [--follow-new N]   (agent turn: prompt + reply + N new tokens, prints time to first token)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..9] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
@@ -479,7 +480,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
     o.prefetch = !has_flag(argc, argv, "--no-prefetch");
     o.page_cache = !has_flag(argc, argv, "--no-page-cache");
     o.io_threads = std::atoi(arg_after(argc, argv, "--io-threads", "8").c_str());
-    o.io_piece_kb = std::atoi(arg_after(argc, argv, "--io-piece-kb", "256").c_str());
+    o.io_piece_kb = std::atoi(arg_after(argc, argv, "--io-piece-kb", "512").c_str());
     o.prefetch_k = std::atoi(arg_after(argc, argv, "--prefetch-k", "0").c_str());
     o.prefetch_queue = std::atoi(arg_after(argc, argv, "--prefetch-queue", "2").c_str());
     o.prefill_demote = !has_flag(argc, argv, "--no-prefill-demote");
@@ -514,7 +515,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.super_chunk = std::atoi(arg_after(argc, argv, "--super-chunk", "8192").c_str());
         go.mma_decode = !has_flag(argc, argv, "--no-mma-decode");
         go.dec_splits = std::atoi(arg_after(argc, argv, "--dec-splits", "256").c_str());
-        go.dec_kernel = std::atoi(arg_after(argc, argv, "--dec-kernel", "1").c_str());
+        go.dec_kernel = std::atoi(arg_after(argc, argv, "--dec-kernel", "7").c_str());
         go.few_gemm = !has_flag(argc, argv, "--no-few-gemm");
         go.wide_norm = !has_flag(argc, argv, "--no-wide-norm");
         go.moe_span = std::atoi(arg_after(argc, argv, "--moe-span", "4096").c_str());
@@ -741,6 +742,23 @@ static int cmd_run(int argc, char** argv) {
         std::fprintf(stderr, "follow-up prompt %d tokens, reused %d\n", ps2.prompt_tokens, ps2.reused_tokens);
         p = q + 1;
     }
+    // --follow-new N: an agent's next turn. The follow-up prompt is this prompt, the reply, then N
+    // new tokens (taken from the start of the prompt); only the new part should need prefill.
+    const int follow_new = std::atoi(arg_after(argc, argv, "--follow-new", "0").c_str());
+    double f_ttft = 0, f_tps = 0;
+    int f_reused = 0, f_run = 0;
+    if (follow_new > 0 && fake == 0) {
+        std::vector<int32_t> fp = ids, o2;
+        fp.insert(fp.end(), out.begin(), out.end());
+        for (int i = 0; i < follow_new; ++i) fp.push_back(ids[(size_t)i % ids.size()]);
+        PrefillStats ps2;
+        double a = 0, b = 0;
+        generate(fp, o2, ps2, a, b);
+        f_ttft = a; f_reused = ps2.reused_tokens; f_run = ps2.prompt_tokens - ps2.reused_tokens;
+        f_tps = o2.size() > 1 ? (o2.size() - 1) / std::max(1e-9, b) : 0;
+        std::fprintf(stderr, "follow-up turn: prompt %d tok, reused %d, ran %d, time to first token %.3fs, decode %.2f t/s\n",
+                     ps2.prompt_tokens, f_reused, f_run, f_ttft, f_tps);
+    }
     if (lf) std::fclose(lf);
     std::string jp = arg_after(argc, argv, "--json", "");
     if (!jp.empty()) {
@@ -764,12 +782,14 @@ static int cmd_run(int argc, char** argv) {
                              "\"fake_past\":%d,\"prefill_tokens_run\":%d,\"prefill_seconds\":%.4f,\"decode_seconds\":%.4f,"
                              "\"spec_k\":%d,\"spec_passes\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,\"spec_reruns\":%llu,"
                              "\"decode_ms_per_token\":%.3f,\"device_wait_ms_per_token\":%.3f,\"device_busy_ms_per_token\":%.3f,"
-                             "\"expert_io_ms_per_token\":%.3f,\"host_ms_per_token\":%.3f,\"launches_per_token\":%.1f,\"decode_syncs_per_token\":%.2f}\n",
+                             "\"expert_io_ms_per_token\":%.3f,\"host_ms_per_token\":%.3f,\"launches_per_token\":%.1f,\"decode_syncs_per_token\":%.2f,"
+                             "\"follow_ttft_s\":%.4f,\"follow_reused\":%d,\"follow_ran\":%d,\"follow_decode_tps\":%.3f}\n",
                          pf, dc, rec_k, rec_k4, moe_layers, M.arch().n_expert, M.arch().n_expert_used, rss_gb, M.name().c_str(),
                          use_gpu || use_shim ? (double)((GpuModel&)M).syncs / std::max<uint64_t>(1, M.stats.tokens) : 0.0,
                          fake, ps.prompt_tokens - ps.reused_tokens, tpf, tdc, o.spec_k, (unsigned long long)M.stats.spec_passes,
                          (unsigned long long)M.stats.spec_drafted, (unsigned long long)M.stats.spec_accepted,
-                         (unsigned long long)M.stats.spec_reruns, dms_tok, wms_tok, gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok);
+                         (unsigned long long)M.stats.spec_reruns, dms_tok, wms_tok, gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok,
+                         f_ttft, f_reused, f_run, f_tps);
             std::fclose(jf);
         }
     }

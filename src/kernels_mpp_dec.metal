@@ -1,6 +1,6 @@
 // Original code.
 // Optional decode attention on Metal 4 tensor operations (MetalPerformancePrimitives matmul2d),
-// for long contexts (--dec-kernel 5, 6 or 7). Appended to kernels.metal and compiled once per
+// for long contexts (--dec-kernel 5 to 9). Appended to kernels.metal and compiled once per
 // variant as its own library on the first request for an "attd" kernel: the host defines
 // QE_ATTD_VARIANT before this text, so a variant the compiler rejects leaves the others, the prompt
 // attention library and the GEMM library alone; the engine then keeps attn_dec.
@@ -31,7 +31,9 @@ inline void attd_q8_to_half(device const char* src, float sc, threadgroup half* 
 // The accumulator's element-to-row mapping is not documented, so it is read once at the start: a
 // table of row numbers is loaded into an accumulator of the same type.
 // Threadgroup memory: QB*716 + 16384 bytes, rounded up to 16 (27840 for QB = 16).
-template <uint QB, uint NSG>
+// PSM: the softmax of a tile runs on all threads (NT / QB lanes per row, reductions by simdgroup
+// shuffles) instead of one thread per row (round 28; variants 4 and 5)
+template <uint QB, uint NSG, bool PSM>
 kernel void attn_dmpp(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
                       device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
                       device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
@@ -108,7 +110,34 @@ kernel void attn_dmpp(device const float* q [[buffer(0)]], device const char* kc
                 for (uint i = 0; i < 8; ++i) d[i] = half(0.0f);
             }
         }
-        if (tid < QB) {
+        if (PSM) {
+            constexpr uint LPR = NT / QB, KPL = KB / LPR;  // lanes per row (a power of 2, at most 32), keys per lane
+            const uint r = tid / LPR, l = tid % LPR;
+            const uint tvis = r < G ? tend : 0u;
+            float sv[KPL];
+            float mx = -INFINITY;
+            for (uint i = 0; i < KPL; ++i) {
+                const uint j = l + i * LPR;
+                sv[i] = kt0 + j < tvis ? Sf[r * KB + j] : -INFINITY;
+                mx = max(mx, sv[i]);
+            }
+            for (uint o = LPR / 2; o > 0; o /= 2) mx = max(mx, simd_shuffle_xor(mx, ushort(o)));
+            const float m0 = rm[r], mn = max(m0, mx);
+            float alpha = 1.0f, sum = 0.0f;
+            for (uint i = 0; i < KPL; ++i) {
+                const uint j = l + i * LPR;
+                const half ph = (mn == -INFINITY || sv[i] == -INFINITY) ? half(0.0f) : half(exp(sv[i] - mn));
+                Ps[r * KB + j] = ph;
+                sum += float(ph);  // the sum matches the half weights used for V
+            }
+            if (mn != -INFINITY) alpha = exp(m0 - mn);
+            for (uint o = LPR / 2; o > 0; o /= 2) sum += simd_shuffle_xor(sum, ushort(o));
+            if (l == 0) {
+                if (mn != -INFINITY) rm[r] = mn;
+                rl[r] = rl[r] * alpha + sum;
+                ra[r] = alpha;
+            }
+        } else if (tid < QB) {
             const uint r = tid;
             const uint tvis = r < G ? tend : 0u;  // this row sees keys < tvis
             float mx = -INFINITY;
@@ -156,15 +185,23 @@ kernel void attn_dmpp(device const float* q [[buffer(0)]], device const char* kc
 #define QE_ATTD_VARIANT 1
 #endif
 #if QE_ATTD_VARIANT == 1
-template [[host_name("attd16_256")]] kernel void attn_dmpp<16, 4>(
+template [[host_name("attd16_256")]] kernel void attn_dmpp<16, 4, false>(
     device const float*, device const char*, device const float*, device const char*, device const float*,
     device float*, device float*, constant AttnArgs&, constant SeqArgs&, uint3, uint, threadgroup uchar*);
 #elif QE_ATTD_VARIANT == 2
-template [[host_name("attd8_256")]] kernel void attn_dmpp<8, 4>(
+template [[host_name("attd8_256")]] kernel void attn_dmpp<8, 4, false>(
     device const float*, device const char*, device const float*, device const char*, device const float*,
     device float*, device float*, constant AttnArgs&, constant SeqArgs&, uint3, uint, threadgroup uchar*);
 #elif QE_ATTD_VARIANT == 3
-template [[host_name("attd16s8_256")]] kernel void attn_dmpp<16, 8>(
+template [[host_name("attd16s8_256")]] kernel void attn_dmpp<16, 8, false>(
+    device const float*, device const char*, device const float*, device const char*, device const float*,
+    device float*, device float*, constant AttnArgs&, constant SeqArgs&, uint3, uint, threadgroup uchar*);
+#elif QE_ATTD_VARIANT == 4
+template [[host_name("attd16s8p_256")]] kernel void attn_dmpp<16, 8, true>(
+    device const float*, device const char*, device const float*, device const char*, device const float*,
+    device float*, device float*, constant AttnArgs&, constant SeqArgs&, uint3, uint, threadgroup uchar*);
+#elif QE_ATTD_VARIANT == 5
+template [[host_name("attd16p_256")]] kernel void attn_dmpp<16, 4, true>(
     device const float*, device const char*, device const float*, device const char*, device const float*,
     device float*, device float*, constant AttnArgs&, constant SeqArgs&, uint3, uint, threadgroup uchar*);
 #endif

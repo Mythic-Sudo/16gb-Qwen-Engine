@@ -637,6 +637,23 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 108 (round 28, unmeasured on Metal)
+
+- Round 26 on the Mac: 64k decode 20.2 t/s with tensor-op attention kernel 7 (49.6 ms a token:
+  device busy 31.5, expert reads 10.2, host 2.7) against 16.8 with attn_dec. After the real 60k
+  prompt 12.0 t/s (reads 42.2 ms, hits 85.3%). 60k prompt 238 t/s, 2.5k 379, short decode 22.8,
+  peak 7.43 GB, ppl 2.74. 256 KB pieces 16.8 vs whole slices 16.5; expert-bench: 256 KB pieces
+  slower than whole slices for 8 misses (3.99 vs 3.57 ms), 512 KB equal. 64k profile: attention
+  8.18 ms a token (24.5%), q6_k 3.1, q8_0 one-row 2.96 (200 launches), iq3_s 2.6, q5_k 2.4.
+- 108: defaults --dec-kernel 7 and --io-piece-kb 512 (from those numbers).
+- 108b: decode attention kernels 8 and 9 = kernels 7 and 5 with the per-tile softmax spread over
+  all lanes of a row (simd shuffle reductions for max and sum) instead of one lane per row walking
+  32 keys. Same math up to summation order. qe-gpu test times them at 64k; unmeasured.
+- 108c: qe run --follow-new N: after the first reply, an agent turn (prompt + reply + N new
+  tokens) runs in the same process and reports time to first token, tokens reused and run. Toy
+  check on the shim: 150-token prompt, 8 tokens out, 40 new: reused 157, ran 41. The round 28
+  script runs it after the real 60k prompt with 2000 new tokens. Bar (user): MoEShift about 3 s.
+
 ## Iteration 107 (round 27, unmeasured on Metal)
 
 - 107: pipelined MoE hand-over in decode (--pipe-moe 1|2, off by default). Each MoE layer's experts
