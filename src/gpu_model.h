@@ -32,6 +32,7 @@ struct GpuOptions {
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
     int dec_splits = 256;     // long-context decode attention (attn_dec): about this many key chunks per kv head, 0 = off
+    bool few_gemm = true;     // gemmn_* for groups of 2+ tokens below the tile sizes (verify passes); false: gemm_grp
     int dec_kernel = 2;       // 2: attn_dec2 (keys staged in threadgroup memory, same sums), 1: attn_dec (round 19)
     bool mma_decode = true;   // decode attention on the matrix-unit kernel (attn_mma4), 64 keys per threadgroup
     int moe_span = 4096;      // in layer-major spans: run each layer's MoE over this many prompt tokens at once

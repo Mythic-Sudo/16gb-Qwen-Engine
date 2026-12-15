@@ -39,6 +39,13 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 23 run (supersedes rounds 2 to 22)
+
+    git pull && ./run_round23.sh /path/to/model-00001-of-00002.gguf
+
+Everything from round 22, plus speculative decoding (`--spec 4`, same ids) on the long decode and
+after the real 60k prompt, with and without the new few-token weight pass (`--no-few-gemm`).
+
 ## Round 22 run (supersedes rounds 2 to 21)
 
     git pull && ./run_round22.sh /path/to/model-00001-of-00002.gguf

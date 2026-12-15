@@ -461,6 +461,8 @@ void GpuModel::gemm_raw(uint32_t type, const DBuf& wbuf, View offs, View grp, Vi
         return;
     }
     l.fn = "gemm_" + tn;
+    // round 23: groups of a few tokens decode each weight once for up to 8 tokens
+    if (gopt_.few_gemm && max_tok >= 2 && ncols % 32 == 0 && dev_->has_kernel("gemmn_" + tn)) l.fn = "gemmn_" + tn;
     const uint32_t NR = 4, SG = (uint32_t)std::max(1, gopt_.gemv_sg);
     GemvArgsH ga{nrows, ncols, row_bytes, 0, xs, ys};
     l.args = {B(wbuf), B(*x.b, x.off), B(*y.b, y.off), V(ga), B(*offs.b, offs.off), B(*grp.b, grp.off), B(*xi.b, xi.off),

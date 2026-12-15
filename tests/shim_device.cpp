@@ -145,6 +145,19 @@ static std::map<std::string, Fn>& table() {
     GEMM(IQ2_XST, "iq2_xs") GEMM(IQ2_ST, "iq2_s") GEMM(IQ3_XXST, "iq3_xxs") GEMM(IQ3_ST, "iq3_s")
     GEMM(IQ4_XST, "iq4_xs") GEMM(IQ1_ST, "iq1_s") GEMM(IQ1_MT, "iq1_m")
 #undef GEMM
+#define GEMMN(T, name)                                                                                             \
+    t["gemmn_" name] = [](const Launch& l) {                                                                       \
+        const uint sgs = l.tg[0] / 32;                                                                             \
+        run(l, [&](uint3 g, uint, uint lane, uint sg, uint3) {                                                     \
+            gemm_few<T, 4, 8>(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GemvArgs>(l, 3), P<ulong>(l, 4), \
+                              P<uint2>(l, 5), P<uint>(l, 6), P<uint>(l, 7), g, sg, lane, sgs);                    \
+        });                                                                                                        \
+    };
+    GEMMN(DQ_F32, "f32") GEMMN(DQ_F16, "f16") GEMMN(DQ_BF16, "bf16") GEMMN(DQ_Q4_0, "q4_0") GEMMN(DQ_Q8_0, "q8_0")
+    GEMMN(DQ_IQ4_NL, "iq4_nl") GEMMN(DQ_Q4_K, "q4_k") GEMMN(DQ_Q5_K, "q5_k") GEMMN(DQ_Q6_K, "q6_k") GEMMN(DQ_IQ4_XS, "iq4_xs")
+    GEMMN(DQ_IQ2_XXS, "iq2_xxs") GEMMN(DQ_IQ2_XS, "iq2_xs") GEMMN(DQ_IQ2_S, "iq2_s") GEMMN(DQ_IQ3_XXS, "iq3_xxs")
+    GEMMN(DQ_IQ3_S, "iq3_s") GEMMN(DQ_IQ1_S, "iq1_s") GEMMN(DQ_IQ1_M, "iq1_m")
+#undef GEMMN
 #define GEMMT1(T, name, pre, TR, TC)                                                                               \
     t[pre name] = [](const Launch& l) {                                                                            \
         const uint ng = l.grid[0] * l.grid[1] * l.grid[2];                                                         \

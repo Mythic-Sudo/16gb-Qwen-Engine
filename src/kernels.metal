@@ -2152,3 +2152,77 @@ QE_GEMM_TILE(DQ_IQ3_XXS, "iq3_xxs")
 QE_GEMM_TILE(DQ_IQ3_S, "iq3_s")
 QE_GEMM_TILE(DQ_IQ1_S, "iq1_s")
 QE_GEMM_TILE(DQ_IQ1_M, "iq1_m")
+
+// ================================================================ few-token GEMM (round 23)
+// For groups of a few tokens (speculative-decoding verify passes, small MoE groups). gemm_grp walks
+// the tokens outside the weight loop and decodes every weight once per token; here each lane decodes
+// 8 weights once (deq8) and applies them to up to NT tokens held in registers, so a pass over 2 to 8
+// tokens decodes and reads the weights once. Same group layout as gemm_grp; NR rows per simdgroup;
+// groups with more than NT tokens are taken NT at a time.
+template <typename T, int NR, int NT>
+kernel void gemm_few(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
+                     device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
+                     device const ulong* offs [[buffer(4)]], device const uint2* grp [[buffer(5)]],
+                     device const uint* xi [[buffer(6)]], device const uint* yi [[buffer(7)]],
+                     uint3 tg [[threadgroup_position_in_grid]], uint sg_id [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint g = tg.z;
+    const uint row0 = (tg.x * sgs + sg_id) * NR;
+    if (row0 >= a.nrows) return;
+    device const uchar* wz = w + offs[g];
+    const uint nu = a.ncols / 8;  // 8-weight units per row
+    const uint2 gr = grp[g];
+    for (uint t0 = 0; t0 < gr.y; t0 += NT) {
+        const uint nt = min(uint(NT), gr.y - t0);
+        device const float* xz[NT];
+        for (int t = 0; t < NT; ++t) xz[t] = x + ulong(xi[gr.x + t0 + min(uint(t), nt - 1)]) * a.x_stride;
+        float acc[NR][NT];
+        for (int r = 0; r < NR; ++r)
+            for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+        for (int r = 0; r < NR; ++r) {
+            if (row0 + r >= a.nrows) break;
+            device const uchar* rowp = wz + ulong(row0 + r) * a.row_bytes;
+            for (uint u = lane; u < nu; u += 32) {
+                const uint sb = u >> 2, part = u & 3, blk = sb / T::SUBS, ib = sb - blk * T::SUBS;
+                float wv[8];
+                T::deq8(rowp + ulong(blk) * T::BYTES, int(ib), int(part), wv);
+                for (int t = 0; t < NT; ++t) {
+                    if (uint(t) >= nt) break;
+                    device const float* xp = xz[t] + u * 8;
+                    float sum = 0.0f;
+                    for (int j = 0; j < 8; ++j) sum += wv[j] * xp[j];
+                    acc[r][t] += sum;
+                }
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            if (uint(t) >= nt) break;
+            device float* yz = y + ulong(yi[gr.x + t0 + t]) * a.y_stride;
+            for (int r = 0; r < NR; ++r) {
+                const float v = simd_sum(acc[r][t]);
+                if (lane == 0 && row0 + r < a.nrows) yz[row0 + r] = v;
+            }
+        }
+    }
+}
+#define QE_GEMM_N(T, name) \
+    template [[host_name("gemmn_" name)]] kernel void gemm_few<T, 4, 8>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        device const uint2*, device const uint*, device const uint*, uint3, uint, uint, uint);
+QE_GEMM_N(DQ_F32, "f32")
+QE_GEMM_N(DQ_F16, "f16")
+QE_GEMM_N(DQ_BF16, "bf16")
+QE_GEMM_N(DQ_Q4_0, "q4_0")
+QE_GEMM_N(DQ_Q8_0, "q8_0")
+QE_GEMM_N(DQ_IQ4_NL, "iq4_nl")
+QE_GEMM_N(DQ_Q4_K, "q4_k")
+QE_GEMM_N(DQ_Q5_K, "q5_k")
+QE_GEMM_N(DQ_Q6_K, "q6_k")
+QE_GEMM_N(DQ_IQ4_XS, "iq4_xs")
+QE_GEMM_N(DQ_IQ2_XXS, "iq2_xxs")
+QE_GEMM_N(DQ_IQ2_XS, "iq2_xs")
+QE_GEMM_N(DQ_IQ2_S, "iq2_s")
+QE_GEMM_N(DQ_IQ3_XXS, "iq3_xxs")
+QE_GEMM_N(DQ_IQ3_S, "iq3_s")
+QE_GEMM_N(DQ_IQ1_S, "iq1_s")
+QE_GEMM_N(DQ_IQ1_M, "iq1_m")

@@ -616,6 +616,17 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - 102: --prefetch-k N (next-layer guesses per MoE layer, default 8) and --prefetch-queue N (guesses
   waiting to be read, default 2). Round 17's guesses: top-8 recall 0.61, top-12 0.72.
 
+## Iteration 103 (round 23, unmeasured on Metal)
+
+- 103: gemmn_* (gemm_few), a weight pass for groups of 2 to 7 tokens. gemm_grp decoded each weight
+  once per token; speculative verify passes (prompt lookup, 5 tokens) and small expert groups fell
+  to it because tiles need 8 tokens and tensor ops 32. gemm_few decodes 8 weights per lane once and
+  multiplies them into up to 8 tokens (4 rows per simdgroup). Shim: max rel err 1.7e-7 against a
+  double reference for groups of 1, 3, 8 and 11 tokens; toy models give the same ids as the CPU.
+  Default on (--no-few-gemm = round 22). The round 23 script times --spec 4 on the long decode and
+  after the real 60k prompt, reported apart from plain decode. Estimate, not measured: a verify pass
+  costs about one plain token of weight reads plus the extra experts the draft tokens pick.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

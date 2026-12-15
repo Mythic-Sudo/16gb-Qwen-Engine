@@ -452,6 +452,35 @@ static void test_gemm_tile_shape(const char* what) {
     expect(what, Y, want, 2e-5);
 }
 
+// few-token GEMM (verify passes): groups of 1, 3, 8 and 11 tokens in 3 matrices, gathered and scattered
+static void test_gemm_few() {
+    const uint nrows = 37, ncols = 96, xs = 100, ys = 50, nmat = 4, SG = 2;
+    const uint cnt[nmat] = {1, 3, 8, 11};
+    uint nt = 0;
+    for (uint c : cnt) nt += c;
+    std::vector<float> W = rvec((size_t)nmat * nrows * ncols), X = rvec((size_t)nt * xs), Y((size_t)nt * ys, 0.0f), want(Y.size(), 0.0f);
+    std::vector<ulong> offs(nmat);
+    std::vector<uint2> grp(nmat);
+    std::vector<uint> xi(nt), yi(nt);
+    for (uint z = 0, at = 0; z < nmat; ++z) { offs[z] = (ulong)z * nrows * ncols * 4; grp[z] = uint2{at, cnt[z]}; at += cnt[z]; }
+    for (uint t = 0; t < nt; ++t) { xi[t] = (t * 7) % nt; yi[t] = nt - 1 - t; }
+    GemvArgs ga{nrows, ncols, (ulong)ncols * 4, 0, xs, ys};
+    for (uint z = 0; z < nmat; ++z)
+        for (uint tx = 0; tx < (nrows + 4 * SG - 1) / (4 * SG); ++tx)
+            dispatch(uint3{1, 1, 1}, 32 * SG, [&](uint3, uint, uint lane, uint sg) {
+                gemm_few<DQ_F32, 4, 8>((const uchar*)W.data(), X.data(), Y.data(), ga, offs.data(), grp.data(), xi.data(), yi.data(),
+                                       uint3{tx, 0, z}, sg, lane, SG);
+            });
+    for (uint z = 0; z < nmat; ++z)
+        for (uint t = grp[z].x; t < grp[z].x + grp[z].y; ++t)
+            for (uint r = 0; r < nrows; ++r) {
+                double acc = 0;
+                for (uint k = 0; k < ncols; ++k) acc += (double)W[((size_t)z * nrows + r) * ncols + k] * X[(size_t)xi[t] * xs + k];
+                want[(size_t)yi[t] * ys + r] = (float)acc;
+            }
+    expect("gemm_few f32, groups of 1/3/8/11 tokens", Y, want, 2e-5);
+}
+
 // Q8_0 fast GEMV against a double reference, with the host's split-K choice (sgs from the block count)
 template <int NR>
 static void test_q8_0_fast(uint nrows, uint ncols, uint nmat) {
@@ -529,6 +558,7 @@ int main() {
     test_gemm_tile_shape<32, 32>("gemm tile 32x32, 100 rows x 75 tokens");
     test_gemm_tile_shape<64, 32>("gemm tile 64x32, 100 rows x 75 tokens");
     test_gemm_tile_shape<64, 64>("gemm tile 64x64, 100 rows x 75 tokens");
+    test_gemm_few();
     test_dn_scan_reg(0);
     test_dn_scan_reg(1);
     test_norms();

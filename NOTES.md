@@ -128,6 +128,8 @@ library. Python is used for tooling and tests only.
   perplexity tool describes in its documentation, used so the numbers compare. Own code.
 - Letting the OS file cache hold experts evicted from our own cache: common practice in engines that
   read weights through mmap; prompted by the user's report of MoEShift's 64k speed (its code not read).
+- Decoding each weight once for all tokens of a small batch (verify passes): the general idea of
+  batched GEMV in speculative decoding, from the speculative decoding papers (Leviathan et al. 2023).
 
 ## Assumptions (to be checked against the round 1 dump)
 
