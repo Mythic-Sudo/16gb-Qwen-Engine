@@ -580,6 +580,20 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - tests/test_kernel_names.py no longer overwrites build/metal_kernels.inc (it dropped the optional
   libraries' sources) and knows template instance names.
 
+### Iteration 100 (round 21, unmeasured on Metal)
+
+- The user reports MoEShift at about 20 t/s decode at 64k on the same Mac; ours was 8.7 in round 17
+  (115 ms a token: device busy 80, expert reads 28).
+- Expert reads go through the OS file cache by default (--no-page-cache = F_NOCACHE as before). Reason
+  (estimate): about 35 misses a token at 1.2 MB each, and many are experts our cache evicted a few
+  tokens earlier. From the file cache a read is a copy from RAM (about 0.1 ms) instead of an SSD read
+  (about 0.4 ms each, measured as 14 ms a token for 35). The file cache is reclaimable memory the OS
+  keeps outside the process, so peak RSS is unchanged. Same bytes, so ids cannot change.
+- run_round21.sh runs the bypass variants first (before other runs fill the file cache), an 8 GB
+  expert cache (`--expert-cache-gb 8`, peak must stay under 10 GB; round 17 peaked at 8.0 GB with the
+  automatic size), and vm_stat before and after for the system file cache size. Round 20's speed runs
+  no longer use per-kernel profiling (it added about 10 s of host time at 21k tokens).
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

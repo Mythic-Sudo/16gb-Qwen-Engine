@@ -37,7 +37,7 @@ static void usage() {
         "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [run flags]   teacher-forced perplexity\n"
         "  mtp-test <model.gguf> [-p text | --file f] [-n 96] [--variant name] [run flags]   MTP draft agreement per variant\n"
         "  run <model.gguf> [-p text | --ids 1,2,3 | --ids-file f] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
-        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--no-prefill-demote] [--json out.json] [--trace routing.txt]\n"
+        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--no-page-cache] [--no-prefill-demote] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
         "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
@@ -429,6 +429,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         o.mem_budget_gb = std::atof(arg_after(argc, argv, "--mem-budget-gb", "10").c_str());
     }
     o.prefetch = !has_flag(argc, argv, "--no-prefetch");
+    o.page_cache = !has_flag(argc, argv, "--no-page-cache");
     o.prefill_demote = !has_flag(argc, argv, "--no-prefill-demote");
     o.n_ctx = std::atoi(arg_after(argc, argv, "--ctx", "65536").c_str());
     // --spec K: prompt-lookup drafts verified in one pass (greedy output unchanged); off with --logits,

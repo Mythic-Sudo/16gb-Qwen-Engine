@@ -148,9 +148,10 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
         void* mem = mmap(nullptr, ecache_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         QE_CHECK(mem != MAP_FAILED, "cannot reserve %.2f GB for the expert cache", ecache_bytes_ / 1e9);
         ecache_mem_ = (uint8_t*)mem;
-        QE_CHECK(files_.open(file_.shard_paths(), true), "cannot open %s for expert streaming", path.c_str());
+        QE_CHECK(files_.open(file_.shard_paths(), !o.page_cache), "cannot open %s for expert streaming", path.c_str());
         ecache_.reset(new ExpertCache(&files_, parts, ecache_mem_, nslots, slot, 8, CachePolicy::LRFU, 0.02));
-        std::fprintf(stderr, "expert cache: %d slots of %.2f MB (%.2f GB)\n", nslots, slot / 1e6, nslots * slot / 1e9);
+        std::fprintf(stderr, "expert cache: %d slots of %.2f MB (%.2f GB), reads %s\n", nslots, slot / 1e6, nslots * slot / 1e9,
+                     o.page_cache ? "through the OS file cache" : "bypass the OS file cache (F_NOCACHE)");
     }
     return true;
 }

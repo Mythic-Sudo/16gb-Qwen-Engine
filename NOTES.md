@@ -126,6 +126,8 @@ library. Python is used for tooling and tests only.
 - Timing each command buffer with GPUStartTime and GPUEndTime: Apple's Metal API documentation.
 - Scoring the second half of fixed-size chunks (`qe ppl --chunk`): the scoring rule llama.cpp's
   perplexity tool describes in its documentation, used so the numbers compare. Own code.
+- Letting the OS file cache hold experts evicted from our own cache: common practice in engines that
+  read weights through mmap; prompted by the user's report of MoEShift's 64k speed (its code not read).
 
 ## Assumptions (to be checked against the round 1 dump)
 
