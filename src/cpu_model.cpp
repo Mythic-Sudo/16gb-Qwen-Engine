@@ -1014,6 +1014,8 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     const size_t last = tokens.size() - 1;
     if (cur_.size() < last) {
         size_t i0 = cur_.size();
+        const bool stream = ecache_ && opt_.prompt_stream > 0 && last - i0 >= 64;
+        if (stream) ecache_->set_prompt_mode(true);
         // also checkpoint before the last special token near the end (the start of the assistant
         // header in a chat prompt): the next turn re-renders this turn's reply and can diverge
         // right after it, before the last prompt token
@@ -1030,7 +1032,10 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
         cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + last);
         // round 13 Mac: decode after a 3k prompt read experts for 25 ms a token against 14 cold, the
         // prompt's many-times-used experts kept the next-layer guesses from finding a slot
-        if (ecache_ && opt_.prefill_demote && last - (size_t)ps.reused_tokens >= 64) {
+        if (stream) {
+            ecache_->set_prompt_mode(false);
+            if (opt_.tail_warm >= 0) warm_from_tail();
+        } else if (ecache_ && opt_.prefill_demote && last - (size_t)ps.reused_tokens >= 64) {
             ecache_->demote(0.25);
             if (opt_.tail_warm >= 0) warm_from_tail();
         }

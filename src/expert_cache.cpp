@@ -206,7 +206,7 @@ const uint8_t* ExpertCache::acquire(int layer, int expert, bool* hit) {
         // (its pieces are the last ones pushed; move them to the front, in order)
         if (q_.size() > pending_[s]) std::rotate(q_.begin(), q_.end() - pending_[s], q_.end());
     }
-    pol_.touch(s);
+    if (!prompt_mode_) pol_.touch(s);
     pol_.pin(s);
     cv_.wait(lk, [&] { return st_[s] == READY; });
     return base_ + (uint64_t)s * slot_bytes_;
@@ -247,7 +247,7 @@ std::vector<const uint8_t*> ExpertCache::acquire_many(int layer, const std::vect
             while ((s = start_load(k, false)) < 0) cv_.wait(lk);  // all pinned: wait for a slot
             demand = true;
         }
-        pol_.touch(s);
+        if (!prompt_mode_) pol_.touch(s);
         pol_.pin(s);
         slot[i] = s;
     }

@@ -142,6 +142,8 @@ library. Python is used for tooling and tests only.
   practice (butterfly reductions), own code.
 - Measuring an agent turn as prompt + reply + new tokens with prefix reuse: the coordinator's
   suggestion for this project; own code.
+- Keeping streamed (scan) reads from displacing the hot set of a cache: the general idea of
+  scan-resistant replacement (as in 2Q and ARC), own code.
 - Decoding each weight once for all tokens of a small batch (verify passes): the general idea of
   batched GEMV in speculative decoding, from the speculative decoding papers (Leviathan et al. 2023).
 

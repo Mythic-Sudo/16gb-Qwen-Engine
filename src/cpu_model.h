@@ -28,6 +28,7 @@ struct CpuOptions {
     bool page_cache = true;       // slot cache reads go through the OS file cache (reclaimable, not process
                                   // memory), so a re-read of an evicted expert often skips the SSD; false: F_NOCACHE
     bool prefill_demote = true;   // after a prompt, let decode guesses displace the experts the prompt loaded
+    int prompt_stream = 0;        // round 30: prompt reads do not displace the decode working set (no demote)
     int tail_warm = -1;           // after a prompt (with demote): -1 off; 0 = keep the experts the prompt's last
                                   // 256 tokens used ranked above the rest; N > 0 = also read up to N of the
                                   // most used missing ones per layer in the background

@@ -433,6 +433,7 @@ def main():
                                     (True, ["--gpu-shim", "--pipe-moe", "1"], False),
                                     (True, ["--gpu-shim", "--pipe-moe", "2", "--expert-cache-gb", "0.0001"], False),
                                     (True, ["--gpu-shim", "--pipe-moe", "1", "--expert-cache-gb", "0.0001", "--concurrent"], False),
+                                    (True, ["--gpu-shim", "--prompt-stream", "1", "--tail-warm", "4", "--expert-cache-gb", "0.0001"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "5", "--mma-attn", "4", "--flash-chunk", "4"], False),
                                     (True, ["--gpu"], False),
                                     (True, ["--gpu", "--prefill-chunk", "5", "--expert-cache-gb", "0.0001"], False),

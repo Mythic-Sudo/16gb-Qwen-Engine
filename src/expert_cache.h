@@ -82,6 +82,10 @@ public:
     // after a prompt: cap every resident entry's score at s accesses, so next-layer guesses in decode
     // can displace prompt-loaded experts at once (they had many accesses and blocked the guesses)
     void demote(double s) { std::lock_guard<std::mutex> g(m_); pol_.demote(s); }
+    // round 30: while a prompt runs, its reads leave the decode working set alone: a hit is not
+    // credited and a miss enters with no score, so later prompt reads evict prompt-loaded slots
+    // first and the experts decode used stay resident for the next reply (agent turns)
+    void set_prompt_mode(bool on) { std::lock_guard<std::mutex> g(m_); prompt_mode_ = on; }
     // after a prompt: credit a resident expert with w accesses; a missing one is read in the
     // background (behind demand reads) when load is set and a slot ranked below w is free to take
     void warm(int layer, int expert, double w, bool load);
@@ -118,6 +122,7 @@ private:
     std::vector<uint64_t> slot_key_;  // the key being loaded into each slot
     std::vector<std::thread> io_;
     bool stop_ = false;
+    bool prompt_mode_ = false;
 };
 
 }  // namespace qe

@@ -637,6 +637,24 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 110 (round 30, unmeasured on Metal)
+
+- Round 27 on the Mac (from the coordinator's relay): 64k decode best 20.5 t/s with kernel 7;
+  after the real 60k prompt 9.7 t/s with expert reads 39.7 ms a token (tail warm not enough);
+  60k prompt 250 t/s; peak 7.45 GB; ppl 2.74. Kernel 7 gave other ids than kernel 1 at 64k with
+  the fake (random) cache.
+- On those ids: kernel 7 rounds Q, K (q8 times its scale) and the softmax weights to half before
+  the tensor products, as Metal flash attention usually does; kernel 1 works in float. With a
+  random 64k cache every key scores about the same, so the logits of the top tokens sit close and
+  rounding of about 1e-3 can flip one. The GPU test bound for kernel 7 is 2e-2 relative error.
+  Round 30 compares kernels 1 and 7 on real text (64 tokens after the 2.5k prompt).
+- 110: --prompt-stream 1 (off by default until measured). While a prompt of 64 or more new tokens
+  runs, the expert cache neither credits hits nor scores the experts it reads, so the prompt
+  evicts its own reads first and the experts the last reply used stay resident (no demote after
+  the prompt; tail warm still applies). Toy model on the shim: same ids through two agent turns
+  with a 15-slot and a 153-slot cache. Estimate, not measured: decode right after an agent turn
+  should start near the warm hit rate instead of the post-prompt one.
+
 ## Iteration 109 (round 29, unmeasured on Metal)
 
 - 109: --follow-new takes a list; each agent turn builds on the last (prompt + reply + new tokens)
