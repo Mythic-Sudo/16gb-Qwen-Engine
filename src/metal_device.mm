@@ -59,6 +59,11 @@ public:
 
     bool has_kernel(const std::string& k) const override { return const_cast<MetalCtx&>(m_).pipe(k) != nil; }
 
+    uint32_t max_threads(const std::string& k) const override {
+        id<MTLComputePipelineState> p = const_cast<MetalCtx&>(m_).pipe(k);
+        return p != nil ? (uint32_t)p.maxTotalThreadsPerThreadgroup : 0;
+    }
+
     void launch(const Launch& l) override {
         id<MTLComputePipelineState> p = m_.pipe(l.fn);
         QE_CHECK(p != nil, "no Metal kernel %s", l.fn.c_str());

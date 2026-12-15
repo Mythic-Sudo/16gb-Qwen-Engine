@@ -42,6 +42,8 @@ public:
     virtual void flush() = 0;                               // run everything queued, wait
     virtual void commit() {}                                // hand queued work to the device without waiting
     virtual bool has_kernel(const std::string& k) const = 0;
+    // most threads one threadgroup of this kernel can have (Metal lowers it for register-heavy kernels)
+    virtual uint32_t max_threads(const std::string& k) const { (void)k; return 1024; }
     // timing, filled by flush(): GPU execution time of the command buffers and host time spent
     // blocked waiting for them (Metal; the shim leaves both at 0)
     double gpu_s = 0, wait_s = 0;

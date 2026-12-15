@@ -39,6 +39,20 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 12 run (one command, short by default, supersedes rounds 2 to 11)
+
+    git pull && ./run_round12.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
+
+About 10 to 15 minutes (estimate). `LONG=1` adds the 15k-token prompt with 1024- and 4096-token
+chunks; `FULL=1` adds every long step. New flags for `qe run` and `qe-server`, all on by default:
+- `--mma-attn 8|4|0`: prompt attention on the matrix units with 8 or 4 tokens per threadgroup; 0
+  uses the round 10 kernel.
+- `--no-dn-reg`: the round 10 delta-net prompt scan instead of the register-state one.
+- `--tile-shape 2|1|0`: prompt GEMM tiles (2 picks 64x64 or 64x32 by tokens per expert, 1 always
+  64x32, 0 the round 10 32x32).
+- `--no-fast-q8`: the round 10 Q8_0 decode GEMV.
+- `--no-fuse-gr`: run the gated-residual post step as its own launch.
+
 ## Round 11 run (one command, short by default, supersedes rounds 2 to 10)
 
     ./run_round11.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf

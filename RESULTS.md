@@ -412,6 +412,30 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   logits. Estimate: hides part of round 9's 13.4 ms per token of expert reads. Unmeasured.
 - 74 (kept): short run script by default (`run_round11.sh`, FULL=1 for the long steps).
 
+## Round 10 measured on the Mac (Claude Code session on the Mac mini, IQ3_XXS model)
+
+- Chat output reads well with the round 9 best defaults.
+- Decode 18.0 t/s (55.6 ms per token: device wait 39.8 ms, expert reads 13.6 ms). Q8_0 GEMVs 18%
+  of device time, Q6_K 11%.
+- Prompt 120 t/s at about 3.2k tokens. Attention 47% of prompt device time, delta-net scan 13%.
+- Peak RSS 8.3 GB at 3.2k, 5.6 GB in decode. The 15k prompt was not run.
+- Chunked and token-by-token ids differ at token 25 of 32 (likely a near tie, open).
+
+## Round 12 (prompt kernels on the matrix units, decode launches; not measured on the Mac)
+
+- 75 (kept): prompt attention on simdgroup matrices (`attn_mma`): 16-key tiles read once per
+  threadgroup for all query heads of a KV head and 4 or 8 tokens, online softmax per tile, same
+  partial output as the round 10 split-key kernel. Shim: rel err 3e-07 to 8e-07. Unmeasured.
+- 76 (kept): delta-net prompt scan with the 128x8 state slice in registers (`dn_scan_reg`), 4 lanes
+  per column, shuffles instead of threadgroup memory. Shim: same output and state (1e-07). Unmeasured.
+- 77 (kept): prompt GEMM tiles 64x32 and 64x64 with coalesced stores (`--tile-shape`). Shim: 3e-07.
+- 78 (kept): decode Q8_0 GEMV with 8 lanes per block and split-K for short wide matrices. Shim: 1e-07.
+- 79 (kept): the gated-residual post step fused into the next layer's norm (one launch less per
+  layer). Toy models: same logits.
+- 80 (kept): Metal pipelines report their thread limit; the engine falls back from 8 to 4 tokens
+  per attention threadgroup, then to the old kernel, if a pipeline cannot run 256 threads.
+- 81 (kept): `run_round12.sh` compares each change against its flag-off path.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

@@ -194,6 +194,65 @@ static void test_attention() {
             }
         }
         expect("attention register-resident, prompt, 6 tokens", o3, w3, 2e-5);
+        // matrix-unit kernel on the same inputs: 4 tokens per threadgroup (6 = one full group and a
+        // partial one), chunk 128 so chunk edges fall inside 16-key tiles and inside the causal window
+        std::fill(po3.begin(), po3.end(), 0.0f);
+        std::fill(pml3.begin(), pml3.end(), 0.0f);
+        std::vector<float> o4((size_t)nt * nh * hdv), tgm(16 * 256 + 8 * 320 + 1);
+        for (uint z = 0; z < (nt + 3) / 4; ++z)
+            for (uint c = 0; c < nchs; ++c)
+                for (uint h = 0; h < nkv; ++h)
+                    dispatch(uint3{1, 1, 1}, 128, [&](uint3, uint tid, uint lane, uint sg) {
+                        attn_mma<256, 256, 4>(qs.data(), kc.data(), ks.data(), vc.data(), vs.data(), po3.data(), pml3.data(), a3, sa,
+                                           uint3{h, c, z}, tid, sg, lane, tgm.data());
+                    });
+        dispatch(uint3{(hdv + 31) / 32, nh, nt}, 32, [&](uint3 tg, uint tid, uint, uint) {
+            attn_seq_combine(po3.data(), pml3.data(), qs.data() + hd, o4.data(), c3, cs, uint3{tg.x * 32 + tid, tg.y, tg.z});
+        });
+        expect("attention matrix units, prompt, 6 tokens", o4, w3, 2e-5);
+        // chunk 40 (not a multiple of the 16-key tile) and 11 tokens
+        {
+            const uint nt5 = 11, T5 = T - nt5 + 1, ch5 = 40, nc5 = (T + ch5 - 1) / ch5;
+            std::vector<float> q5 = rvec((size_t)nt5 * qrow, 1.0f), o5((size_t)nt5 * nh * hdv), w5((size_t)nt5 * nh * hdv);
+            std::vector<float> po5((size_t)nt5 * nh * nc5 * hdv), pml5((size_t)nt5 * nh * nc5 * 2);
+            AttnArgs a5{nh, nkv, hd, hdv, T5, ch5, scale, 2 * hd};
+            SeqArgs s5{nt5, qrow, nc5, 0};
+            for (uint z = 0; z < (nt5 + 7) / 8; ++z)
+                for (uint c = 0; c < nc5; ++c)
+                    for (uint h = 0; h < nkv; ++h)
+                        dispatch(uint3{1, 1, 1}, 256, [&](uint3, uint tid, uint lane, uint sg) {
+                            attn_mma<256, 256, 8>(q5.data(), kc.data(), ks.data(), vc.data(), vs.data(), po5.data(), pml5.data(), a5,
+                                               s5, uint3{h, c, z}, tid, sg, lane, tgm.data());
+                        });
+            CombSeq cs5{nt5, T5, ch5, nc5, qrow, nh * hdv};
+            dispatch(uint3{(hdv + 31) / 32, nh, nt5}, 32, [&](uint3 tg, uint tid, uint, uint) {
+                attn_seq_combine(po5.data(), pml5.data(), q5.data() + hd, o5.data(), c3, cs5, uint3{tg.x * 32 + tid, tg.y, tg.z});
+            });
+            for (uint tok = 0; tok < nt5; ++tok) {
+                const uint Tt = T5 + tok;
+                const float* qt = &q5[(size_t)tok * qrow];
+                for (uint h = 0; h < nh; ++h) {
+                    uint kh = h / G;
+                    std::vector<double> sc(Tt);
+                    double mx = -1e300;
+                    for (uint t = 0; t < Tt; ++t) {
+                        double sum = 0;
+                        for (uint d = 0; d < hd; ++d) sum += (double)qt[h * 2 * hd + d] * rk[(t * nkv + kh) * hd + d] * rks[t * nkv + kh];
+                        sc[t] = sum * scale;
+                        mx = std::max(mx, sc[t]);
+                    }
+                    double L = 0;
+                    for (auto& v : sc) { v = std::exp(v - mx); L += v; }
+                    for (uint d = 0; d < hdv; ++d) {
+                        double o = 0;
+                        for (uint t = 0; t < Tt; ++t) o += sc[t] * rv[(t * nkv + kh) * hdv + d] * rvs[t * nkv + kh];
+                        double gv = qt[h * 2 * hd + hd + d];
+                        w5[((size_t)tok * nh + h) * hdv + d] = (float)(o / L / (1 + std::exp(-gv)));
+                    }
+                }
+            }
+            expect("attention matrix units x8, prompt, 11 tokens, chunk 40", o5, w5, 2e-5);
+        }
     }
 }
 
@@ -292,6 +351,98 @@ static void test_delta_net(uint layout, uint ba_grouped) {
     fails += !ok;
 }
 
+// dn_scan_reg (state in registers) against dn_scan over a 37-token chunk, both final state and outputs;
+// dv = 100 leaves a partial block of 8 columns
+static void test_dn_scan_reg(uint ba_grouped) {
+    const uint nk = 2, dk = 128, nv = 4, dv = 100, nt = 37, conv_dim = 2 * nk * dk + nv * dv, vd = nv * dv;
+    DnArgs a{nk, dk, nv, dv, 4, 0, ba_grouped, 1, 0, 1};
+    std::vector<float> y = rvec((size_t)nt * conv_dim, 1.0f), ba = rvec((size_t)nt * 2 * nv, 1.0f), dt = rvec(nv, 0.5f), A(nv);
+    for (auto& x : A) x = -std::exp(rnd(0.5f));
+    for (uint t = 0; t < nt; ++t)  // unit-norm q and k rows, like dn_qk_norm_seq output
+        for (uint r = 0; r < 2 * nk; ++r) {
+            float* p = &y[(size_t)t * conv_dim + r * dk];
+            double ss = 0;
+            for (uint i = 0; i < dk; ++i) ss += (double)p[i] * p[i];
+            for (uint i = 0; i < dk; ++i) p[i] = (float)(p[i] / std::sqrt(ss));
+        }
+    std::vector<float> S0 = rvec((size_t)nv * dk * dv, 0.3f), S1 = S0, o0((size_t)nt * vd), o1((size_t)nt * vd);
+    SeqArgs sa{nt, conv_dim, vd, 0};
+    std::vector<float> tgm((32 + 2) * dk);
+    for (uint h = 0; h < nv; ++h)
+        for (uint b = 0; b < (dv + 31) / 32; ++b)
+            dispatch(uint3{1, 1, 1}, 32, [&](uint3, uint, uint lane, uint) {
+                dn_scan(y.data(), ba.data(), A.data(), dt.data(), S0.data(), o0.data(), a, sa, uint2{b, h}, lane, tgm.data());
+            });
+    dispatch(uint3{(dv + 7) / 8, nv, 1}, 32, [&](uint3 tg, uint, uint lane, uint) {
+        dn_scan_reg<128>(y.data(), ba.data(), A.data(), dt.data(), S1.data(), o1.data(), a, sa, uint2{tg.x, tg.y}, lane);
+    });
+    expect(ba_grouped ? "dn_scan_reg vs dn_scan outputs, 37 tokens, grouped ba" : "dn_scan_reg vs dn_scan outputs, 37 tokens", o1, o0, 2e-5);
+    expect("dn_scan_reg vs dn_scan final state", S1, S0, 2e-5);
+}
+
+// tiled GEMM shapes against a double reference: 100 rows, 75 tokens (partial tiles in both directions),
+// tokens gathered through xi / scattered through yi in reverse order
+template <uint TR, uint TC>
+static void test_gemm_tile_shape(const char* what) {
+    const uint nrows = 100, ncols = 96, nt = 75, xs = 100, ys = 130;
+    std::vector<float> W = rvec((size_t)nrows * ncols), X = rvec((size_t)nt * xs), Y((size_t)nt * ys, 0.0f), want((size_t)nt * ys, 0.0f);
+    std::vector<ulong> offs{0};
+    std::vector<uint2> grp{uint2{0, nt}};
+    std::vector<uint> xi(nt), yi(nt);
+    for (uint t = 0; t < nt; ++t) { xi[t] = t; yi[t] = nt - 1 - t; }
+    GemvArgs ga{nrows, ncols, (ulong)ncols * 4, 0, xs, ys};
+    std::vector<float> tgm(std::max(32 * (TR + TC), TR * TC) + 1);
+    for (uint ty = 0; ty < (nt + TC - 1) / TC; ++ty)
+        for (uint tx = 0; tx < (nrows + TR - 1) / TR; ++tx)
+            dispatch(uint3{1, 1, 1}, 128, [&](uint3, uint tid, uint, uint sg) {
+                gemm_tile<DQ_F32, TR, TC>((const uchar*)W.data(), X.data(), Y.data(), ga, offs.data(), grp.data(), xi.data(), yi.data(),
+                                          uint3{tx, ty, 0}, tid, sg, tgm.data());
+            });
+    for (uint t = 0; t < nt; ++t)
+        for (uint r = 0; r < nrows; ++r) {
+            double acc = 0;
+            for (uint k = 0; k < ncols; ++k) acc += (double)W[(size_t)r * ncols + k] * X[(size_t)t * xs + k];
+            want[(size_t)yi[t] * ys + r] = (float)acc;
+        }
+    expect(what, Y, want, 2e-5);
+}
+
+// Q8_0 fast GEMV against a double reference, with the host's split-K choice (sgs from the block count)
+template <int NR>
+static void test_q8_0_fast(uint nrows, uint ncols, uint nmat) {
+    const uint nblk = ncols / 32, rb = nblk * 34;
+    const uint sgs = std::max(1u, std::min(8u, nblk / 16));
+    std::vector<uchar> W((size_t)nmat * nrows * rb);
+    std::vector<float> X = rvec((size_t)nmat * ncols), Y((size_t)nmat * nrows, 0.0f), want(Y.size());
+    std::vector<ulong> offs(nmat);
+    for (uint z = 0; z < nmat; ++z) offs[z] = (ulong)z * nrows * rb;
+    for (size_t b = 0; b < W.size() / 34; ++b) {
+        const half d = (half)(0.01f + 0.02f * std::fabs(rnd()));
+        std::memcpy(&W[b * 34], &d, 2);
+        for (int j = 0; j < 32; ++j) W[b * 34 + 2 + j] = (uchar)(signed char)(int)std::lround(rnd(127.0f));
+    }
+    GemvArgs ga{nrows, ncols, (ulong)rb, 0, ncols, nrows};
+    std::vector<float> tgm(sgs * NR + 1);
+    for (uint z = 0; z < nmat; ++z)
+        for (uint tx = 0; tx < (nrows + NR - 1) / NR; ++tx)
+            dispatch(uint3{1, 1, 1}, 32 * sgs, [&](uint3, uint, uint lane, uint sg) {
+                gemv_q8_0_fast<NR>(W.data(), X.data(), Y.data(), ga, offs.data(), uint3{tx, 0, z}, sg, lane, sgs, tgm.data());
+            });
+    for (uint z = 0; z < nmat; ++z)
+        for (uint r = 0; r < nrows; ++r) {
+            double acc = 0;
+            for (uint b = 0; b < nblk; ++b) {
+                const uchar* p = &W[offs[z] + (size_t)r * rb + b * 34];
+                half d; std::memcpy(&d, p, 2);
+                for (int j = 0; j < 32; ++j) acc += (double)(float)d * (signed char)p[2 + j] * X[(size_t)z * ncols + b * 32 + j];
+            }
+            want[(size_t)z * nrows + r] = (float)acc;
+        }
+    char what[96];
+    std::snprintf(what, sizeof what, "q8_0 fast gemv r%d, %u x %u x %u (split %u)", NR, nmat, nrows, ncols, sgs);
+    expect(what, Y, want, 2e-5);
+}
+
 static void test_router() {
     for (uint mode = 0; mode < 3; ++mode)
         for (uint n : {256u, 128u, 60u}) {
@@ -326,6 +477,15 @@ static void test_router() {
 }
 
 int main() {
+    test_q8_0_fast<1>(21, 4096, 1);
+    test_q8_0_fast<1>(30, 1024, 2);
+    test_q8_0_fast<4>(103, 256, 1);
+    test_q8_0_fast<4>(64, 96, 3);
+    test_gemm_tile_shape<32, 32>("gemm tile 32x32, 100 rows x 75 tokens");
+    test_gemm_tile_shape<64, 32>("gemm tile 64x32, 100 rows x 75 tokens");
+    test_gemm_tile_shape<64, 64>("gemm tile 64x64, 100 rows x 75 tokens");
+    test_dn_scan_reg(0);
+    test_dn_scan_reg(1);
     test_norms();
     test_rope();
     test_attention();

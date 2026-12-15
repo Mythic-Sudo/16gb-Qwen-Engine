@@ -74,6 +74,18 @@ static std::map<std::string, Fn>& table() {
     GEMV1(F32T, "f32") GEMV1(F16T, "f16") GEMV1(BF16T, "bf16") GEMV1(Q8_0T, "q8_0") GEMV1(Q4_KT, "q4_k")
     GEMV1(Q5_KT, "q5_k") GEMV1(Q6_KT, "q6_k") GEMV1(IQ4_XST, "iq4_xs") GEMV1(IQ4_NLT, "iq4_nl")
 #undef GEMV1
+#define Q80F(NR)                                                                                                   \
+    t["gemv_q8_0_fast_r" #NR] = [](const Launch& l) {                                                              \
+        const uint sgs = l.tg[0] / 32, ng = l.grid[0] * l.grid[1] * l.grid[2];                                     \
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));                                                    \
+        run(l, [&](uint3 g, uint, uint lane, uint sg, uint3) {                                                     \
+            float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];            \
+            gemv_q8_0_fast<NR>(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GemvArgs>(l, 3), P<ulong>(l, 4), \
+                               g, sg, lane, sgs, tgm);                                                             \
+        });                                                                                                        \
+    };
+    Q80F(1) Q80F(2) Q80F(4)
+#undef Q80F
 #define Q6KF(NR)                                                                                                   \
     t["gemv_q6_k_fast_r" #NR] = [](const Launch& l) {                                                              \
         const uint sgs = l.tg[0] / 32;                                                                             \
@@ -90,6 +102,20 @@ static std::map<std::string, Fn>& table() {
                        P<float>(l, 6), *P<AttnArgs>(l, 7), *P<SeqArgs>(l, 8), *P<FlashArgs>(l, 9), g, sg, lane);
         });
     };
+#define AMMA(HD, NSG, name)                                                                                            \
+    t[name] = [](const Launch& l) {                                                                    \
+        const uint ng = l.grid[0] * l.grid[1] * l.grid[2];                                                         \
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));                                                    \
+        run(l, [&](uint3 g, uint tid, uint lane, uint sg, uint3) {                                                 \
+            float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];            \
+            attn_mma<HD, HD, NSG>(P<float>(l, 0), P<char>(l, 1), P<float>(l, 2), P<char>(l, 3), P<float>(l, 4),        \
+                             P<float>(l, 5), P<float>(l, 6), *P<AttnArgs>(l, 7), *P<SeqArgs>(l, 8), g, tid, sg,     \
+                             lane, tgm);                                                                           \
+        });                                                                                                        \
+    };
+    AMMA(256, 4, "attn_mma4_256") AMMA(256, 8, "attn_mma8_256") AMMA(128, 4, "attn_mma4_128") AMMA(128, 8, "attn_mma8_128")
+    AMMA(64, 4, "attn_mma4_64") AMMA(64, 8, "attn_mma8_64") AMMA(16, 4, "attn_mma4_16") AMMA(16, 8, "attn_mma8_16")
+#undef AMMA
 #define GEMM(T, name)                                                                                              \
     t["gemm_" name] = [](const Launch& l) {                                                                        \
         const uint sgs = l.tg[0] / 32;                                                                             \
@@ -104,16 +130,17 @@ static std::map<std::string, Fn>& table() {
     GEMM(IQ2_XST, "iq2_xs") GEMM(IQ2_ST, "iq2_s") GEMM(IQ3_XXST, "iq3_xxs") GEMM(IQ3_ST, "iq3_s")
     GEMM(IQ4_XST, "iq4_xs") GEMM(IQ1_ST, "iq1_s") GEMM(IQ1_MT, "iq1_m")
 #undef GEMM
-#define GEMMT(T, name)                                                                                             \
-    t["gemmt_" name] = [](const Launch& l) {                                                                       \
+#define GEMMT1(T, name, pre, TR, TC)                                                                               \
+    t[pre name] = [](const Launch& l) {                                                                            \
         const uint ng = l.grid[0] * l.grid[1] * l.grid[2];                                                         \
         std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));                                                    \
         run(l, [&](uint3 g, uint tid, uint, uint sg, uint3) {                                                      \
             float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];            \
-            gemm_tile<T>(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GemvArgs>(l, 3), P<ulong>(l, 4),      \
+            gemm_tile<T, TR, TC>(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GemvArgs>(l, 3), P<ulong>(l, 4), \
                          P<uint2>(l, 5), P<uint>(l, 6), P<uint>(l, 7), g, tid, sg, tgm);                           \
         });                                                                                                        \
     };
+#define GEMMT(T, name) GEMMT1(T, name, "gemmt_", 32, 32) GEMMT1(T, name, "gemmt64_", 64, 32) GEMMT1(T, name, "gemmtw_", 64, 64)
     GEMMT(DQ_F32, "f32") GEMMT(DQ_F16, "f16") GEMMT(DQ_BF16, "bf16") GEMMT(DQ_Q4_0, "q4_0") GEMMT(DQ_Q8_0, "q8_0")
     GEMMT(DQ_IQ4_NL, "iq4_nl") GEMMT(DQ_Q4_K, "q4_k") GEMMT(DQ_Q5_K, "q5_k") GEMMT(DQ_Q6_K, "q6_k") GEMMT(DQ_IQ4_XS, "iq4_xs")
     GEMMT(DQ_IQ2_XXS, "iq2_xxs") GEMMT(DQ_IQ2_XS, "iq2_xs") GEMMT(DQ_IQ2_S, "iq2_s") GEMMT(DQ_IQ3_XXS, "iq3_xxs")
@@ -131,6 +158,11 @@ static std::map<std::string, Fn>& table() {
     t["gr_norm"] = [](const Launch& l) {
         run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
             gr_norm(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), g.x, lane);
+        });
+    };
+    t["gr_post_norm"] = [](const Launch& l) {
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
+            gr_post_norm(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), P<float>(l, 4), P<float>(l, 5), g.x, lane);
         });
     };
     t["gr_gate"] = [](const Launch& l) {
@@ -230,6 +262,15 @@ static std::map<std::string, Fn>& table() {
     t["dn_qk_norm_seq"] = [](const Launch& l) {
         run(l, [&](uint3 g, uint, uint lane, uint, uint3) { dn_qk_norm_seq(P<float>(l, 0), *P<DnArgs>(l, 1), *P<SeqArgs>(l, 2), g.x, lane); });
     };
+#define DNR(DK)                                                                                                    \
+    t["dn_scan_reg_" #DK] = [](const Launch& l) {                                                                  \
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) {                                                        \
+            dn_scan_reg<DK>(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4),        \
+                            P<float>(l, 5), *P<DnArgs>(l, 6), *P<SeqArgs>(l, 7), uint2{g.x, g.y}, lane);           \
+        });                                                                                                        \
+    };
+    DNR(128) DNR(64) DNR(16)
+#undef DNR
     t["dn_scan"] = [](const Launch& l) {
         const uint ng = l.grid[0] * l.grid[1] * l.grid[2];
         std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));

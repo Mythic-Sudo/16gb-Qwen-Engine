@@ -409,6 +409,36 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
             std::snprintf(b, sizeof b, ", {\"kernel\": \"attn_flash_prompt\", \"T\": %u, \"nt\": %u, \"ok\": %s, \"ms\": %.4f}",
                           T, nt, ok ? "true" : "false", (s1 + s2) * 1e3);
             *js += b;
+            // matrix-unit kernel on the same inputs, 4 and 8 query tokens per threadgroup
+            for (uint32_t mn : {8u, 4u}) {
+                const std::string kn = "attn_mma" + std::to_string(mn) + "_256";
+                id<MTLComputePipelineState> pp = m.pipe(kn.c_str());
+                if (pp == nil || pp.maxTotalThreadsPerThreadgroup < 32 * mn) {
+                    std::printf("skip %s (max threads %u)\n", kn.c_str(), pp == nil ? 0u : (unsigned)pp.maxTotalThreadsPerThreadgroup);
+                    continue;
+                }
+                std::memset(o3.contents, 0, o3.length);
+                auto bindm = [&](id<MTLComputeCommandEncoder> e) {
+                    [e setBuffer:qs offset:0 atIndex:0]; [e setBuffer:kc offset:0 atIndex:1];
+                    [e setBuffer:ks offset:0 atIndex:2]; [e setBuffer:vc offset:0 atIndex:3];
+                    [e setBuffer:vs offset:0 atIndex:4]; [e setBuffer:po offset:0 atIndex:5];
+                    [e setBuffer:pml offset:0 atIndex:6]; [e setBytes:&aa length:sizeof aa atIndex:7];
+                    [e setBytes:&sa length:sizeof sa atIndex:8];
+                };
+                const uint32_t tgm = (16 * 256 + mn * 320) * 4;
+                const MTLSize gm = MTLSizeMake(nkv, nchs, (nt + mn - 1) / mn), tm = MTLSizeMake(32 * mn, 1, 1);
+                run_k(m, kn.c_str(), bindm, gm, tm, false, tgm, 1);
+                run_k(m, "attn_seq_combine", bind2, MTLSizeMake(hdv, nh, nt), MTLSizeMake(64, 1, 1), true, 0, 1);
+                double em = max_rel_err((float*)o3.contents + (size_t)(nt - 1) * nh * hdv, ref.data(), ref.size());
+                double m1 = run_k(m, kn.c_str(), bindm, gm, tm, false, tgm, 3);
+                bool okm = em < 1e-4;
+                fails += !okm;
+                std::printf("%s %s, prompt mode: %u query tokens ending at T=%-5u rel err %.2e  %.2f ms pass 1 (flash %.2f ms, %.1fx)\n",
+                            okm ? "ok  " : "FAIL", kn.c_str(), nt, T, em, m1 * 1e3, s1 * 1e3, s1 / std::max(m1, 1e-9));
+                std::snprintf(b, sizeof b, ", {\"kernel\": \"%s\", \"T\": %u, \"nt\": %u, \"ok\": %s, \"pass1_ms\": %.4f, \"flash_pass1_ms\": %.4f}",
+                              kn.c_str(), T, nt, okm ? "true" : "false", m1 * 1e3, s1 * 1e3);
+                *js += b;
+            }
         }
     }
     *js += "]";

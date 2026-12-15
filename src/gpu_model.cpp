@@ -47,6 +47,21 @@ bool GpuModel::flash_ok() const {
            dev_->has_kernel("attn_flash");
 }
 
+// matrix-unit prompt attention: compile-time head dims, at most 8 query heads per kv head
+std::string GpuModel::mma_kernel() const {
+    const ArchConfig& c = cfg_;
+    const int nkv = std::max(1, c.n_head_kv);
+    if (gopt_.mma_attn != 4 && gopt_.mma_attn != 8) return "";
+    if (c.n_head % nkv != 0 || c.n_head / nkv > 8 || c.hd_k != c.hd_v) return "";
+    if (c.hd_k != 256 && c.hd_k != 128 && c.hd_k != 64 && c.hd_k != 16) return "";
+    // 8 tokens per threadgroup needs 256 threads; fall back to 4 when the compiled kernel allows fewer
+    for (int nsg = gopt_.mma_attn; nsg >= 4; nsg -= 4) {
+        const std::string n = "attn_mma" + std::to_string(nsg) + "_" + std::to_string(c.hd_k);
+        if (dev_->has_kernel(n) && dev_->max_threads(n) >= (uint32_t)(32 * nsg)) return n;
+    }
+    return "";
+}
+
 // rows = output rows of all matrices in the launch together
 std::string GpuModel::gemv_name(uint32_t type, uint32_t ncols, uint64_t rows) const {
     const bool few = gopt_.gemv1_rows > 0 && rows < (uint64_t)gopt_.gemv1_rows;
@@ -54,6 +69,10 @@ std::string GpuModel::gemv_name(uint32_t type, uint32_t ncols, uint64_t rows) co
         return "gemv_iq4_xs_fast_r4";
     if (type == T_Q6_K && gopt_.fast_q6k && ncols % 256 == 0) {
         const char* k = few ? "gemv_q6_k_fast_r2" : "gemv_q6_k_fast_r4";
+        if (dev_->has_kernel(k)) return k;
+    }
+    if (type == T_Q8_0 && gopt_.fast_q8) {
+        const char* k = few ? "gemv_q8_0_fast_r1" : "gemv_q8_0_fast_r4";
         if (dev_->has_kernel(k)) return k;
     }
     std::string tn;
@@ -311,7 +330,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         if (g.seq_kernels) {
             if (conv_dim > 0) PDX_ = dev_->alloc(P * (size_t)conv_dim * 4 + 4);
             if (nh > 0 && hdv > 0) {
-                const int ach = g.flash_attn && g.flash_chunk > 0 ? std::min(seq_chunk_, g.flash_chunk) : seq_chunk_;
+                const int ach = (g.flash_attn || g.mma_attn) && g.flash_chunk > 0 ? std::min(seq_chunk_, g.flash_chunk) : seq_chunk_;
                 const size_t maxch = (size_t)(nctx + ach - 1) / ach;
                 const size_t per_tok = (size_t)nh * maxch * hdv * 4;
                 size_t po_cap = (size_t)32 << 20;
@@ -347,6 +366,17 @@ void GpuModel::gemv_raw(uint32_t type, const DBuf& wbuf, const DBuf& offs, uint6
                    SG = (uint32_t)std::max(1, gopt_.gemv_sg);
     GemvArgsH ga{nrows, ncols, row_bytes, 0, x_stride, y_stride};
     l.args = {B(wbuf), B(x, xoff), B(y, yoff), V(ga), B(offs, offs_at)};
+    if (l.fn.compare(0, 15, "gemv_q8_0_fast_") == 0) {
+        // all simdgroups of a threadgroup share NR rows and split the blocks (up to 8 ways, 16+ blocks each)
+        const uint32_t nr = (uint32_t)(l.fn.back() - '0'), nblk = ncols / 32;
+        const uint32_t sgs = std::max(1u, std::min(8u, nblk / 16));
+        l.grid[0] = (nrows + nr - 1) / nr;
+        l.grid[2] = (uint32_t)nmat;
+        l.tg[0] = 32 * sgs;
+        l.tg_mem = 4 * sgs * nr;
+        dev_->launch(l);
+        return;
+    }
     l.grid[0] = (nrows + NR * SG - 1) / (NR * SG);
     l.grid[2] = (uint32_t)nmat;
     l.tg[0] = 32 * SG;
@@ -365,20 +395,25 @@ void GpuModel::gemm_raw(uint32_t type, const DBuf& wbuf, View offs, View grp, Vi
     std::string tn;
     for (const char* p = qname(type); *p; ++p) tn += (char)std::tolower((unsigned char)*p);
     if (tile_ok_ && gopt_.tile_gemm && avg_tok >= 8 && max_tok > 0 && ncols % 32 == 0 && dev_->has_kernel("gemmt_" + tn)) {
-        // one 32 x 32 output tile per threadgroup; grid y covers the largest group (others exit early)
+        // one TR x TC output tile per threadgroup; grid y covers the largest group (others exit early)
         GemvArgsH ga{nrows, ncols, row_bytes, 0, xs, ys};
-        l.fn = "gemmt_" + tn;
+        uint32_t TR = 32, TC = 32;
+        const char* pre = "gemmt_";
+        if (gopt_.tile_shape == 1 || (gopt_.tile_shape == 2 && avg_tok < 48)) { TR = 64; pre = "gemmt64_"; }
+        else if (gopt_.tile_shape == 2) { TR = 64; TC = 64; pre = "gemmtw_"; }
+        if (!dev_->has_kernel(pre + tn)) { TR = 32; TC = 32; pre = "gemmt_"; }
+        l.fn = pre + tn;
         l.args = {B(wbuf), B(*x.b, x.off), B(*y.b, y.off), V(ga), B(*offs.b, offs.off), B(*grp.b, grp.off), B(*xi.b, xi.off),
                   B(*yi.b, yi.off)};
-        l.grid[0] = (nrows + 31) / 32;
-        l.grid[1] = (uint32_t)(max_tok + 31) / 32;
+        l.grid[0] = (nrows + TR - 1) / TR;
+        l.grid[1] = ((uint32_t)max_tok + TC - 1) / TC;
         l.grid[2] = (uint32_t)ngroups;
         l.tg[0] = 128;
-        l.tg_mem = 2 * 32 * 32 * 4;
+        l.tg_mem = std::max(32 * (TR + TC), TR * TC) * 4;
         dev_->launch(l);
-        if (std::find(tile_types_said_.begin(), tile_types_said_.end(), tn) == tile_types_said_.end()) {
-            tile_types_said_.push_back(tn);
-            std::fprintf(stderr, "gpu: tiled prefill GEMM in use for %s weights\n", tn.c_str());
+        if (std::find(tile_types_said_.begin(), tile_types_said_.end(), l.fn) == tile_types_said_.end()) {
+            tile_types_said_.push_back(l.fn);
+            std::fprintf(stderr, "gpu: tiled prefill GEMM %s in use (%u x %u tiles)\n", l.fn.c_str(), TR, TC);
         }
         return;
     }
@@ -436,7 +471,15 @@ void GpuModel::gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt
     GrArgsH ga{(uint32_t)d, (uint32_t)n, (uint32_t)R, (uint32_t)((has_w && !c.hc_read_first) ? n : 0),
                (uint32_t)(c.hc_read_first ? R : 0), has_w ? 1u : 0u, c.hc_div ? inv : 1.0f,
                (write_gates ? c.gr_sum : c.out_sum) ? 1.0f : inv, c.rms_eps, g.add, (uint32_t)rows};
-    {
+    if (post_pend_ && post_nt_ != nt) gr_flush_post();
+    if (post_pend_) {
+        Launch l;
+        l.fn = "gr_post_norm";
+        l.args = {B(H), B(arena_, g.norm.off), B(XN), V(ga), B(WG), B(*post_pend_)};
+        l.grid[0] = (uint32_t)(n * T);
+        dev_->launch(l);
+        post_pend_ = nullptr;
+    } else {
         Launch l;
         l.fn = "gr_norm";
         l.args = {B(H), B(arena_, g.norm.off), B(XN), V(ga)};
@@ -470,6 +513,22 @@ void GpuModel::gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt
 }
 
 void GpuModel::gr_post_dev(const DBuf& out, int nt) {
+    if (post_pend_) gr_flush_post();
+    if (gopt_.fuse_gr && dev_->has_kernel("gr_post_norm")) {
+        post_pend_ = &out;
+        post_nt_ = nt;
+        return;
+    }
+    post_pend_ = &out;
+    post_nt_ = nt;
+    gr_flush_post();
+}
+
+void GpuModel::gr_flush_post() {
+    if (!post_pend_) return;
+    const DBuf& out = *post_pend_;
+    const int nt = post_nt_;
+    post_pend_ = nullptr;
     const int n = cfg_.hc_n, d = cfg_.n_embd;
     GrArgsH ga{(uint32_t)d, (uint32_t)n, 0, 0, 0, 0, 1.0f, 1.0f, 0.0f, 0.0f, 0};
     Launch l;
@@ -507,6 +566,7 @@ void GpuModel::engram_dev(int il, const int32_t* toks, int pos0, int nt) {
 // n-gram memory of a prompt chunk on the host, token by token in order (its history and
 // convolution ring advance per token); the streams of token t are row block t of PH_
 void GpuModel::host_engram_rows(int il, const int32_t* toks, int pos0, int nt) {
+    gr_flush_post();
     if (dev_eg_) { engram_dev(il, toks, pos0, nt); return; }
     flush();
     const size_t nd = (size_t)cfg_.hc_n * cfg_.n_embd;
@@ -520,6 +580,7 @@ void GpuModel::host_engram_rows(int il, const int32_t* toks, int pos0, int nt) {
 }
 
 void GpuModel::flush() {
+    gr_flush_post();
     dev_->flush();
     ++syncs;
     if (ecache_)
@@ -741,12 +802,14 @@ bool GpuModel::delta_seq(int il, int nt, uint32_t prow) {
     }
     {
         Launch l;
-        l.fn = "dn_scan";
+        const std::string reg = "dn_scan_reg_" + std::to_string(dk);
+        const bool use_reg = gopt_.dn_reg && (dk == 128 || dk == 64 || dk == 16) && dev_->has_kernel(reg);
+        l.fn = use_reg ? reg : "dn_scan";
         l.args = {B(PDX_), B(PBA_), B(arena_, w.a.off), B(arena_, w.dt.off), B(S_[il]), B(PO2_), V(da),
                   V(SeqArgsH{(uint32_t)nt, conv_dim, vd, 0})};
-        l.grid[0] = (uint32_t)(dv + 31) / 32;
+        l.grid[0] = use_reg ? (uint32_t)(dv + 7) / 8 : (uint32_t)(dv + 31) / 32;
         l.grid[1] = (uint32_t)nv;
-        l.tg_mem = (uint32_t)(4 * (32 + 2) * dk);
+        if (!use_reg) l.tg_mem = (uint32_t)(4 * (32 + 2) * dk);
         dev_->launch(l);
     }
     {
@@ -771,7 +834,8 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     const int nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v;
     const uint32_t G = (uint32_t)(nh / std::max(1, nkv));
     uint32_t sch = (uint32_t)seq_chunk_;
-    const bool flash = flash_ok();
+    const std::string mma = mma_kernel();
+    const bool flash = flash_ok() || !mma.empty();
     if (flash && gopt_.flash_chunk > 0) sch = (uint32_t)gopt_.flash_chunk;
     if (!gopt_.seq_kernels || !PPO_.host || (!flash && (G > 16 || 4 * G * (hd + sch) > 28 * 1024))) return false;
     const int rd = std::min(c.rope_dims, hd);
@@ -814,7 +878,20 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     for (int tb = 0; tb < nt; tb += bmax) {
         const int bn = std::min(bmax, nt - tb);
         const uint32_t T0 = (uint32_t)(pos0 + tb + 1), nchs = ((uint32_t)(pos0 + tb + bn) + sch - 1) / sch;
-        if (flash) {
+        if (!mma.empty()) {
+            Launch l;
+            l.fn = mma;
+            AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T0, sch, 1.0f / std::sqrt((float)hd), qstride};
+            const uint32_t nsg = mma[8] == '8' ? 8u : 4u;  // attn_mma<nsg>_<hd>
+            l.args = {B(PQ_, (uint64_t)tb * qrow * 4), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(PPO_), B(PPML_), V(aa),
+                      V(SeqArgsH{(uint32_t)bn, qrow, nchs, 0})};
+            l.grid[0] = (uint32_t)nkv;
+            l.grid[1] = nchs;
+            l.grid[2] = ((uint32_t)bn + nsg - 1) / nsg;
+            l.tg[0] = 32 * nsg;
+            l.tg_mem = (uint32_t)(16 * std::max(hd, hdv) + nsg * 320) * 4;
+            dev_->launch(l);
+        } else if (flash) {
             Launch l;
             l.fn = "attn_flash";
             AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T0, sch, 1.0f / std::sqrt((float)hd), qstride};
@@ -855,8 +932,11 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     static bool said = false;
     if (!said) {
         said = true;
-        std::fprintf(stderr, "gpu: %s attention kernels in use for prompt chunks (keys per %s %u)\n", flash ? "register-resident" : "chunk",
-                     flash ? "simdgroup" : "threadgroup", sch);
+        if (!mma.empty())
+            std::fprintf(stderr, "gpu: matrix-unit attention (%s) in use for prompt chunks (keys per threadgroup %u)\n", mma.c_str(), sch);
+        else
+            std::fprintf(stderr, "gpu: %s attention kernels in use for prompt chunks (keys per %s %u)\n", flash ? "register-resident" : "chunk",
+                         flash ? "simdgroup" : "threadgroup", sch);
     }
     return true;
 }
@@ -1073,6 +1153,7 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
         if (dev_eg_) engram_gather(pos, tok, EGE_.as<float>());  // device idle: host write is safe
         std::vector<float> Hh;
         auto host_engram = [&](int il) {
+            gr_flush_post();
             if (dev_eg_) { engram_dev(il, &tok, pos, 0); return; }
             flush();
             Hh.assign(Hd, Hd + (size_t)n * d);

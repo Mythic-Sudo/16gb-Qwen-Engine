@@ -14,12 +14,17 @@ struct GpuOptions {
     int gemv_sg = 4;          // simdgroups per GEMV threadgroup
     int prefill_chunk = 1024; // prompt tokens per layer-major prefill chunk (0: token by token)
     bool tile_gemm = true;    // tiled simdgroup-matrix GEMM for prompt chunks where the format has one
+    int tile_shape = 2;       // 0: 32x32 tiles; 1: 64 rows x 32 tokens; 2: 64x32 for small groups (experts), 64x64 when a group averages 48+ tokens
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
     bool dev_gr = true;       // gated-residual (hyper-connection) math on the device (false: on the CPU between device steps)
+    bool fast_q8 = true;      // Q8_0-specific GEMV (8 lanes per block, split-K over simdgroups for short wide matrices)
     bool fast_q6k = true;     // Q6_K-specific GEMV (16 lanes per block, 32-bit loads) where shapes allow
     int gemv1_rows = 4096;    // GEMVs with fewer output rows (all matrices together) use one row per simdgroup (0: off)
     bool flash_attn = true;   // register-resident attention kernel for decode and prompt chunks (false: round 9 kernels)
     int flash_chunk = 2048;   // keys per simdgroup in prompt-chunk attention with the flash kernel
+    bool fuse_gr = true;      // run each gated-residual post step inside the next sublayer's norm launch
+    bool dn_reg = true;       // prompt-chunk delta-net scan with the state in registers (false: threadgroup-memory dn_scan)
+    int mma_attn = 8;         // prompt-chunk attention on the matrix units, query tokens per threadgroup (4 or 8; 0: off)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
 };
 
@@ -79,6 +84,9 @@ private:
     // nt == 0: one decode token (H_, XN_, ...); nt > 0: the first nt rows of a prompt chunk (PH_, PXN_, ...)
     void gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt = 0);
     void gr_post_dev(const DBuf& out, int nt = 0);
+    void gr_flush_post();                 // launch a deferred gr_post (fuse_gr) on its own
+    const DBuf* post_pend_ = nullptr;     // deferred gr_post: sublayer output, token count
+    int post_nt_ = 0;
     void host_engram_rows(int il, const int32_t* toks, int pos0, int nt);
     bool chunk_ok() const;
     void gemv(const W& w, const DBuf& x, uint64_t xoff, const DBuf& y, uint64_t yoff);
@@ -107,6 +115,7 @@ private:
     void ffn_layer(int il);
     std::string gemv_name(uint32_t type, uint32_t ncols, uint64_t rows = 1u << 30) const;
     bool flash_ok() const;
+    std::string mma_kernel() const;  // matrix-unit prompt attention kernel name, empty when it can't run
 
     Device* dev_ = nullptr;
     GpuOptions gopt_;

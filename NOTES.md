@@ -55,6 +55,10 @@ library. Python is used for tooling and tests only.
 - Attention that streams keys once with a running maximum and sum (online softmax), keeping the
   output in registers: FlashAttention (Dao et al., 2022) and the online softmax of Milakov and
   Gimelshein (2018). The Metal kernel `attn_flash` is my own code.
+- Tiled attention on matrix-multiply units (scores and outputs as small matrix products per key
+  tile, online softmax between them): FlashAttention-2 (Dao, 2023). The `attn_mma` kernel is my own.
+- Split-K GEMV (several simdgroups share rows and sum partial dot products) and fusing a residual
+  update into the next norm: general GPU tuning practice. Own code.
 - One-row GEMV for small matrices and wider loads for Q6_K: general GPU tuning practice (memory
   coalescing); the kernels are my own.
 - Serve all query heads of a kv head from one K/V read in decode attention: grouped-query

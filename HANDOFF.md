@@ -1,27 +1,20 @@
 # HANDOFF
 
-State after round 11 (2026-12-15, iterations 0 to 74). From here a Claude Code session on the
-Mac mini takes over and measures directly, so the run-a-round-and-send-it-back loop ends. Round 10
-(`run_round10.sh`) is unmeasured; round 11 (`run_round11.sh`) adds the items below on top of it.
+State after round 12 (2026-12-15, iterations 0 to 81). Code lives in the private GitHub repo
+Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
+the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
-### What changed since round 10, and what is untested
+### What changed since round 11, and what is untested
 
-- 73: decode overlaps expert reads with GPU work. After the router sync, the cached experts and the
-  shared expert are encoded and handed to the GPU (`Device::commit`), then the host waits for the
-  missing experts and encodes them as a second launch. `moe_combine_perm` sums in router order, so
-  the sums are the same as before. Missing experts are now read before queued prefetch guesses.
-  `--no-overlap-io` turns it off. Tested: toy models on the CPU-thread shim (hit, partial and
-  all-miss layers all seen; same logits as without the cache). Untested: Metal, real speed, and
-  whether CPU writes into the cache buffer while a command buffer runs cause any stall on Metal.
-- 74: `run_round11.sh` is short by default (about 10 to 15 minutes, estimate); `FULL=1` adds make
-  check, the GPU kernel timing, the CPU perplexity, the token-by-token prompt, the 15k-token prompt,
-  decode at 15000 tokens of context and the variant search. `run_round10.sh` runs decode at 15000
-  only with `FULL=1`.
-- Still unmeasured on Metal from round 10: the new defaults (chat should read well), the Q6_K and
-  one-row GEMVs, register-resident attention, the IQ tiled GEMM decoders, commit-every 48.
-
-Suggested first commands on the Mac: `make -j8 && ./run_round11.sh <model-00001-of-00002.gguf>`, then
-read `summary.txt`. Lines ending "ids DIFFER" in the first tokens point at a bug in that change.
+- Prompt attention on the matrix units (`--mma-attn`), register-state delta-net scan (`--no-dn-reg`),
+  64-wide prompt GEMM tiles (`--tile-shape`), faster decode Q8_0 GEMV (`--no-fast-q8`), fused
+  gated-residual post step (`--no-fuse-gr`). All pass the CPU-thread shim tests on toy shapes.
+  Untested: Metal compile of the new kernels, real speed, threadgroup memory limits (attn_mma8
+  with head dim 256 uses 26 KB).
+- Open: expert reads during a 15k prompt. Each 1024-token chunk touches nearly all experts of
+  every layer (about 12 GB) while the cache holds 6.2 GB, so chunks re-read experts. `LONG=1`
+  compares 1024 and 4096-token chunks; a layer-major pass over the whole prompt is the next step
+  if reads dominate.
 
 ## Where things are
 

@@ -162,12 +162,23 @@ inline uint simd_min(uint v) {
     c->sg->bar.wait();
     return s;
 }
+inline float simd_shuffle_xor(float v, ushort m) {
+    auto* c = qe_shim::ctx;
+    c->sg->f[c->lane] = v;
+    c->sg->bar.wait();
+    const float r = c->sg->f[c->lane ^ m];
+    c->sg->bar.wait();
+    return r;
+}
 inline void threadgroup_barrier(mem_flags) { qe_shim::ctx->tg->wait(); }
+inline void simdgroup_barrier(mem_flags) { qe_shim::ctx->sg->bar.wait(); }
 #else
 inline float simd_sum(float v) { return v; }
 inline float simd_max(float v) { return v; }
 inline uint simd_min(uint v) { return v; }
+inline float simd_shuffle_xor(float v, ushort) { return v; }
 inline void threadgroup_barrier(mem_flags) {}
+inline void simdgroup_barrier(mem_flags) {}
 #endif
 // simdgroup matrices: every lane holds the whole 8x8 matrix and computes it alone (all lanes end
 // with the same values); in thread mode only lane 0 stores, so the shared destination sees one writer.

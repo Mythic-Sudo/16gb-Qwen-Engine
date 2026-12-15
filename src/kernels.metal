@@ -528,6 +528,62 @@ kernel void gemv_q6k_fast(device const uchar* w [[buffer(0)]], device const floa
 QE_GEMV_Q6K(2)
 QE_GEMV_Q6K(4)
 
+// ---------------------------------------------------------------- Q8_0 fast GEMV (decode path)
+// The generic gemv gives each lane a whole 34-byte block and reads it byte by byte. Here 8 lanes share
+// a block (4 blocks per simdgroup step): each lane loads 4 quant bytes as one 32-bit value and 4
+// consecutive x values, so a step reads 136 contiguous weight bytes per row. All simdgroups of the
+// threadgroup work on the same NR rows and split the blocks between them (split-K), then add their
+// sums through threadgroup memory: short wide matrices (gated-residual down projections, 264 x 8192)
+// get sgs times more simdgroups than rows. Threadgroup memory: sgs * NR floats.
+static inline int sb8(uint q, uint k) { return int(q << (24 - 8 * k)) >> 24; }
+template <int NR>
+kernel void gemv_q8_0_fast(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
+                           device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
+                           device const ulong* offs [[buffer(4)]],
+                           uint3 tg [[threadgroup_position_in_grid]], uint sg_id [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]],
+                           threadgroup float* part [[threadgroup(0)]]) {
+    const uint z = tg.z, row0 = tg.x * NR;
+    if (row0 >= a.nrows) return;  // uniform over the threadgroup
+    device const uchar* wz = w + offs[z];
+    device const float* xz = x + z * a.x_stride;
+    const uint nblk = a.ncols / 32, bs = lane / 8, l4 = (lane % 8) * 4;
+    float acc[NR];
+    for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
+    for (uint blk = sg_id * 4 + bs; blk < nblk; blk += sgs * 4) {
+        device const float* xb = xz + blk * 32 + l4;
+        const float x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
+        for (int r = 0; r < NR; ++r) {
+            if (row0 + r >= a.nrows) break;
+            device const uchar* b = wz + ulong(row0 + r) * a.row_bytes + ulong(blk) * 34;
+            const uint q = ld32h(b + 2 + l4);
+            acc[r] += rdh(b) * (float(sb8(q, 0)) * x0 + float(sb8(q, 1)) * x1 + float(sb8(q, 2)) * x2 + float(sb8(q, 3)) * x3);
+        }
+    }
+    for (int r = 0; r < NR; ++r) acc[r] = simd_sum(acc[r]);
+    if (sgs == 1) {
+        if (lane == 0)
+            for (int r = 0; r < NR; ++r)
+                if (row0 + r < a.nrows) y[z * a.y_stride + row0 + r] = acc[r];
+        return;
+    }
+    if (lane == 0)
+        for (int r = 0; r < NR; ++r) part[sg_id * NR + r] = acc[r];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0 && lane < uint(NR) && row0 + lane < a.nrows) {
+        float v = 0.0f;
+        for (uint s2 = 0; s2 < sgs; ++s2) v += part[s2 * NR + lane];
+        y[z * a.y_stride + row0 + lane] = v;
+    }
+}
+#define QE_GEMV_Q80(NR) \
+    template [[host_name("gemv_q8_0_fast_r" #NR)]] kernel void gemv_q8_0_fast<NR>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        uint3, uint, uint, uint, threadgroup float*);
+QE_GEMV_Q80(1)
+QE_GEMV_Q80(2)
+QE_GEMV_Q80(4)
+
 // ---------------------------------------------------------------- one row per simdgroup
 // gemv<T, 1>: for matrices with few rows and long rows (router logits, gated-residual down
 // projections, 256 x 2048 and 260 x 8192) four rows per simdgroup leave most of the GPU idle.
@@ -916,6 +972,30 @@ kernel void gr_norm(device const float* H [[buffer(0)]], device const float* w [
     for (uint i = lane; i < a.d; i += 32) y[i] = h[i] * sc * (wr[i] + a.add);
 }
 
+// gr_post of the previous sublayer fused with gr_norm of the next one: one simdgroup per (token, stream)
+// row adds wg * out to its H row, stores it, and writes the normed row, so H is read once instead of
+// twice and one launch per sublayer boundary goes away. Same rows and arguments as gr_norm, plus the
+// previous sublayer's write gates (n per token) and output (d per token).
+kernel void gr_post_norm(device float* H [[buffer(0)]], device const float* w [[buffer(1)]], device float* xn [[buffer(2)]],
+                         constant GrArgs& a [[buffer(3)]], device const float* wg [[buffer(4)]], device const float* t [[buffer(5)]],
+                         uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint tok = row / a.n, i = row - tok * a.n;
+    device float* h = H + ulong(row) * a.d;
+    device const float* wr = w + ulong(i) * a.d;
+    device const float* tr = t + ulong(tok) * a.d;
+    device float* y = xn + ulong(row) * a.d;
+    const float gi = wg[ulong(tok) * a.n + i];
+    float s = 0;
+    for (uint k = lane; k < a.d; k += 32) {
+        const float v = h[k] + gi * tr[k];
+        h[k] = v;
+        s += v * v;
+    }
+    s = simd_sum(s);
+    const float sc = rsqrt(s / float(a.d) + a.eps);
+    for (uint k = lane; k < a.d; k += 32) y[k] = h[k] * sc * (wr[k] + a.add);
+}
+
 // threads 0..R-1: r = silu(dinv * dw[roff + j]); threads R..R+n-1: write gates
 kernel void gr_gate(device const float* dw [[buffer(0)]], device float* r [[buffer(1)]], device float* wg [[buffer(2)]],
                     constant GrArgs& a [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
@@ -1132,6 +1212,72 @@ kernel void dn_scan(device const float* y [[buffer(0)]], device const float* ba 
         for (uint i = 0; i < a.dk; ++i) Sh[ulong(i) * a.dv + j] = Ss[i * 32 + lane];
 }
 
+// dn_scan with the state in registers: one simdgroup per (8 state columns, v head); lane = column
+// (lane / 4) x quarter (lane % 4), and each lane keeps DK / 4 rows of its column in registers for the
+// whole chunk. The two dot products per token (S^T k and S^T q) are summed over the 4 lanes of a
+// column with two shuffles, so there is no threadgroup memory and no barrier; q and k rows are read
+// straight from device memory (the same addresses across the 8 columns, served by the cache).
+// 4x the simdgroups of dn_scan and a quarter of the serial work per lane. Same arguments as dn_scan.
+template <uint DK>
+kernel void dn_scan_reg(device const float* y [[buffer(0)]], device const float* ba [[buffer(1)]],
+                        device const float* A [[buffer(2)]], device const float* dt [[buffer(3)]],
+                        device float* S [[buffer(4)]], device float* o [[buffer(5)]], constant DnArgs& a [[buffer(6)]],
+                        constant SeqArgs& s [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint R = DK / 4;
+    const uint h = tg.y, qd = lane % 4, j = tg.x * 8 + lane / 4;
+    const bool act = j < a.dv;
+    const uint jc = act ? j : 0;
+    const uint ratio = a.nv / a.nk;
+    const uint kh = a.vhead_interleave ? h / ratio : h % a.nk;
+    const float Ah = a.a_is_log ? -exp(A[h]) : A[h];
+    const float dth = dt[h];
+    device float* Sh = S + ulong(h) * DK * a.dv;
+    const uint i0 = qd * R;
+    float st[R];
+    for (uint r = 0; r < R; ++r) st[r] = Sh[ulong(i0 + r) * a.dv + jc];
+    for (uint t = 0; t < s.nt; ++t) {
+        device const float* yt = y + ulong(t) * s.x_stride;
+        device const float* bat = ba + ulong(t) * 2 * a.nv;
+        float braw, araw;
+        if (a.ba_grouped) {
+            const uint g = h / ratio, rr = h % ratio;
+            braw = bat[g * 2 * ratio + rr];
+            araw = bat[g * 2 * ratio + ratio + rr];
+        } else {
+            braw = bat[h];
+            araw = bat[a.nv + h];
+        }
+        const float xa = araw + dth;
+        const float sp = xa > 20.0f ? xa : log(1.0f + exp(xa));
+        const float eg = exp(Ah * sp), beta = 1.0f / (1.0f + exp(-braw));
+        device const float* qv = yt + ulong(kh) * DK + i0;
+        device const float* kv = yt + ulong(a.nk + kh) * DK + i0;
+        const float v = yt[2 * a.nk * DK + ulong(h) * a.dv + jc];
+        float p = 0.0f;
+        for (uint r = 0; r < R; ++r) p += st[r] * kv[r];
+        p += simd_shuffle_xor(p, 1);
+        p += simd_shuffle_xor(p, 2);
+        const float delta = beta * (v - eg * p);
+        float acc = 0.0f;
+        for (uint r = 0; r < R; ++r) {
+            st[r] = st[r] * eg + kv[r] * delta;
+            acc += st[r] * qv[r];
+        }
+        acc += simd_shuffle_xor(acc, 1);
+        acc += simd_shuffle_xor(acc, 2);
+        if (act && qd == 0) o[ulong(t) * s.y_stride + ulong(h) * a.dv + j] = acc;
+    }
+    if (act)
+        for (uint r = 0; r < R; ++r) Sh[ulong(i0 + r) * a.dv + j] = st[r];
+}
+#define QE_DN_SCAN_REG(DK) \
+    template [[host_name("dn_scan_reg_" #DK)]] kernel void dn_scan_reg<DK>(device const float*, device const float*, \
+        device const float*, device const float*, device float*, device float*, constant DnArgs&, constant SeqArgs&, uint2, uint);
+QE_DN_SCAN_REG(128)
+QE_DN_SCAN_REG(64)
+QE_DN_SCAN_REG(16)
+
 // rope for nt tokens: gid.y = token * nheads + head; token rows x_stride floats apart; cs rows
 // rd floats apart (per-token cos | sin).
 kernel void rope_seq(device float* x [[buffer(0)]], device const float* cs [[buffer(1)]],
@@ -1311,6 +1457,157 @@ kernel void attn_flash(device const float* q [[buffer(0)]], device const char* k
         if (lane == 0) { pmlt[hc * 2] = m[g]; pmlt[hc * 2 + 1] = l[g]; }
     }
 }
+
+// Prompt-chunk attention on the matrix units (pass 1, same output format as attn_flash mode 1).
+// Threadgroup = (kv head kh, key chunk c, NSG query tokens); simdgroup sg takes token tg.z * NSG + sg and
+// holds its G <= 8 query heads as the 8 rows of 8x8 matrices: Q (pre-scaled, zero rows past G) and the
+// running output O stay in registers. Per tile of 16 keys the threadgroup converts the 8-bit K rows to
+// floats (times the row scale) in threadgroup memory, each simdgroup computes S = Q K^T (8 x 16), the
+// online softmax runs on 8 lanes (one row each), O is rescaled with a diagonal matrix only when a row
+// maximum moved, then the same tile buffer takes the V rows and O += P V. K and V are read once per
+// threadgroup instead of once per token, and the dot products run as simdgroup matrix products.
+// HD, HDV: head dims (multiples of 8, at most 256), compile-time so the matrix arrays stay in registers.
+// Threadgroup memory: 16 * max(HD, HDV) + NSG * 320 floats; NSG * 32 threads.
+template <uint HD, uint HDV, uint NSG>
+kernel void attn_mma(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
+                     device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
+                     device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
+                     device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                     constant SeqArgs& s [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], threadgroup float* sm [[threadgroup(0)]]) {
+    constexpr uint KT = 16, MD = HD > HDV ? HD : HDV, NB = HD / 8, NBV = HDV / 8;
+    const uint kh = tg.x, c = tg.y, G = a.nh / a.nkv, nchs = s.y_stride;
+    const uint tokf = tg.z * NSG;
+    if (tokf >= s.nt || c >= nchs) return;  // uniform over the threadgroup
+    const uint t0 = c * a.chunk;
+    const uint tokl = min(s.nt, tokf + NSG) - 1;
+    const uint Tl = a.T + tokl;  // keys seen by the last token of the threadgroup
+    if (t0 >= Tl) return;        // uniform: no token here sees this chunk
+    const uint tend = min(Tl, t0 + a.chunk);
+    const uint tok = tokf + sg;
+    const uint tokc = min(tok, s.nt - 1);
+    const uint T = a.T + tokc;
+    const bool live = tok < s.nt && t0 < T;
+    threadgroup float* tile = sm;
+    threadgroup float* my = sm + KT * MD + sg * 320;  // S [8][16], P [8][16], D [8][8]
+    device const float* qt = q + ulong(tokc) * s.x_stride;
+    simdgroup_float8x8 Q[NB], O[NBV];
+    const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint b = 0; b < NB; ++b) {
+        for (uint e = lane; e < 64; e += 32) {
+            const uint r = e / 8, cc = e % 8;
+            my[e] = r < G ? qt[ulong(kh * G + r) * a.q_stride + b * 8 + cc] * a.scale : 0.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_load(Q[b], my, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint b = 0; b < NBV; ++b) O[b] = zero;
+    for (uint e = lane; e < 64; e += 32) my[256 + e] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    const uint tvis = min(T, tend);  // this token sees keys < tvis
+    for (uint kt0 = t0; kt0 < tend; kt0 += KT) {
+        for (uint e = tid; e < KT * HD; e += NSG * 32) {
+            const uint j = e / HD, d = e - j * HD, t = kt0 + j;
+            const ulong row = ulong(t) * a.nkv + kh;
+            tile[e] = t < tend ? float(kc[row * HD + d]) * ks[row] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 S0 = zero, S1 = zero;
+        for (uint b = 0; b < NB; ++b) {
+            simdgroup_float8x8 k0, k1;
+            simdgroup_load(k0, tile + b * 8, HD, ulong2(0, 0), true);
+            simdgroup_load(k1, tile + 8 * HD + b * 8, HD, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(S0, Q[b], k0, S0);
+            simdgroup_multiply_accumulate(S1, Q[b], k1, S1);
+        }
+        simdgroup_store(S0, my, 16);
+        simdgroup_store(S1, my + 8, 16);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float alpha = 1.0f;
+        if (lane < 8) {
+            const uint r = lane;
+            float mx = -INFINITY;
+            for (uint j = 0; j < KT; ++j)
+                if (live && kt0 + j < tvis) mx = max(mx, my[r * 16 + j]);
+            const float mn = max(m, mx);
+            float sum = 0.0f;
+            if (mn == -INFINITY) {
+                for (uint j = 0; j < KT; ++j) my[128 + r * 16 + j] = 0.0f;
+            } else {
+                alpha = exp(m - mn);
+                for (uint j = 0; j < KT; ++j) {
+                    const float p = live && kt0 + j < tvis ? exp(my[r * 16 + j] - mn) : 0.0f;
+                    my[128 + r * 16 + j] = p;
+                    sum += p;
+                }
+                m = mn;
+            }
+            l = l * alpha + sum;
+            my[256 + r * 9] = alpha;
+        }
+        const bool resc = simd_min(alpha != 1.0f ? 0u : 1u) == 0u;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 P0, P1;
+        simdgroup_load(P0, my + 128, 16);
+        simdgroup_load(P1, my + 136, 16);
+        if (resc) {
+            simdgroup_float8x8 D;
+            simdgroup_load(D, my + 256, 8);
+            for (uint b = 0; b < NBV; ++b) simdgroup_multiply_accumulate(O[b], D, O[b], zero);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // everyone is done with the K tile
+        for (uint e = tid; e < KT * HDV; e += NSG * 32) {
+            const uint j = e / HDV, d = e - j * HDV, t = kt0 + j;
+            const ulong row = ulong(t) * a.nkv + kh;
+            tile[e] = t < tend ? float(vc[row * HDV + d]) * vs[row] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = 0; b < NBV; ++b) {
+            simdgroup_float8x8 v0, v1;
+            simdgroup_load(v0, tile + b * 8, HDV);
+            simdgroup_load(v1, tile + 8 * HDV + b * 8, HDV);
+            simdgroup_multiply_accumulate(O[b], P0, v0, O[b]);
+            simdgroup_multiply_accumulate(O[b], P1, v1, O[b]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // before the next K tile overwrites V
+    }
+    if (!live) return;
+    device float* pot = po + ulong(tok) * a.nh * nchs * HDV;
+    device float* pmlt = pml + ulong(tok) * a.nh * nchs * 2;
+    if (G == 8) {
+        for (uint b = 0; b < NBV; ++b) simdgroup_store(O[b], pot + (ulong(kh) * 8 * nchs + c) * HDV + b * 8, ulong(nchs) * HDV);
+    } else {
+        for (uint b = 0; b < NBV; ++b) {
+            simdgroup_store(O[b], my, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = lane; e < 64; e += 32) {
+                const uint r = e / 8, cc = e % 8;
+                if (r < G) pot[(ulong(kh * G + r) * nchs + c) * HDV + b * 8 + cc] = my[e];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (lane < G) {
+        const ulong hc = ulong(kh * G + lane) * nchs + c;
+        pmlt[hc * 2] = m;
+        pmlt[hc * 2 + 1] = l;
+    }
+}
+
+#define QE_ATTN_MMA(HD, HDV, NSG, name) \
+    template [[host_name(name)]] kernel void attn_mma<HD, HDV, NSG>( \
+        device const float*, device const char*, device const float*, device const char*, device const float*, \
+        device float*, device float*, constant AttnArgs&, constant SeqArgs&, uint3, uint, uint, uint, threadgroup float*);
+QE_ATTN_MMA(256, 256, 4, "attn_mma4_256")
+QE_ATTN_MMA(256, 256, 8, "attn_mma8_256")
+QE_ATTN_MMA(128, 128, 4, "attn_mma4_128")
+QE_ATTN_MMA(128, 128, 8, "attn_mma8_128")
+QE_ATTN_MMA(64, 64, 4, "attn_mma4_64")
+QE_ATTN_MMA(64, 64, 8, "attn_mma8_64")
+QE_ATTN_MMA(16, 16, 4, "attn_mma4_16")
+QE_ATTN_MMA(16, 16, 8, "attn_mma8_16")
 
 // Pass 2 for nt tokens: grid (hdv, nh, nt) threads. Token t has ceil((T0 + t) / chunk) chunks.
 // Gate: a.gate_stride floats per head, gate_tok_stride per token; output rows out_tok_stride apart.
@@ -1504,65 +1801,79 @@ struct DQ_IQ1_M { static constant constexpr int BYTES = 56; static constant cons
         const float delta = (hi & 8u) ? -0.125f : 0.125f;
         for (int j = 0; j < 8; ++j) w[j] = dl * (gs(g, j) + delta); } };
 
-template <typename T>
+// Tiled GEMM for prompt chunks: one TR x TC output tile (weight rows x tokens) per threadgroup of
+// 128 threads. Per 32-column step the threadgroup dequantizes TR weight rows (8 values per thread and
+// job) and copies TC token rows into threadgroup memory, then the 4 simdgroups (2 x 2) each multiply
+// a (TR/2) x (TC/2) block with 8x8 matrix products. The finished tile is staged transposed
+// ([token][row]) so the stores of a token row are contiguous. Bigger tiles reuse each dequantized
+// weight value for more tokens and each token value for more rows.
+// Threadgroup memory: max(32 (TR + TC), TR TC) floats.
+template <typename T, uint TR, uint TC>
 kernel void gemm_tile(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
                       device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
                       device const ulong* offs [[buffer(4)]], device const uint2* grp [[buffer(5)]],
                       device const uint* xi [[buffer(6)]], device const uint* yi [[buffer(7)]],
                       uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                       uint sg_id [[simdgroup_index_in_threadgroup]], threadgroup float* sm [[threadgroup(0)]]) {
-    const uint g = tg.z, row0 = tg.x * 32, tok0 = tg.y * 32;
+    constexpr uint MR = TR / 16, MC = TC / 16;  // 8x8 blocks per simdgroup along rows / tokens
+    const uint g = tg.z, row0 = tg.x * TR, tok0 = tg.y * TC;
     const uint2 gr = grp[g];
     if (tok0 >= gr.y || row0 >= a.nrows) return;  // uniform over the threadgroup
-    const uint ntok = min(32u, gr.y - tok0), nrow = min(32u, a.nrows - row0);
-    threadgroup float* Ws = sm;         // [row][k]
-    threadgroup float* Xs = sm + 1024;  // [token][k]
+    const uint ntok = min(TC, gr.y - tok0), nrow = min(TR, a.nrows - row0);
+    threadgroup float* Ws = sm;            // [row][k], TR x 32
+    threadgroup float* Xs = sm + TR * 32;  // [token][k], TC x 32
     device const uchar* wz = w + offs[g];
     const uint nsub = a.ncols / 32;
-    const uint r = tid / 4, part = tid % 4;
-    device const uchar* wrow = wz + ulong(row0 + min(r, nrow - 1)) * a.row_bytes;
-    device const float* xrow = x + ulong(xi[gr.x + tok0 + min(r, ntok - 1)]) * a.x_stride;
-    const uint sr = (sg_id / 2) * 16, st = (sg_id % 2) * 16;
-    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), c01 = c00, c10 = c00, c11 = c00;
+    const uint r = tid / 4, part = tid % 4;  // job row (plus 32 per extra job) and its 8-value part
+    device const uchar* wrow[TR / 32];
+    device const float* xrow[TC / 32];
+    for (uint i = 0; i < TR / 32; ++i) wrow[i] = wz + ulong(row0 + min(r + 32 * i, nrow - 1)) * a.row_bytes;
+    for (uint i = 0; i < TC / 32; ++i) xrow[i] = x + ulong(xi[gr.x + tok0 + min(r + 32 * i, ntok - 1)]) * a.x_stride;
+    const uint sr = (sg_id / 2) * (TR / 2), st = (sg_id % 2) * (TC / 2);
+    simdgroup_float8x8 acc[MR][MC];
+    for (uint i = 0; i < MR; ++i)
+        for (uint j = 0; j < MC; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint sb = 0; sb < nsub; ++sb) {
-        float v[8];
         const uint blk = sb / T::SUBS, ib = sb - blk * T::SUBS;
-        T::deq8(wrow + ulong(blk) * T::BYTES, int(ib), int(part), v);
-        for (int j = 0; j < 8; ++j) Ws[r * 32 + part * 8 + j] = r < nrow ? v[j] : 0.0f;
-        device const float* xp = xrow + sb * 32 + part * 8;
-        for (int j = 0; j < 8; ++j) Xs[r * 32 + part * 8 + j] = r < ntok ? xp[j] : 0.0f;
+        for (uint i = 0; i < TR / 32; ++i) {
+            float v[8];
+            T::deq8(wrow[i] + ulong(blk) * T::BYTES, int(ib), int(part), v);
+            const uint rr = r + 32 * i;
+            for (int j = 0; j < 8; ++j) Ws[rr * 32 + part * 8 + j] = rr < nrow ? v[j] : 0.0f;
+        }
+        for (uint i = 0; i < TC / 32; ++i) {
+            device const float* xp = xrow[i] + sb * 32 + part * 8;
+            const uint tt = r + 32 * i;
+            for (int j = 0; j < 8; ++j) Xs[tt * 32 + part * 8 + j] = tt < ntok ? xp[j] : 0.0f;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < 32; kk += 8) {
-            simdgroup_float8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, Ws + (sr + 0) * 32 + kk, 32);
-            simdgroup_load(a1, Ws + (sr + 8) * 32 + kk, 32);
-            simdgroup_load(b0, Xs + (st + 0) * 32 + kk, 32, ulong2(0, 0), true);
-            simdgroup_load(b1, Xs + (st + 8) * 32 + kk, 32, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(c00, a0, b0, c00);
-            simdgroup_multiply_accumulate(c01, a0, b1, c01);
-            simdgroup_multiply_accumulate(c10, a1, b0, c10);
-            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+            simdgroup_float8x8 am[MR], bm[MC];
+            for (uint i = 0; i < MR; ++i) simdgroup_load(am[i], Ws + (sr + 8 * i) * 32 + kk, 32);
+            for (uint j = 0; j < MC; ++j) simdgroup_load(bm[j], Xs + (st + 8 * j) * 32 + kk, 32, ulong2(0, 0), true);
+            for (uint i = 0; i < MR; ++i)
+                for (uint j = 0; j < MC; ++j) simdgroup_multiply_accumulate(acc[i][j], am[i], bm[j], acc[i][j]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // stage C [row][token] in Ws, then each thread writes 8 rows of one token
-    simdgroup_store(c00, Ws + (sr + 0) * 32 + st + 0, 32);
-    simdgroup_store(c01, Ws + (sr + 0) * 32 + st + 8, 32);
-    simdgroup_store(c10, Ws + (sr + 8) * 32 + st + 0, 32);
-    simdgroup_store(c11, Ws + (sr + 8) * 32 + st + 8, 32);
+    // stage C transposed as [token][row] (TR floats per token), then store token rows
+    for (uint i = 0; i < MR; ++i)
+        for (uint j = 0; j < MC; ++j) simdgroup_store(acc[i][j], sm + (st + 8 * j) * TR + sr + 8 * i, TR, ulong2(0, 0), true);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint t = tid / 4;
-    if (t < ntok) {
-        device float* yr = y + ulong(yi[gr.x + tok0 + t]) * a.y_stride + row0;
-        for (uint j = 0; j < 8; ++j) {
-            const uint rr = part * 8 + j;
-            if (rr < nrow) yr[rr] = Ws[rr * 32 + t];
-        }
+    for (uint e = tid; e < TR * TC; e += 128) {
+        const uint t = e / TR, rr = e - t * TR;
+        if (t < ntok && rr < nrow) y[ulong(yi[gr.x + tok0 + t]) * a.y_stride + row0 + rr] = sm[e];
     }
 }
 
 #define QE_GEMM_TILE(T, name) \
-    template [[host_name("gemmt_" name)]] kernel void gemm_tile<T>( \
+    template [[host_name("gemmt_" name)]] kernel void gemm_tile<T, 32, 32>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        device const uint2*, device const uint*, device const uint*, uint3, uint, uint, threadgroup float*); \
+    template [[host_name("gemmt64_" name)]] kernel void gemm_tile<T, 64, 32>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        device const uint2*, device const uint*, device const uint*, uint3, uint, uint, threadgroup float*); \
+    template [[host_name("gemmtw_" name)]] kernel void gemm_tile<T, 64, 64>( \
         device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
         device const uint2*, device const uint*, device const uint*, uint3, uint, uint, threadgroup float*);
 
