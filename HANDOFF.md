@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 34 (2026-12-15, iterations 0 to 114). Code lives in the private GitHub repo
+State after round 35 (2026-12-15, iterations 0 to 115). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
@@ -13,6 +13,9 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 35: --attm 2 (attm2_256 in kernels_mpp_attn.metal under QE_ATTM2, own library
+  MetalCtx::load_att2): prompt attention with 64 keys per step and the softmax on all threads.
+  Default stays attm_256 until the gate passes. Unmeasured.
 - Round 34: --eg-readers 32 (CpuModel::engram_prefetch_start/take/end, engram_row_ids; prompt
   n-gram rows read ahead), --dec-kernel 10 (attn_decv), gate noise floor, 6.5 vs 7.5 GB cache.
   Unmeasured.

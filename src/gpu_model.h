@@ -33,6 +33,7 @@ struct GpuOptions {
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
     int dec_splits = 256;     // long-context decode attention (attn_dec): about this many key chunks per kv head, 0 = off
     bool few_gemm = true;     // gemmn_* for groups of 2+ tokens below the tile sizes (verify passes); false: gemm_grp
+    int attm = 1;             // round 35: prompt attention kernel, 1 = attm_256 (32 keys per step), 2 = attm2_256 (64)
     int eg_readers = 32;      // round 34: prompt n-gram rows read ahead on this many threads (0 = off)
     int eg_parallel = 1;      // round 33: prompt n-gram gate and conv on all host threads (0 = token by token)
     int dec_kernel = 1;       // 1: attn_dec, float sums (round 19). 7: tensor-op attd16s8, half inputs (round 26 Mac: 20.2 t/s at 64k vs 16.8), default again only after the round 32 quality gate; 2: staged keys (round 22), 3 / 4: heads split over simdgroups (round 24)

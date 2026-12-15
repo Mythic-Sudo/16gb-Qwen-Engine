@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 35 run (supersedes rounds 2 to 34)
+
+    git pull && ./run_round35.sh /path/to/model-00001-of-00002.gguf
+
+Prompt attention kernel attm2 (`--attm 2`, 64 keys per step) in qe-gpu test and the quality gate,
+and an agent turn at 64k depth (`prefill_deep`: 2000 real tokens on 58000 tokens of cache, timed
+and profiled). About 20 to 24 minutes, an estimate.
+
 ## Round 34 run (supersedes rounds 2 to 33)
 
     git pull && ./run_round34.sh /path/to/model-00001-of-00002.gguf

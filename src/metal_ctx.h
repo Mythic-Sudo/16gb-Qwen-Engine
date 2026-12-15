@@ -30,6 +30,11 @@ struct MetalCtx {
     bool att_tried = false;
     std::string att_err;
     bool load_att();
+    // round 35: "attm2_" kernels, the same source compiled again with QE_ATTM2 defined
+    id<MTLLibrary> lib_att2 = nil;
+    bool att2_tried = false;
+    std::string att2_err;
+    bool load_att2();
     // optional decode attention libraries: kernels.metal plus kernels_mpp_dec.metal, one per "attd"
     // kernel (each compiled with its own QE_ATTD_VARIANT), so a variant that fails leaves the rest
     std::map<std::string, id<MTLLibrary>> lib_dec;

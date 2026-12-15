@@ -1153,6 +1153,8 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     // tensor-op kernel (--tensor-attn): 8 query tokens per threadgroup of 8 simdgroups
     const bool tatt = gopt_.tensor_attn && qh_tokens_ > 0 && PQH_.host && dev_->has_kernel("attm_256") &&
                       dev_->has_kernel("attm_qh") && dev_->max_threads("attm_256") >= 256u;
+    // round 35: --attm 2 picks attm2_256 (64 keys per step, softmax on all threads), same partials
+    const bool tatt2 = tatt && gopt_.attm == 2 && dev_->has_kernel("attm2_256") && dev_->max_threads("attm2_256") >= 256u;
     const uint32_t tok_per_tg = tatt ? 8u : !mma.empty() ? (mma[8] == '8' ? 8u : 4u) : 4u;
     if ((tatt || !mma.empty()) && gopt_.attn_tgs > 0) {
         // fewer, longer key chunks while the grid keeps at least attn_tgs threadgroups: each chunk
@@ -1185,7 +1187,7 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
                 dev_->launch(l);
             }
             Launch l;
-            l.fn = "attm_256";
+            l.fn = tatt2 ? "attm2_256" : "attm_256";
             l.args = {B(PQH_), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(PPO_), B(PPML_), V(aa),
                       V(SeqArgsH{(uint32_t)bn, qrow, nchs, 0})};
             l.grid[0] = (uint32_t)nkv;
@@ -1249,7 +1251,7 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     if (!said) {
         said = true;
         if (tatt)
-            std::fprintf(stderr, "gpu: tensor-op attention (attm_256) in use for prompt chunks (keys per threadgroup %u)\n", sch);
+            std::fprintf(stderr, "gpu: tensor-op attention (%s) in use for prompt chunks (keys per threadgroup %u)\n", tatt2 ? "attm2_256" : "attm_256", sch);
         else if (!mma.empty())
             std::fprintf(stderr, "gpu: matrix-unit attention (%s) in use for prompt chunks (keys per threadgroup %u)\n", mma.c_str(), sch);
         else

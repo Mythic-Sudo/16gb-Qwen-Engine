@@ -637,6 +637,22 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 115 (round 35, unmeasured on Metal)
+
+- Reading of rounds 31 to 33 (estimate): shallow prompts cost about 1.55 ms of device time per
+  token (2.5k prompt, 4.92 s busy); the 60k prompt costs 3.1 ms per token (186 s busy), and the
+  +2000 agent turn at 60k depth about 5.1 ms per token (10.2 s busy). So prompt attention is about
+  half of the 60k prompt and two thirds of the +2000 turn, running near 2.8 TFLOP/s against
+  about 7 for the GEMMs.
+- attm_256 reads its 64 x 256 query rows again for every 32-key tile and runs its softmax on 64 of
+  256 threads, with 18 barriers per 32 keys.
+- 115a: --attm 2 (attm2_256): 64 keys per tile (query reads and barriers per key halved), the
+  softmax on all 256 threads (4 per row, simdgroup shuffles), scores stored over the query and key
+  slices so threadgroup memory stays at 25 KB. Own library, so a compile failure leaves attm_256.
+  Not testable here (tensor operations); qe-gpu test checks it against the double reference.
+- prefill_deep: 2000 real prompt tokens on top of 58000 tokens of random cache, timed and with
+  --profile-prefill, to split the agent turn's time by kernel.
+
 ## Iteration 114 (round 34, unmeasured on Metal)
 
 - Round 32 and 33 on the Mac (coordinator's relay): 64k decode kernel 1 16.5 t/s, attn_dec_256 20.1
