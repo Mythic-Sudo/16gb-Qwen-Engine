@@ -39,7 +39,7 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3 | --ids-file f] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--no-prefill-demote] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 2|1] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1|2|3|4] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
@@ -462,7 +462,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.super_chunk = std::atoi(arg_after(argc, argv, "--super-chunk", "8192").c_str());
         go.mma_decode = !has_flag(argc, argv, "--no-mma-decode");
         go.dec_splits = std::atoi(arg_after(argc, argv, "--dec-splits", "256").c_str());
-        go.dec_kernel = std::atoi(arg_after(argc, argv, "--dec-kernel", "2").c_str());
+        go.dec_kernel = std::atoi(arg_after(argc, argv, "--dec-kernel", "1").c_str());
         go.few_gemm = !has_flag(argc, argv, "--no-few-gemm");
         go.wide_norm = !has_flag(argc, argv, "--no-wide-norm");
         go.moe_span = std::atoi(arg_after(argc, argv, "--moe-span", "4096").c_str());
@@ -473,7 +473,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.tile_gemm = !has_flag(argc, argv, "--no-tile-gemm");
         go.tensor_gemm = !has_flag(argc, argv, "--no-tensor-gemm");
         go.tensor_gemm_min = std::atoi(arg_after(argc, argv, "--tensor-gemm-min", "32").c_str());
-        go.tensor_attn = has_flag(argc, argv, "--tensor-attn");
+        go.tensor_attn = !has_flag(argc, argv, "--no-tensor-attn");
         go.attn_tgs = std::atoi(arg_after(argc, argv, "--attn-tgs", "256").c_str());
         auto* g = new GpuModel();
         model.reset(g);

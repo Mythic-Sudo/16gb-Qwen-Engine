@@ -759,8 +759,12 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     uint32_t T = (uint32_t)pos + 1, chunk = (uint32_t)gopt_.attn_chunk, nch = (T + chunk - 1) / chunk;
     QE_CHECK((int)nch <= max_chunks_, "position past the context");
     const int G = nh / std::max(1, nkv);
-    std::string dk = (gopt_.dec_kernel == 2 ? "attn_dec2_" : "attn_dec_") + std::to_string(hd);
-    if (gopt_.dec_kernel == 2 && !dev_->has_kernel(dk)) dk = "attn_dec_" + std::to_string(hd);
+    // 1: attn_dec (all 8 heads per simdgroup), 2: staged keys (round 22, slower on the Mac),
+    // 3 / 4: heads split over simdgroups, 2 or 4 heads each (round 24)
+    const int dkn = gopt_.dec_kernel;
+    std::string dk = (dkn == 2 ? "attn_dec2_" : dkn == 3 ? "attn_dec3_" : dkn == 4 ? "attn_dec4_" : "attn_dec_") + std::to_string(hd);
+    if (!dev_->has_kernel(dk)) dk = "attn_dec_" + std::to_string(hd);
+    const uint32_t cpt = dk.compare(0, 9, "attn_dec3") == 0 ? 1u : dk.compare(0, 9, "attn_dec4") == 0 ? 2u : 4u;  // chunks per threadgroup
     if (gopt_.dec_splits > 0 && nh % std::max(1, nkv) == 0 && G <= 8 && hd == hdv && hd % 128 == 0 && dev_->has_kernel(dk)) {
         // round 19: every lane scores its own key, chunks sized so a long context makes about
         // dec_splits chunks per kv head (round 13 Mac: 64-key chunks took decode to 5.6 t/s at 64k)
@@ -773,7 +777,7 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
         AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T, chunk, 1.0f / std::sqrt((float)hd), qstride};
         l.args = {B(*q.b, q.off), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(po_), B(pml_), V(aa), V(SeqArgsH{1, 0, nch, 0})};
         l.grid[0] = (uint32_t)nkv;
-        l.grid[1] = (nch + 3) / 4;
+        l.grid[1] = (nch + cpt - 1) / cpt;
         l.tg[0] = 128;
         l.tg_mem = (uint32_t)(8 * hd * 4 + (dk.compare(0, 9, "attn_dec2") == 0 ? 4 * 32 * 33 * 4 : 0));
         dev_->launch(l);

@@ -616,6 +616,27 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - 102: --prefetch-k N (next-layer guesses per MoE layer, default 8) and --prefetch-queue N (guesses
   waiting to be read, default 2). Round 17's guesses: top-8 recall 0.61, top-12 0.72.
 
+## Rounds 19 and 22 measured on the Mac
+
+- Round 19: 64k decode 12.5 t/s (split kernel; 79.8 ms: busy 44.9, expert reads 27.7), 1024 chunks
+  12.8, round 16 kernels 9.1, flash 5.6. After a real 60k prompt: decode 11.7 t/s, prompt 125 t/s.
+  Short decode 22.2 t/s. Peak 7.98 GB.
+- Round 22: 64k decode 12.7 t/s with the round 19 kernel; staged keys (attn_dec2) 12.2, so slower:
+  kernel test at 64k keys 20.8 ms over 10 layers for attn_dec, 24.1 for attn_dec2. File cache for
+  expert reads, 12 guesses and 6 waiting guesses: no gain. 8 GB expert cache: slower (9.8 t/s at
+  64k). Real 60k prompt: 136 t/s, 252 t/s with --tensor-attn, same ppl 2.74 and same ids. After
+  it, decode 9.8 t/s (expert reads 45 ms). Short decode 22.5 t/s. Peak 7.56 GB.
+
+## Iteration 104 (round 24, unmeasured on Metal)
+
+- Defaults from round 22: tensor-op prompt attention on (--no-tensor-attn = off), decode kernel 1.
+- 104: attn_dech (--dec-kernel 3: 2 heads per simdgroup, 4: 4 heads). attn_dec moves 64k keys at
+  about 32 GB/s: each lane holds 64 output values plus 8 scores, so few simdgroups fit on a core and
+  the scattered key reads stall. Splitting the 8 query heads over 4 (or 2) simdgroups cuts that to
+  16 (or 32) values; the simdgroups sharing a chunk read the same rows, served by the GPU cache after
+  the first. Per head the sums run as in attn_dec: the shim gives equal partials, max and sum, bit
+  for bit, at chunks 32, 96 and 320.
+
 ## Iteration 103 (round 23, unmeasured on Metal)
 
 - 103: gemmn_* (gemm_few), a weight pass for groups of 2 to 7 tokens. gemm_grp decoded each weight

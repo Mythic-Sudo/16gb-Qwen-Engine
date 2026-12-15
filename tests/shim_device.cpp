@@ -131,6 +131,18 @@ static std::map<std::string, Fn>& table() {
     ADEC(256, "attn_dec_256", attn_dec) ADEC(128, "attn_dec_128", attn_dec)
     ADEC(256, "attn_dec2_256", attn_dec2) ADEC(128, "attn_dec2_128", attn_dec2)
 #undef ADEC
+#define ADECH(HD, name, HPS)                                                                                           \
+    t[name] = [](const Launch& l) {                                                                                    \
+        const uint ng = l.grid[0] * l.grid[1] * l.grid[2];                                                             \
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));                                                        \
+        run(l, [&](uint3 g, uint tid, uint lane, uint sg, uint3) {                                                     \
+            float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];                \
+            attn_dech<HD, HD, HPS>(P<float>(l, 0), P<char>(l, 1), P<float>(l, 2), P<char>(l, 3), P<float>(l, 4),           \
+                                   P<float>(l, 5), P<float>(l, 6), *P<AttnArgs>(l, 7), *P<SeqArgs>(l, 8), g, tid, sg, lane, tgm); \
+        });                                                                                                            \
+    };
+    ADECH(256, "attn_dec3_256", 2) ADECH(128, "attn_dec3_128", 2) ADECH(256, "attn_dec4_256", 4) ADECH(128, "attn_dec4_128", 4)
+#undef ADECH
 #define GEMM(T, name)                                                                                              \
     t["gemm_" name] = [](const Launch& l) {                                                                        \
         const uint sgs = l.tg[0] / 32;                                                                             \

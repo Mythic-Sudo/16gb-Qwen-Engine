@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 23 (2026-12-15, iterations 0 to 103). Code lives in the private GitHub repo
+State after round 24 (2026-12-15, iterations 0 to 104). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
@@ -8,6 +8,8 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
 
 - Targets are now at 64k context (user, 2026-12-15): decode over 30 t/s, prompt over 600 t/s.
 - Bar from the user: MoEShift decodes about 20 t/s at 64k on the same Mac.
+- Round 24: tensor-op prompt attention and decode kernel 1 default (round 22 Mac); head-split
+  64k decode attention (--dec-kernel 3 or 4, same ids); 7 GB expert cache tried. Unmeasured.
 - Round 23: gemmn_* few-token weight pass for verify passes (default, --no-few-gemm = old);
   speculative decoding timed at 64k after the real prompt. Unmeasured.
 - Round 22: attn_dec2 (64k decode attention with staged keys, default, --dec-kernel 1 = old),

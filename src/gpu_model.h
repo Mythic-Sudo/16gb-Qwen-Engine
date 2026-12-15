@@ -16,7 +16,7 @@ struct GpuOptions {
     bool tile_gemm = true;    // tiled simdgroup-matrix GEMM for prompt chunks where the format has one
     bool tensor_gemm = true;  // prompt GEMMs on Metal 4 tensor operations (kernels_mpp.metal) where they compile
     int tensor_gemm_min = 32; // ... for groups that average at least this many tokens
-    bool tensor_attn = false; // prompt attention on Metal 4 tensor operations (kernels_mpp_attn.metal)
+    bool tensor_attn = true;  // prompt attention on Metal 4 tensor operations (kernels_mpp_attn.metal; round 22 Mac: 252 vs 136 t/s at 60k, same ppl)
     int attn_tgs = 256;       // prompt attention: use longer key chunks while at least this many threadgroups stay (0 = fixed chunks)
     int tile_shape = 0;       // 0: 32x32 tiles (default: round 13 Mac, 222 t/s at 3.2k vs 72 for 2; round 12: 161 for 1); 1: 64 rows x 32 tokens; 2: 64x64 when a group averages 48+ tokens
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
@@ -33,7 +33,7 @@ struct GpuOptions {
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
     int dec_splits = 256;     // long-context decode attention (attn_dec): about this many key chunks per kv head, 0 = off
     bool few_gemm = true;     // gemmn_* for groups of 2+ tokens below the tile sizes (verify passes); false: gemm_grp
-    int dec_kernel = 2;       // 2: attn_dec2 (keys staged in threadgroup memory, same sums), 1: attn_dec (round 19)
+    int dec_kernel = 1;       // 1: attn_dec (round 19), 2: staged keys (round 22), 3 / 4: heads split over simdgroups (round 24); same sums
     bool mma_decode = true;   // decode attention on the matrix-unit kernel (attn_mma4), 64 keys per threadgroup
     int moe_span = 4096;      // in layer-major spans: run each layer's MoE over this many prompt tokens at once
                               // (more tokens per expert in one GEMM; 0 or <= the chunk: per chunk)

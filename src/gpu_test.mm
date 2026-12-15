@@ -301,9 +301,10 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
             }
         }
         // long-context decode kernels as the engine runs them: about 256 chunks per kv head (round 19
-        // attn_dec, round 22 attn_dec2 with staged keys)
-        {
-            const uint32_t want = (T + 255) / 256, chunk = std::max(32u, (want + 31) / 32 * 32), nch = (T + chunk - 1) / chunk;
+        // attn_dec, round 22 attn_dec2 with staged keys, round 24 attn_dec3/4 with heads split), and
+        // the head-split kernels again with about 1024 chunks per kv head
+        for (uint32_t splits : {256u, 1024u}) {
+            const uint32_t want = (T + splits - 1) / splits, chunk = std::max(32u, (want + 31) / 32 * 32), nch = (T + chunk - 1) / chunk;
             id<MTLBuffer> po = m.buffer(4ull * nh * nch * hdv), pml = m.buffer(8ull * nh * nch);
             AttnArgsH aa{nh, nkv, hd, hdv, T, chunk, scale, 2 * hd};
             SeqArgsH sa{1, 0, nch, 0};
@@ -320,13 +321,15 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
                 [e setBuffer:q offset:4 * hd atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
                 [e setBytes:&ca length:sizeof ca atIndex:4];
             };
-            for (const char* kn : {"attn_dec_256", "attn_dec2_256"}) {
+            for (const char* kn : {"attn_dec_256", "attn_dec2_256", "attn_dec3_256", "attn_dec4_256"}) {
+                if (splits != 256 && kn[8] == '2') continue;
                 id<MTLComputePipelineState> pp = m.pipe(kn);
                 const bool staged = kn[8] == '2';
+                const uint32_t cpt = kn[8] == '3' ? 1 : kn[8] == '4' ? 2 : 4;
                 const uint32_t tgm = 8 * hd * 4 + (staged ? 4 * 32 * 33 * 4 : 0);
                 if (pp == nil || pp.maxTotalThreadsPerThreadgroup < 128) { std::printf("skip %s\n", kn); continue; }
                 std::memset(out.contents, 0, out.length);
-                const MTLSize grid = MTLSizeMake(nkv, (nch + 3) / 4, 1), tgs = MTLSizeMake(128, 1, 1);
+                const MTLSize grid = MTLSizeMake(nkv, (nch + cpt - 1) / cpt, 1), tgs = MTLSizeMake(128, 1, 1);
                 run_k(m, kn, bind1, grid, tgs, false, tgm, 1);
                 run_k(m, "attn_combine", bind2, MTLSizeMake(hdv, nh, 1), MTLSizeMake(64, 1, 1), true, 0, 1);
                 const double e = max_rel_err((float*)out.contents, ref.data(), ref.size());
