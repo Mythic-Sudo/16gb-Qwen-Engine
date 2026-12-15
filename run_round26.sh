@@ -195,6 +195,9 @@ limit 300 "$M/expert_bench.txt" ./build/qe expert-bench "$MODEL" --tokens 32 --t
 grep -E "misses .* per layer" "$M/expert_bench.txt" | tee -a "$LOG"
 step "decode at short context"
 dec decode_0 600 $GEN "$P0"
+step "device time by kernel during decode, short context and 64k (one command buffer per kernel, so only the shares count)"
+limit 600 "$M/decode_profile.txt" ./build/qe run "$MODEL" -p "$P0" -n 16 --spec 0 $G --profile-kernels --json "$M/decode_profile.json"
+limit 900 "$M/decode_profile_64k.txt" ./build/qe run "$MODEL" -p "$P0" -n 16 --spec 0 $G --fake-past 64000 --dec-kernel $DKB --profile-kernels --json "$M/decode_profile_64k.json"
 
 step "a real ${PF_TOKENS}-token prompt"
 cat src/cpu_model.cpp HANDOFF.md NOTES.md 2>/dev/null | head -c 200000 >"$OUT/long_prompt.txt"
@@ -280,6 +283,16 @@ for n in ("prefill_64k", "decode_64k_256", "decode_64k_256_dkb", "decode_0"):
     if d and d.get("decode_ms_per_token"):
         print("%-15s per token %.1f ms: waiting on device %.1f (busy %.1f), expert reads %.1f, host %.1f" % (n, d["decode_ms_per_token"],
               d["device_wait_ms_per_token"], d["device_busy_ms_per_token"], d["expert_io_ms_per_token"], d["host_ms_per_token"]))
+for n in ("decode_64k_256", "prefill_64k"):
+    try:
+        for ln in open(os.path.join(m, n + ".txt.err"), errors="replace"):
+            if "prediction recall" in ln or ln.startswith("expert cache:"): print(n + ": " + ln.strip())
+    except OSError: pass
+for f in ("decode_profile.txt.err", "decode_profile_64k.txt.err"):
+    try:
+        t = open(os.path.join(m, f), errors="replace").read(); i = t.find("device time by kernel during decode")
+        print(f.split(".")[0] + ": " + (" | ".join(x.strip() for x in t[i:].splitlines()[1:13]) if i >= 0 else "no result"))
+    except OSError: print(f.split(".")[0] + ": no result")
 try:
     for ln in open(os.path.join(m, "prefill_64k.txt.err"), errors="replace"):
         if ln.startswith("prefill time"): print("prefill_64k: " + ln.strip())
