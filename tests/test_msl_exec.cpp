@@ -251,6 +251,22 @@ static void test_attention() {
             expect(name, pod, pod1, 0.0);
             std::snprintf(name, sizeof name, "head-split decode (%u heads) max and sum equal attn_dec, chunk %u", hps, chd);
             expect(name, pmld, pmld1, 0.0);
+            // round 35 kernels 11 / 12: same split, wide loads
+            std::vector<float> pov(pod.size()), pmlv(pmld.size());
+            for (uint h = 0; h < nkv; ++h)
+                for (uint y = 0; y < (ncd + cpt - 1) / cpt; ++y)
+                    dispatch(uint3{1, 1, 1}, 128, [&](uint3, uint tid, uint lane, uint sg) {
+                        if (hps == 2)
+                            attn_dechv<256, 256, 2>(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), pov.data(), pmlv.data(), ad, sd,
+                                                    uint3{h, y, 0}, tid, sg, lane, tq.data());
+                        else
+                            attn_dechv<256, 256, 4>(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), pov.data(), pmlv.data(), ad, sd,
+                                                    uint3{h, y, 0}, tid, sg, lane, tq.data());
+                    });
+            std::snprintf(name, sizeof name, "kernel %u decode partials equal attn_dec, chunk %u", hps == 4 ? 11u : 12u, chd);
+            expect(name, pov, pod1, 0.0);
+            std::snprintf(name, sizeof name, "kernel %u decode max and sum equal attn_dec, chunk %u", hps == 4 ? 11u : 12u, chd);
+            expect(name, pmlv, pmld1, 0.0);
         }
     // prompt mode: nt query tokens at the end of the cache (token i sees T0 + i keys), chunk 128,
     // then attn_seq_combine; compared with the same reference per token

@@ -637,6 +637,23 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 116 (round 36, unmeasured on Metal)
+
+- Round 34 on the Mac: kernel 10 passed the 16k gate (nll -0.00003, 0 of 513 choices changed;
+  noise floor kernel 1 again 0, with 512 splits nll +0.00031, 0). Kernel 4 passed too, kernel 8
+  failed (1 change, gaps 0.102 / 0.134). 64k decode: kernel 1 14.4 t/s, kernel 10 18.2, kernel 10
+  with a 6.5 GB cache and no file cache 19.5 (51.4 ms: busy 37.7, of it attn_decv 13.8; reads 7.2;
+  host 1.9). After the real 60k prompt 14.0 t/s (128 tokens, reads 23.3 ms while the cache fills).
+  60k prompt 296 t/s (203 s, host 1.6 s; n-gram rows read ahead in 5.7 s). Agent turn +300 3.65 s,
+  +2000 11.33 s. 2.5k prompt 526 t/s (510 without read-ahead), short decode 24.2, ppl 2.74, peak
+  9.36 GB. Kernel 10 vs 1 at 64k: ids differ from token 21 (near-tie, gaps 0.118 / 0.055).
+- qe-gpu test at 64k, pass 1 per layer: kernel 1 2.35 ms, 10 1.41, 3 0.78, 4 0.68, attd16s8p 0.58.
+  On Metal kernels 3, 4 and 10 differ from kernel 1 in the last bits (max 5e-9).
+- 116: --dec-kernel 11 / 12 (attn_dec11 / attn_dec12): kernel 4 / 3's head split (4 / 2 heads per
+  simdgroup) with kernel 10's 16-byte key loads and float4 query reads. Shim: partials and (max,
+  sum) bit-identical to kernel 1 at chunks 32, 96, 320. Expected near 0.5 ms per layer at 64k
+  (estimate). The gate tries the two fastest float kernels and the fastest half kernel.
+
 ## Iteration 115 (round 35, unmeasured on Metal)
 
 - Reading of rounds 31 to 33 (estimate): shallow prompts cost about 1.55 ms of device time per

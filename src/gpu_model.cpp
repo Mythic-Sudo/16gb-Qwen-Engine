@@ -855,7 +855,9 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     // 5 / 6 / 7: tensor operations (round 26: attd16_256, attd8_256, attd16s8_256; QB rows, NSG simdgroups)
     const int dkn = gopt_.dec_kernel;
     // 10: attn_decv (round 34), kernel 1's arithmetic with 8 heads fixed at compile time and wide loads
-    std::string dk = (dkn == 2 ? "attn_dec2_" : dkn == 3 ? "attn_dec3_" : dkn == 4 ? "attn_dec4_" : (dkn == 10 && G == 8) ? "attn_decv_" : "attn_dec_") + std::to_string(hd);
+    // 11 / 12: kernels 4 / 3 with kernel 10's wide loads (round 35)
+    std::string dk = (dkn == 2 ? "attn_dec2_" : dkn == 3 ? "attn_dec3_" : dkn == 4 ? "attn_dec4_" : (dkn == 10 && G == 8) ? "attn_decv_"
+                      : dkn == 11 ? "attn_dec11_" : dkn == 12 ? "attn_dec12_" : "attn_dec_") + std::to_string(hd);
     uint32_t dqb = 0, dnsg = 0;
     // 8 / 9: as 7 / 5 with the softmax on all threads (round 28: attd16s8p_256, attd16p_256)
     if (dkn >= 5 && dkn <= 9 && hd == 256 && hdv == 256) {
@@ -870,7 +872,8 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
         }
     }
     if (!dev_->has_kernel(dk)) dk = "attn_dec_" + std::to_string(hd);
-    const uint32_t cpt = dqb ? 1u : dk.compare(0, 9, "attn_dec3") == 0 ? 1u : dk.compare(0, 9, "attn_dec4") == 0 ? 2u : 4u;  // chunks per threadgroup
+    const uint32_t cpt = dqb ? 1u : (dk.compare(0, 9, "attn_dec3") == 0 || dk.compare(0, 11, "attn_dec12_") == 0) ? 1u
+                       : (dk.compare(0, 9, "attn_dec4") == 0 || dk.compare(0, 11, "attn_dec11_") == 0) ? 2u : 4u;  // chunks per threadgroup
     if (gopt_.dec_splits > 0 && nh % std::max(1, nkv) == 0 && G <= 8 && hd == hdv && hd % 128 == 0 && dev_->has_kernel(dk)) {
         // round 19: every lane scores its own key, chunks sized so a long context makes about
         // dec_splits chunks per kv head (round 13 Mac: 64-key chunks took decode to 5.6 t/s at 64k)
