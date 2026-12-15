@@ -172,6 +172,32 @@ static void test_attention() {
         std::snprintf(name, sizeof name, "attention long-context decode, 300 keys, chunk %u", chd);
         expect(name, outd, want, 2e-5);
     }
+    // staged-key variant (round 22): same chunks and partials; the per-chunk partials must equal attn_dec's
+    for (uint chd : {32u, 64u, 96u, 160u, 320u}) {
+        const uint ncd = (T + chd - 1) / chd;
+        std::vector<float> pod((size_t)nh * ncd * hdv), pmld((size_t)nh * ncd * 2), pod1((size_t)nh * ncd * hdv), pmld1((size_t)nh * ncd * 2);
+        std::vector<float> outd(nh * hdv), tq(8 * 256 + 4 * 32 * 33), tq1(8 * 256);
+        AttnArgs ad{nh, nkv, hd, hdv, T, chd, scale, 2 * hd};
+        SeqArgs sd{1, 0, ncd, 0};
+        for (uint y = 0; y < (ncd + 3) / 4; ++y)
+            for (uint h = 0; h < nkv; ++h) {
+                dispatch(uint3{1, 1, 1}, 128, [&](uint3, uint tid, uint lane, uint sg) {
+                    attn_dec2<256, 256>(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), pod.data(), pmld.data(), ad, sd,
+                                        uint3{h, y, 0}, tid, sg, lane, tq.data());
+                });
+                dispatch(uint3{1, 1, 1}, 128, [&](uint3, uint tid, uint lane, uint sg) {
+                    attn_dec<256, 256>(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), pod1.data(), pmld1.data(), ad, sd,
+                                       uint3{h, y, 0}, tid, sg, lane, tq1.data());
+                });
+            }
+        CombArgs cd{nh, hdv, ncd, 1, 2 * hd};
+        grid2(hdv, nh, [&](uint2 g) { attn_combine(pod.data(), pmld.data(), qg.data() + hd, outd.data(), cd, g); });
+        char name[96];
+        std::snprintf(name, sizeof name, "attention staged-key decode, 300 keys, chunk %u", chd);
+        expect(name, outd, want, 2e-5);
+        std::snprintf(name, sizeof name, "attention staged-key decode partials equal attn_dec, chunk %u", chd);
+        expect(name, pod, pod1, 0.0);
+    }
     // prompt mode: nt query tokens at the end of the cache (token i sees T0 + i keys), chunk 128,
     // then attn_seq_combine; compared with the same reference per token
     {

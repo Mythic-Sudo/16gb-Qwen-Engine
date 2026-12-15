@@ -594,6 +594,28 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   automatic size), and vm_stat before and after for the system file cache size. Round 20's speed runs
   no longer use per-kernel profiling (it added about 10 s of host time at 21k tokens).
 
+### Round 18 measured on the Mac (Claude Code session, IQ3_XXS model)
+
+- Decode 21.93 t/s (45.6 ms: device wait 29.0, busy 24.2, expert reads 14.5), 256 tokens 20.98.
+  At 15k (fake cache) 13.00 t/s (busy 36.0, expert reads 33.7); at 64k 9.22 t/s (108.4 ms: busy 73.5,
+  expert reads 27.3). Peak 8.17 GB.
+- Prompt 376 t/s at 3181 tokens and 264 t/s at 21020 (tensor-op GEMMs, MoE spans of 4096). Decode
+  after a 3k prompt 18.7 to 20 t/s: demoting the prompt's experts worked.
+- Decode device ms a token: Q6_K LM head 3.01, Q8_0 one-row GEMV 2.82 (200 launches), IQ3_S 2.40,
+  Q5_K 2.22, IQ4_XS 1.71, Q8_0 x4 1.50, f32 one-row GEMV 1.46 (119 launches), delta-net step 1.20.
+- All id checks gave the same ids.
+
+### Iterations 101 and 102 (round 22, unmeasured on Metal)
+
+- 101: attn_dec2, the 64k decode attention with staged keys. attn_dec had each lane read its own
+  key row, so one load touched 32 rows 512 bytes apart. attn_dec2 copies a 32-key block into
+  threadgroup memory 128 bytes of a row at a time (one contiguous read per instruction, rows padded
+  to 33 words against bank conflicts), then scores as before. The sums run in the same order: the
+  shim gives partials equal to attn_dec's bit for bit. Default (--dec-kernel 1 = attn_dec). qe-gpu
+  test now times both at 300, 15000 and 65536 keys.
+- 102: --prefetch-k N (next-layer guesses per MoE layer, default 8) and --prefetch-queue N (guesses
+  waiting to be read, default 2). Round 17's guesses: top-8 recall 0.61, top-12 0.72.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

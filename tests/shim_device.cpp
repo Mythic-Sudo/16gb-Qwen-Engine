@@ -118,17 +118,18 @@ static std::map<std::string, Fn>& table() {
     AMMA(256, 4, "attn_mma4_256") AMMA(256, 8, "attn_mma8_256") AMMA(128, 4, "attn_mma4_128") AMMA(128, 8, "attn_mma8_128")
     AMMA(64, 4, "attn_mma4_64") AMMA(64, 8, "attn_mma8_64") AMMA(16, 4, "attn_mma4_16") AMMA(16, 8, "attn_mma8_16")
 #undef AMMA
-#define ADEC(HD, name)                                                                                                 \
+#define ADEC(HD, name, K)                                                                                              \
     t[name] = [](const Launch& l) {                                                                                    \
         const uint ng = l.grid[0] * l.grid[1] * l.grid[2];                                                             \
         std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));                                                        \
         run(l, [&](uint3 g, uint tid, uint lane, uint sg, uint3) {                                                     \
             float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];                \
-            attn_dec<HD, HD>(P<float>(l, 0), P<char>(l, 1), P<float>(l, 2), P<char>(l, 3), P<float>(l, 4), P<float>(l, 5), \
-                             P<float>(l, 6), *P<AttnArgs>(l, 7), *P<SeqArgs>(l, 8), g, tid, sg, lane, tgm);           \
+            K<HD, HD>(P<float>(l, 0), P<char>(l, 1), P<float>(l, 2), P<char>(l, 3), P<float>(l, 4), P<float>(l, 5),        \
+                      P<float>(l, 6), *P<AttnArgs>(l, 7), *P<SeqArgs>(l, 8), g, tid, sg, lane, tgm);                  \
         });                                                                                                            \
     };
-    ADEC(256, "attn_dec_256") ADEC(128, "attn_dec_128")
+    ADEC(256, "attn_dec_256", attn_dec) ADEC(128, "attn_dec_128", attn_dec)
+    ADEC(256, "attn_dec2_256", attn_dec2) ADEC(128, "attn_dec2_128", attn_dec2)
 #undef ADEC
 #define GEMM(T, name)                                                                                              \
     t["gemm_" name] = [](const Launch& l) {                                                                        \

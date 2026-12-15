@@ -224,7 +224,7 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
     int fails = 0;
     *js += ", \"attention\": [";
     bool first = true;
-    for (uint32_t T : {300u, 15000u}) {
+    for (uint32_t T : {300u, 15000u, 65536u}) {
         id<MTLBuffer> kc = m.buffer((size_t)T * nkv * hd), vc = m.buffer((size_t)T * nkv * hdv);
         id<MTLBuffer> ks = m.buffer(4ull * T * nkv), vs = m.buffer(4ull * T * nkv);
         id<MTLBuffer> kin = m.buffer(4ull * nkv * hd), vin = m.buffer(4ull * nkv * hdv);
@@ -300,6 +300,52 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
                 ref[h * hdv + d] = (float)(o[d] / L / (1 + std::exp(-g)));
             }
         }
+        // long-context decode kernels as the engine runs them: about 256 chunks per kv head (round 19
+        // attn_dec, round 22 attn_dec2 with staged keys)
+        {
+            const uint32_t want = (T + 255) / 256, chunk = std::max(32u, (want + 31) / 32 * 32), nch = (T + chunk - 1) / chunk;
+            id<MTLBuffer> po = m.buffer(4ull * nh * nch * hdv), pml = m.buffer(8ull * nh * nch);
+            AttnArgsH aa{nh, nkv, hd, hdv, T, chunk, scale, 2 * hd};
+            SeqArgsH sa{1, 0, nch, 0};
+            CombArgsH ca{nh, hdv, nch, 1, 2 * hd};
+            auto bind1 = [&](id<MTLComputeCommandEncoder> e) {
+                [e setBuffer:q offset:0 atIndex:0]; [e setBuffer:kc offset:0 atIndex:1];
+                [e setBuffer:ks offset:0 atIndex:2]; [e setBuffer:vc offset:0 atIndex:3];
+                [e setBuffer:vs offset:0 atIndex:4]; [e setBuffer:po offset:0 atIndex:5];
+                [e setBuffer:pml offset:0 atIndex:6]; [e setBytes:&aa length:sizeof aa atIndex:7];
+                [e setBytes:&sa length:sizeof sa atIndex:8];
+            };
+            auto bind2 = [&](id<MTLComputeCommandEncoder> e) {
+                [e setBuffer:po offset:0 atIndex:0]; [e setBuffer:pml offset:0 atIndex:1];
+                [e setBuffer:q offset:4 * hd atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
+                [e setBytes:&ca length:sizeof ca atIndex:4];
+            };
+            for (const char* kn : {"attn_dec_256", "attn_dec2_256"}) {
+                id<MTLComputePipelineState> pp = m.pipe(kn);
+                const bool staged = kn[8] == '2';
+                const uint32_t tgm = 8 * hd * 4 + (staged ? 4 * 32 * 33 * 4 : 0);
+                if (pp == nil || pp.maxTotalThreadsPerThreadgroup < 128) { std::printf("skip %s\n", kn); continue; }
+                std::memset(out.contents, 0, out.length);
+                const MTLSize grid = MTLSizeMake(nkv, (nch + 3) / 4, 1), tgs = MTLSizeMake(128, 1, 1);
+                run_k(m, kn, bind1, grid, tgs, false, tgm, 1);
+                run_k(m, "attn_combine", bind2, MTLSizeMake(hdv, nh, 1), MTLSizeMake(64, 1, 1), true, 0, 1);
+                const double e = max_rel_err((float*)out.contents, ref.data(), ref.size());
+                const bool ok = e < 1e-4;
+                fails += !ok;
+                const int reps = T > 1000 ? 20 : 5;
+                const double s1 = run_k(m, kn, bind1, grid, tgs, false, tgm, reps);
+                const double s2 = run_k(m, "attn_combine", bind2, MTLSizeMake(hdv, nh, 1), MTLSizeMake(64, 1, 1), true, 0, reps);
+                const double gbs = ((double)T * nkv * (hd + hdv + 8)) / s1 / 1e9;
+                std::printf("%s %s T=%-5u chunk %-4u rel err %.2e  pass1 %.3f ms (%5.1f GB/s of KV)  pass2 %.3f ms; x10 layers %.1f ms\n",
+                            ok ? "ok  " : "FAIL", kn, T, chunk, e, s1 * 1e3, gbs, s2 * 1e3, 10 * (s1 + s2) * 1e3);
+                char b[256];
+                std::snprintf(b, sizeof b, "%s{\"kernel\": \"%s\", \"T\": %u, \"chunk\": %u, \"ok\": %s, \"pass1_ms\": %.4f, \"pass2_ms\": %.4f, \"kv_GBps\": %.2f}",
+                              first ? "" : ", ", kn, T, chunk, ok ? "true" : "false", s1 * 1e3, s2 * 1e3, gbs);
+                *js += b;
+                first = false;
+            }
+        }
+        if (T > 20000) continue;  // 64k: only the long-context decode kernels
         for (uint32_t chunk : {32u, 64u, 128u, 256u}) {
             const uint32_t nch = (T + chunk - 1) / chunk;
             id<MTLBuffer> po = m.buffer(4ull * nh * nch * hdv), pml = m.buffer(8ull * nh * nch);

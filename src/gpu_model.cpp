@@ -757,7 +757,8 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     uint32_t T = (uint32_t)pos + 1, chunk = (uint32_t)gopt_.attn_chunk, nch = (T + chunk - 1) / chunk;
     QE_CHECK((int)nch <= max_chunks_, "position past the context");
     const int G = nh / std::max(1, nkv);
-    const std::string dk = "attn_dec_" + std::to_string(hd);
+    std::string dk = (gopt_.dec_kernel == 2 ? "attn_dec2_" : "attn_dec_") + std::to_string(hd);
+    if (gopt_.dec_kernel == 2 && !dev_->has_kernel(dk)) dk = "attn_dec_" + std::to_string(hd);
     if (gopt_.dec_splits > 0 && nh % std::max(1, nkv) == 0 && G <= 8 && hd == hdv && hd % 128 == 0 && dev_->has_kernel(dk)) {
         // round 19: every lane scores its own key, chunks sized so a long context makes about
         // dec_splits chunks per kv head (round 13 Mac: 64-key chunks took decode to 5.6 t/s at 64k)
@@ -772,7 +773,7 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
         l.grid[0] = (uint32_t)nkv;
         l.grid[1] = (nch + 3) / 4;
         l.tg[0] = 128;
-        l.tg_mem = (uint32_t)(8 * hd * 4);
+        l.tg_mem = (uint32_t)(8 * hd * 4 + (dk.compare(0, 9, "attn_dec2") == 0 ? 4 * 32 * 33 * 4 : 0));
         dev_->launch(l);
         static bool said = false;
         if (!said) { said = true; std::fprintf(stderr, "gpu: long-context decode attention (%s, about %d chunks per kv head)\n", dk.c_str(), gopt_.dec_splits); }
@@ -1362,11 +1363,12 @@ std::vector<int> GpuModel::moe_route_host(int il, int nl) {
         const float* rn = pred_logits_.as<float>() + E;
         std::vector<int> ni((size_t)E);
         std::iota(ni.begin(), ni.end(), 0);
-        const int keep = std::min(E, topk + 4);
+        const int npf = std::min(E, opt_.prefetch_k > 0 ? opt_.prefetch_k : topk);
+        const int keep = std::min(E, std::max(topk + 4, npf));
         std::partial_sort(ni.begin(), ni.begin() + keep, ni.end(), [&](int x, int y) { return rn[x] > rn[y]; });
         if (ecache_ && opt_.prefetch)
-            for (int j = 0; j < topk; ++j) ecache_->prefetch(nl, ni[j]);
-        if (trace_routing) { pred_layer_ = nl; pred_ids_.assign(ni.begin(), ni.begin() + keep); }
+            for (int j = 0; j < npf; ++j) ecache_->prefetch(nl, ni[j]);
+        if (trace_routing) { pred_layer_ = nl; pred_ids_.assign(ni.begin(), ni.begin() + std::min(keep, topk + 4)); }
     }
     const std::vector<int> idv(ids, ids + topk);
     for (int j = 0; j < topk; ++j) QE_CHECK(idv[j] >= 0 && idv[j] < E, "router returned expert %d", idv[j]);
