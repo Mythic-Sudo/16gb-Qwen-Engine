@@ -637,6 +637,15 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 109 (round 29, unmeasured on Metal)
+
+- 109: --follow-new takes a list; each agent turn builds on the last (prompt + reply + new tokens)
+  and prints its prefill breakdown. The round 29 script runs + 300 then + 2000 after the real 60k
+  prompt. Estimate, not measured: a turn of 100 or more new tokens touches about 95% or more of
+  every layer's 256 experts (1 - (1 - 8/256)^100), so about 12 GB of experts are read through a
+  6.2 GB cache; at 3 GB/s SSD the misses alone could take about 2 s unless the OS file cache holds
+  them. That makes expert reads, not compute, the likely floor for short agent turns.
+
 ## Iteration 108 (round 28, unmeasured on Metal)
 
 - Round 26 on the Mac: 64k decode 20.2 t/s with tensor-op attention kernel 7 (49.6 ms a token:

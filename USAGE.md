@@ -39,6 +39,13 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 29 run (supersedes rounds 2 to 28)
+
+    git pull && ./run_round29.sh /path/to/model-00001-of-00002.gguf
+
+Round 28's run with two agent turns after the real 60k prompt (+300 new tokens, then +2000), each
+with its time to first token. About 10 to 14 minutes, an estimate.
+
 ## Round 28 run (supersedes rounds 2 to 27)
 
     git pull && ./run_round28.sh /path/to/model-00001-of-00002.gguf
