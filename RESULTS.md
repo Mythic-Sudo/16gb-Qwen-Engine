@@ -637,6 +637,21 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 119 (round 39, unmeasured on Metal)
+
+- 119: attm3_256 (`--attm 3`; `--attm 4` = past 4096 keys). Same partials and half-precision math as
+  attm2_256. The query rows come straight from device memory: attm3_qh writes them as contiguous
+  64 x 64 half blocks per (kv head, 8 tokens, 64 dims), so the kernel no longer copies a query slice
+  into threadgroup memory four times per 64-key tile. K and V load 128 dims at a time (two 64 x 64
+  blocks), each load feeding two matrix products. Per tile: 11 barriers instead of 18, 32 KiB of
+  threadgroup writes instead of 48 (count from the code). Not in the CPU shim (tensor operations);
+  qe-gpu test checks it against the double-precision reference on the Mac.
+- Estimate (not measured): at 58k depth attm2 runs about 4.9 TFLOP/s against about 7 for the prompt
+  GEMMs, so prompt attention has up to about 1.4x to gain.
+- Round 39 gates it on the 16k text (rule unchanged) and times the 2000-token turn at 58k depth with
+  it; the 60k prompt uses `--attm 4` only if it passes and is 3% or more faster there.
+- PQH_ (query rows in half) is 8 tokens per kv head larger, for the last group of 8.
+
 ## Iteration 118 (round 38, unmeasured on Metal)
 
 - Round 35 on the Mac: attm2 passed the 16k gate (ppl 1.3503 vs 1.3493, nll +0.00075; 3 of 513

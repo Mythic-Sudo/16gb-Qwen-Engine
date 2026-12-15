@@ -361,7 +361,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
                 PPML_ = dev_->alloc(po_bytes / (size_t)hdv * 2 + 8);
                 if (g.tensor_attn && hd == 256 && hdv == 256 && nh % std::max(1, nkv) == 0 && nh / std::max(1, nkv) <= 8) {
                     qh_tokens_ = (int)std::min<size_t>(P, 2048);
-                    PQH_ = dev_->alloc((size_t)qh_tokens_ * std::max(1, nkv) * 8 * hd * 2);
+                    PQH_ = dev_->alloc((size_t)(qh_tokens_ + 8) * std::max(1, nkv) * 8 * hd * 2);  // + 8: attm3 groups of 8 tokens
                 }
             }
         }
@@ -1182,6 +1182,11 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     // passed the 16k quality gate, cut the +2000 turn at 60k from 12.5 to 9.2 s, 2.5k prompt 507 vs 520)
     const bool want2 = gopt_.attm == 2 || (gopt_.attm == 0 && pos0 + nt > 4096);
     const bool tatt2 = tatt && want2 && dev_->has_kernel("attm2_256") && dev_->max_threads("attm2_256") >= 256u;
+    // round 39: --attm 3 picks attm3_256 (query rows from device memory, 128 dims per K/V load), same partials;
+    // --attm 4 picks it once the chunk's keys pass 4096, like --attm 0 does attm2
+    const bool want3 = gopt_.attm == 3 || (gopt_.attm == 4 && pos0 + nt > 4096);
+    const bool tatt3 = tatt && want3 && dev_->has_kernel("attm3_256") && dev_->has_kernel("attm3_qh") &&
+                       dev_->max_threads("attm3_256") >= 256u;
     const uint32_t tok_per_tg = tatt ? 8u : !mma.empty() ? (mma[8] == '8' ? 8u : 4u) : 4u;
     if ((tatt || !mma.empty()) && gopt_.attn_tgs > 0) {
         // fewer, longer key chunks while the grid keeps at least attn_tgs threadgroups: each chunk
@@ -1204,7 +1209,7 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
             AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T0, sch, 1.0f / std::sqrt((float)hd), qstride};
             {
                 Launch l;
-                l.fn = "attm_qh";
+                l.fn = tatt3 ? "attm3_qh" : "attm_qh";
                 l.args = {B(PQ_, (uint64_t)tb * qrow * 4), B(PQH_), V(aa), V(SeqArgsH{(uint32_t)bn, qrow, nchs, 0})};
                 l.grid[0] = (uint32_t)hd;
                 l.grid[1] = 8u * (uint32_t)nkv;
@@ -1214,7 +1219,7 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
                 dev_->launch(l);
             }
             Launch l;
-            l.fn = tatt2 ? "attm2_256" : "attm_256";
+            l.fn = tatt3 ? "attm3_256" : tatt2 ? "attm2_256" : "attm_256";
             l.args = {B(PQH_), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(PPO_), B(PPML_), V(aa),
                       V(SeqArgsH{(uint32_t)bn, qrow, nchs, 0})};
             l.grid[0] = (uint32_t)nkv;
@@ -1274,8 +1279,13 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
             dev_->launch(l);
         }
     }
+    static bool said3 = false;
+    if (tatt3 && !said3) {
+        said3 = true;
+        std::fprintf(stderr, "gpu: prompt attention attm3_256 on (--attm %d, from %d keys)\n", gopt_.attm, pos0 + nt);
+    }
     static bool said2 = false;
-    if (tatt2 && !said2 && gopt_.attm == 0) {
+    if (tatt2 && !tatt3 && !said2 && gopt_.attm == 0) {
         said2 = true;
         std::fprintf(stderr, "gpu: prompt attention attm2_256 from %d keys on (--attm 0)\n", pos0 + nt);
     }

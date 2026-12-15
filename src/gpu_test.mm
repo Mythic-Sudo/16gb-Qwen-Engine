@@ -543,12 +543,15 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
                     return r;
                 };
                 const std::vector<float> ref0 = refk(T0);
-                for (const char* an : {"attm_256", "attm2_256"}) {
+                for (const char* an : {"attm_256", "attm2_256", "attm3_256"}) {
+                    const std::string ans(an);
+                    const std::string& aerr = ans == "attm3_256" ? m.att3_err : ans == "attm2_256" ? m.att2_err : m.att_err;
+                    const char* qk = ans == "attm3_256" ? "attm3_qh" : "attm_qh";
                     id<MTLComputePipelineState> pa = m.pipe(an);
-                    if (pa == nil || pa.maxTotalThreadsPerThreadgroup < 256) {
-                        std::printf("skip %s (tensor-op attention: %s)\n", an, pa == nil ? ((std::string(an) == "attm2_256" ? m.att2_err : m.att_err).empty() ? "not compiled" : (std::string(an) == "attm2_256" ? m.att2_err : m.att_err).substr(0, 300).c_str()) : "max threads below 256");
+                    if (pa == nil || pa.maxTotalThreadsPerThreadgroup < 256 || m.pipe(qk) == nil) {
+                        std::printf("skip %s (tensor-op attention: %s)\n", an, pa == nil ? (aerr.empty() ? "not compiled" : aerr.substr(0, 300).c_str()) : m.pipe(qk) == nil ? "no query prep kernel" : "max threads below 256");
                     } else {
-                        id<MTLBuffer> qh = m.buffer(2ull * nt * nkv * 8 * hd);
+                        id<MTLBuffer> qh = m.buffer(2ull * (nt + 8) * nkv * 8 * hd);
                         for (uint32_t chx : {ch, T}) {
                             const uint32_t ncx = (T + chx - 1) / chx;
                             id<MTLBuffer> pox = m.buffer(4ull * nt * nh * ncx * hdv), pmlx = m.buffer(8ull * nt * nh * ncx);
@@ -573,7 +576,7 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
                                 [e setBytes:&ca length:sizeof ca atIndex:4]; [e setBytes:&csx length:sizeof csx atIndex:5];
                             };
                             const MTLSize ga = MTLSizeMake(nkv, ncx, (nt + 7) / 8), ta = MTLSizeMake(256, 1, 1);
-                            double sq = run_k(m, "attm_qh", bq, MTLSizeMake(hd, 8 * nkv, nt), MTLSizeMake(256, 1, 1), true, 0, 1);
+                            double sq = run_k(m, qk, bq, MTLSizeMake(hd, 8 * nkv, nt), MTLSizeMake(256, 1, 1), true, 0, 1);
                             run_k(m, an, ba, ga, ta, false, 25600, 1);
                             run_k(m, "attn_seq_combine", bc, MTLSizeMake(hdv, nh, nt), MTLSizeMake(64, 1, 1), true, 0, 1);
                             const double eL = max_rel_err((float*)o3.contents + (size_t)(nt - 1) * nh * hdv, ref.data(), ref.size());

@@ -82,6 +82,15 @@ bool MetalCtx::load_att() {
     return lib_att != nil;
 }
 
+bool MetalCtx::load_att3() {
+    if (att3_tried) return lib_att3 != nil;
+    att3_tried = true;
+    if (getenv("QE_NO_TENSOR_OPS")) { att3_err = "turned off by QE_NO_TENSOR_OPS"; return false; }
+    lib_att3 = compile_metal4(dev, QE_METAL_ATT_SRC_PARTS, sizeof(QE_METAL_ATT_SRC_PARTS) / sizeof(QE_METAL_ATT_SRC_PARTS[0]),
+                              "tensor-op attention kernels (query rows from device memory)", &att3_err, "#define QE_ATTM3\n");
+    return lib_att3 != nil;
+}
+
 bool MetalCtx::load_att2() {
     if (att2_tried) return lib_att2 != nil;
     att2_tried = true;
@@ -108,10 +117,10 @@ id<MTLComputePipelineState> MetalCtx::pipe(const std::string& name) {
     auto it = pipes.find(name);
     if (it != pipes.end()) return it->second;
     const bool opt = name.compare(0, 6, "gemmm_") == 0, att = name.compare(0, 5, "attm_") == 0, dec = name.compare(0, 4, "attd") == 0;
-    const bool opt2 = name.compare(0, 7, "gemmm2_") == 0, att2 = name.compare(0, 6, "attm2_") == 0;
+    const bool opt2 = name.compare(0, 7, "gemmm2_") == 0, att2 = name.compare(0, 6, "attm2_") == 0, att3 = name.compare(0, 6, "attm3_") == 0;
     id<MTLLibrary> ldec = dec ? load_dec(name) : nil;
-    if ((opt && !load_optional()) || (opt2 && !load_optional2()) || (att && !load_att()) || (att2 && !load_att2()) || (dec && ldec == nil)) { pipes[name] = nil; return nil; }
-    id<MTLFunction> fn = [(opt ? lib_opt : opt2 ? lib_opt2 : att ? lib_att : att2 ? lib_att2 : dec ? ldec : lib) newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+    if ((opt && !load_optional()) || (opt2 && !load_optional2()) || (att && !load_att()) || (att2 && !load_att2()) || (att3 && !load_att3()) || (dec && ldec == nil)) { pipes[name] = nil; return nil; }
+    id<MTLFunction> fn = [(opt ? lib_opt : opt2 ? lib_opt2 : att ? lib_att : att2 ? lib_att2 : att3 ? lib_att3 : dec ? ldec : lib) newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
     if (!fn) {
         std::fprintf(stderr, "metal: kernel %s not found in the library\n", name.c_str());
         pipes[name] = nil;
