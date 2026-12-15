@@ -40,13 +40,13 @@ TEXT = (
 )
 
 # option, alternatives to the default (the default is whatever tensor_map.def says).
-# Round 9: the defaults are round 8's best reading; settled options are left out, the doubtful
+# Round 10: the defaults are round 9's best reading (nll 1.357); settled options are left out, the doubtful
 # ones are tried again on a longer text, and new delta-net and output-mixer variants are added.
 OPTIONS = [
     ("vhead_map", ["interleave"]),
-    ("rope_style", ["neox"]),
-    ("ssm_a", ["a"]),
-    ("eg_where", ["before"]),
+    ("rope_style", ["adjacent"]),
+    ("ssm_a", ["a_log"]),
+    ("eg_where", ["after"]),
     ("eg_dilation", ["ngram"]),
     ("router", ["sigmoid_norm", "softmax"]),
     ("dn_beta", ["2sigmoid"]),

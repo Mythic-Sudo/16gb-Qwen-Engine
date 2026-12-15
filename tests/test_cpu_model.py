@@ -197,15 +197,15 @@ class Ref:
         q = np.stack([self.rms(h, W[p + "attn_q_norm.weight"]) for h in q])
         k = np.stack([self.rms(h, W[p + "attn_k_norm.weight"]) for h in k])
 
-        def rope(x):  # default rope_style adjacent: rotate pairs (2i, 2i+1) of the first RD dims
+        def rope(x):  # default rope_style neox: rotate halves (i, i + RD/2) of the first RD dims
             x = x.copy()
             half = RD // 2
             i = np.arange(half)
             th = pos * BASE ** (-2.0 * i / RD)
             c, s = np.cos(th), np.sin(th)
-            x0, x1 = x[..., 0:RD:2].copy(), x[..., 1:RD:2].copy()
-            x[..., 0:RD:2] = x0 * c - x1 * s
-            x[..., 1:RD:2] = x0 * s + x1 * c
+            x0, x1 = x[..., 0:half].copy(), x[..., half:RD].copy()
+            x[..., 0:half] = x0 * c - x1 * s
+            x[..., half:RD] = x0 * s + x1 * c
             return x
         q, k = rope(q), rope(k)
         if self.kv_q8:
@@ -250,7 +250,7 @@ class Ref:
         o = np.zeros((NV, DV))
         for h in range(NV):
             kh = h % NK  # default vhead_map tile
-            g = -np.exp(A[h]) * np.log1p(np.exp(al[h] + dt[h]))  # default ssm_a a_log
+            g = A[h] * np.log1p(np.exp(al[h] + dt[h]))  # default ssm_a a: stored A used as is
             beta = 1 / (1 + np.exp(-b[h]))
             S = self.S[il][h] * np.exp(g)
             delta = beta * (v[h] - S.T @ k[kh])
@@ -343,14 +343,14 @@ class Ref:
         H = [x.copy() for _ in range(HN)]
         for il in range(NL):
             p = "blk.%d." % il
+            if il in PLE_LAYERS:  # default eg_where before: the n-gram memory comes before the layer
+                self.engram(il, H, pos)
             a, s = self.gr_read(H, p + "hc_attn")
             out = self.attn(il, a, pos) if il in FULL else self.delta(il, a)
             H = [H[i] + s[i] * out for i in range(HN)]
             b, s = self.gr_read(H, p + "hc_ffn")
             out = self.ffn(il, b)
             H = [H[i] + s[i] * out for i in range(HN)]
-            if il in PLE_LAYERS:  # default eg_where after: the n-gram memory follows the layer
-                self.engram(il, H, pos)
         xo, _ = self.gr_read(H, "output_hc")
         return W["output.weight"] @ xo
 
