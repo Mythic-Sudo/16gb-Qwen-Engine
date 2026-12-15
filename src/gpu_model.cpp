@@ -761,10 +761,23 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     const int G = nh / std::max(1, nkv);
     // 1: attn_dec (all 8 heads per simdgroup), 2: staged keys (round 22, slower on the Mac),
     // 3 / 4: heads split over simdgroups, 2 or 4 heads each (round 24)
+    // 5 / 6 / 7: tensor operations (round 26: attd16_256, attd8_256, attd16s8_256; QB rows, NSG simdgroups)
     const int dkn = gopt_.dec_kernel;
     std::string dk = (dkn == 2 ? "attn_dec2_" : dkn == 3 ? "attn_dec3_" : dkn == 4 ? "attn_dec4_" : "attn_dec_") + std::to_string(hd);
+    uint32_t dqb = 0, dnsg = 0;
+    if (dkn >= 5 && dkn <= 7 && hd == 256 && hdv == 256) {
+        const std::string tn = dkn == 5 ? "attd16_256" : dkn == 6 ? "attd8_256" : "attd16s8_256";
+        dqb = dkn == 6 ? 8u : 16u;
+        dnsg = dkn == 7 ? 8u : 4u;
+        if (dev_->has_kernel(tn) && dev_->max_threads(tn) >= 32u * dnsg) dk = tn;
+        else {
+            dqb = dnsg = 0;
+            static bool warned = false;
+            if (!warned) { warned = true; std::fprintf(stderr, "gpu: tensor-op decode attention %s unavailable; using the round 19 kernel\n", tn.c_str()); }
+        }
+    }
     if (!dev_->has_kernel(dk)) dk = "attn_dec_" + std::to_string(hd);
-    const uint32_t cpt = dk.compare(0, 9, "attn_dec3") == 0 ? 1u : dk.compare(0, 9, "attn_dec4") == 0 ? 2u : 4u;  // chunks per threadgroup
+    const uint32_t cpt = dqb ? 1u : dk.compare(0, 9, "attn_dec3") == 0 ? 1u : dk.compare(0, 9, "attn_dec4") == 0 ? 2u : 4u;  // chunks per threadgroup
     if (gopt_.dec_splits > 0 && nh % std::max(1, nkv) == 0 && G <= 8 && hd == hdv && hd % 128 == 0 && dev_->has_kernel(dk)) {
         // round 19: every lane scores its own key, chunks sized so a long context makes about
         // dec_splits chunks per kv head (round 13 Mac: 64-key chunks took decode to 5.6 t/s at 64k)
@@ -778,8 +791,8 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
         l.args = {B(*q.b, q.off), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(po_), B(pml_), V(aa), V(SeqArgsH{1, 0, nch, 0})};
         l.grid[0] = (uint32_t)nkv;
         l.grid[1] = (nch + cpt - 1) / cpt;
-        l.tg[0] = 128;
-        l.tg_mem = (uint32_t)(8 * hd * 4 + (dk.compare(0, 9, "attn_dec2") == 0 ? 4 * 32 * 33 * 4 : 0));
+        l.tg[0] = dqb ? 32 * dnsg : 128;
+        l.tg_mem = dqb ? (dqb * 716 + 16384 + 15) / 16 * 16 : (uint32_t)(8 * hd * 4 + (dk.compare(0, 9, "attn_dec2") == 0 ? 4 * 32 * 33 * 4 : 0));
         dev_->launch(l);
         static bool said = false;
         if (!said) { said = true; std::fprintf(stderr, "gpu: long-context decode attention (%s, about %d chunks per kv head)\n", dk.c_str(), gopt_.dec_splits); }

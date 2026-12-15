@@ -627,6 +627,26 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   64k). Real 60k prompt: 136 t/s, 252 t/s with --tensor-attn, same ppl 2.74 and same ids. After
   it, decode 9.8 t/s (expert reads 45 ms). Short decode 22.5 t/s. Peak 7.56 GB.
 
+## Round 23 measured on the Mac
+
+- Warm 64k decode (256 tokens, fake 64k cache): 14.81 t/s, 67.5 ms = device busy 47.7 + expert reads
+  12.2; expert hit rate 95.4% (83.8% over 32 tokens). Short 64k runs 12.0 to 12.5 t/s.
+- After the real 60k prompt: 11.09 t/s (busy 48.1, expert reads 34.7). 60k prompt 251.3 t/s.
+- Speculative decoding (prompt lookup) at 64k: 9.06 t/s vs 11.1 plain (verify passes cost more
+  attention than drafts save); long short-context decode 17.5 vs 16.0. Kept off.
+- Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
+- Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
+
+## Iteration 106 (round 26, unmeasured on Metal)
+
+- 106: decode attention on Metal 4 tensor operations (attn_dmpp in kernels_mpp_dec.metal). The
+  8 query heads of a kv head are the rows of the matrix products, padded to 16 (or 8); per 32-key
+  tile, K goes to half in threadgroup memory, S = Q K^T is one product over all 256 dims, the online
+  softmax runs one thread per row, then V replaces K and O += P V. Same partials as attn_dec, so
+  attn_combine finishes it. Three variants (--dec-kernel 5, 6, 7), each compiled as its own library
+  so a rejected one falls back to attn_dec. Estimate: the prompt kernel moves keys about 6x faster
+  than attn_dec, so 64k attention could drop from 22 ms toward 5 ms; unmeasured.
+
 ## Iteration 105 (round 25, unmeasured on Metal)
 
 - 105: expert reads in pieces. Round 22 at 64k: 27 ms of expert reads per token, 45 ms after the

@@ -27,9 +27,9 @@ bool MetalCtx::init(std::string* err) {
 
 // Compiles kernels.metal plus one extra source as Metal 4.0. Returns nil (and sets *why) on failure.
 static id<MTLLibrary> compile_metal4(id<MTLDevice> dev, const char* const* extra, size_t nextra, const char* what,
-                                     std::string* why) {
+                                     std::string* why, const std::string& prefix = "") {
     auto t0 = std::chrono::steady_clock::now();
-    std::string src;
+    std::string src = prefix;
     for (const char* part : QE_METAL_SRC_PARTS) src += part;
     src += "\n";
     for (size_t i = 0; i < nextra; ++i) src += extra[i];
@@ -73,12 +73,26 @@ bool MetalCtx::load_att() {
     return lib_att != nil;
 }
 
+id<MTLLibrary> MetalCtx::load_dec(const std::string& name) {
+    auto it = lib_dec.find(name);
+    if (it != lib_dec.end()) return it->second;
+    int v = name == "attd16_256" ? 1 : name == "attd8_256" ? 2 : name == "attd16s8_256" ? 3 : 0;
+    id<MTLLibrary> l = nil;
+    if (getenv("QE_NO_TENSOR_OPS")) dec_err = "turned off by QE_NO_TENSOR_OPS";
+    else if (v == 0) dec_err = "unknown decode attention kernel " + name;
+    else l = compile_metal4(dev, QE_METAL_DEC_SRC_PARTS, sizeof(QE_METAL_DEC_SRC_PARTS) / sizeof(QE_METAL_DEC_SRC_PARTS[0]),
+                            ("tensor-op decode attention " + name).c_str(), &dec_err, "#define QE_ATTD_VARIANT " + std::to_string(v) + "\n");
+    lib_dec[name] = l;
+    return l;
+}
+
 id<MTLComputePipelineState> MetalCtx::pipe(const std::string& name) {
     auto it = pipes.find(name);
     if (it != pipes.end()) return it->second;
-    const bool opt = name.compare(0, 6, "gemmm_") == 0, att = name.compare(0, 5, "attm_") == 0;
-    if ((opt && !load_optional()) || (att && !load_att())) { pipes[name] = nil; return nil; }
-    id<MTLFunction> fn = [(opt ? lib_opt : att ? lib_att : lib) newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+    const bool opt = name.compare(0, 6, "gemmm_") == 0, att = name.compare(0, 5, "attm_") == 0, dec = name.compare(0, 4, "attd") == 0;
+    id<MTLLibrary> ldec = dec ? load_dec(name) : nil;
+    if ((opt && !load_optional()) || (att && !load_att()) || (dec && ldec == nil)) { pipes[name] = nil; return nil; }
+    id<MTLFunction> fn = [(opt ? lib_opt : att ? lib_att : dec ? ldec : lib) newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
     if (!fn) {
         std::fprintf(stderr, "metal: kernel %s not found in the library\n", name.c_str());
         pipes[name] = nil;

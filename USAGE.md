@@ -39,6 +39,13 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 26 run (supersedes rounds 2 to 25)
+
+    git pull && ./run_round26.sh /path/to/model-00001-of-00002.gguf
+
+Round 25's short run, plus tensor-op decode attention: qe-gpu test times kernels 5 to 7 at 64k and
+the 64k runs use the fastest correct one (`--dec-kernel N`). About 15 minutes, an estimate.
+
 ## Round 25 run (supersedes rounds 2 to 24)
 
     git pull && ./run_round25.sh /path/to/model-00001-of-00002.gguf

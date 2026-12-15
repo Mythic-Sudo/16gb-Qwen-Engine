@@ -9,7 +9,7 @@ src = open(os.path.join(root, "src", "kernels.metal")).read()
 have = set(re.findall(r"kernel\s+void\s+(\w+)", src))
 # template instances are named by host_name("...") or by a quoted name passed to an instancing macro
 have |= set(re.findall(r'"([a-z][a-z0-9_]*)"\)', src))
-for extra in ("kernels_mpp.metal", "kernels_mpp_attn.metal"):  # optional libraries (tensor operations)
+for extra in ("kernels_mpp.metal", "kernels_mpp_attn.metal", "kernels_mpp_dec.metal"):  # optional libraries (tensor operations)
     t = open(os.path.join(root, "src", extra)).read()
     have |= set(re.findall(r"kernel\s+void\s+(\w+)", t)) | set(re.findall(r'"([a-z][a-z0-9_]*)"\)', t))
 want = set()

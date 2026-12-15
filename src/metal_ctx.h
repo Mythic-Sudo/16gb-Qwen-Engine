@@ -25,6 +25,11 @@ struct MetalCtx {
     bool att_tried = false;
     std::string att_err;
     bool load_att();
+    // optional decode attention libraries: kernels.metal plus kernels_mpp_dec.metal, one per "attd"
+    // kernel (each compiled with its own QE_ATTD_VARIANT), so a variant that fails leaves the rest
+    std::map<std::string, id<MTLLibrary>> lib_dec;
+    std::string dec_err;
+    id<MTLLibrary> load_dec(const std::string& name);
 
     bool init(std::string* err);
     id<MTLComputePipelineState> pipe(const std::string& name);  // nil if missing

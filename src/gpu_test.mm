@@ -321,19 +321,27 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
                 [e setBuffer:q offset:4 * hd atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
                 [e setBytes:&ca length:sizeof ca atIndex:4];
             };
-            for (const char* kn : {"attn_dec_256", "attn_dec2_256", "attn_dec3_256", "attn_dec4_256"}) {
-                if (splits != 256 && kn[8] == '2') continue;
+            // round 26: tensor-op kernels attd16_256 (16 rows, 4 simdgroups), attd8_256 (8 rows, 4),
+            // attd16s8_256 (16 rows, 8), each from its own library; half inputs, so a looser tolerance
+            for (const char* kn : {"attn_dec_256", "attn_dec2_256", "attn_dec3_256", "attn_dec4_256", "attd16_256", "attd8_256", "attd16s8_256"}) {
+                const std::string ks_(kn);
+                const bool td = ks_.compare(0, 4, "attd") == 0;
+                if (splits != 256 && (kn[8] == '2' || td)) continue;
                 id<MTLComputePipelineState> pp = m.pipe(kn);
-                const bool staged = kn[8] == '2';
-                const uint32_t cpt = kn[8] == '3' ? 1 : kn[8] == '4' ? 2 : 4;
-                const uint32_t tgm = 8 * hd * 4 + (staged ? 4 * 32 * 33 * 4 : 0);
-                if (pp == nil || pp.maxTotalThreadsPerThreadgroup < 128) { std::printf("skip %s\n", kn); continue; }
+                const bool staged = !td && kn[8] == '2';
+                const uint32_t dqb = ks_ == "attd8_256" ? 8 : 16, nthr = ks_ == "attd16s8_256" ? 256 : 128;
+                const uint32_t cpt = td ? 1 : kn[8] == '3' ? 1 : kn[8] == '4' ? 2 : 4;
+                const uint32_t tgm = td ? (dqb * 716 + 16384 + 15) / 16 * 16 : 8 * hd * 4 + (staged ? 4 * 32 * 33 * 4 : 0);
+                if (pp == nil || pp.maxTotalThreadsPerThreadgroup < nthr) {
+                    std::printf("skip %s%s%s\n", kn, td ? ": " : "", td ? (m.dec_err.empty() ? "max threads too low" : m.dec_err.substr(0, 400).c_str()) : "");
+                    continue;
+                }
                 std::memset(out.contents, 0, out.length);
-                const MTLSize grid = MTLSizeMake(nkv, (nch + cpt - 1) / cpt, 1), tgs = MTLSizeMake(128, 1, 1);
+                const MTLSize grid = MTLSizeMake(nkv, (nch + cpt - 1) / cpt, 1), tgs = MTLSizeMake(nthr, 1, 1);
                 run_k(m, kn, bind1, grid, tgs, false, tgm, 1);
                 run_k(m, "attn_combine", bind2, MTLSizeMake(hdv, nh, 1), MTLSizeMake(64, 1, 1), true, 0, 1);
                 const double e = max_rel_err((float*)out.contents, ref.data(), ref.size());
-                const bool ok = e < 1e-4;
+                const bool ok = e < (td ? 2e-2 : 1e-4);
                 fails += !ok;
                 const int reps = T > 1000 ? 20 : 5;
                 const double s1 = run_k(m, kn, bind1, grid, tgs, false, tgm, reps);
