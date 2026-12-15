@@ -1,10 +1,13 @@
 # HANDOFF
 
-State after round 16 (2026-12-15, iterations 0 to 91). Code lives in the private GitHub repo
+State after round 17 (2026-12-15, iterations 0 to 93). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
 ### What changed since round 11, and what is untested
+
+- Round 17: `qe mtp-test` (MTP draft block readings, CPU draft with the main model on Metal) and a
+  traced 256-token decode for the real next-layer expert guess recall. Nothing else changed.
 
 - Round 16: tile shape 1 (64x32) is the default again (round 12 Mac: 161 t/s vs 66 t/s for 64x64).
   `--moe-span 2048`: inside a super-chunk span, the MoE of each layer runs once over 2048 prompt

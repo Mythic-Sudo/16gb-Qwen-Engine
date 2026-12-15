@@ -79,12 +79,14 @@ def build(np, quants, rng, variant):
     conv_dim = 2 * NK * DK + NV * DV
     for il in range(NL + (1 if real else 0)):
         p = "blk.%d." % il
-        if il == NL:  # MTP block: listed, not used by the main stack
+        full = il in FULL or il == NL
+        if il == NL:  # MTP block (an attention layer plus nextn.*): not used by the main stack
             add(p + "nextn.eh_proj.weight", r(D, 2 * D, sc=0.2))
             add(p + "nextn.enorm.weight", r(D, sc=0.1))
             add(p + "nextn.hnorm.weight", r(HN * D, sc=0.1))
-            add(p + "attn_q.weight", r(2 * NH * HD, D, sc=0.2))
-            continue
+            add(p + "nextn.hc_head_norm.weight", r(HN * D, sc=0.1))
+            add(p + "nextn.hc_head_down.weight", r(HR, HN * D, sc=0.2))
+            add(p + "nextn.hc_head_up.weight", r(HN * D, HR, sc=0.5), "f16")
         if real:
             for sub in ("attn", "ffn"):
                 add(p + "hc_%s_norm.weight" % sub, r(HN * D, sc=0.1))
@@ -97,7 +99,7 @@ def build(np, quants, rng, variant):
                 add(p + "ple_norm_query.weight", r(HN * D, sc=0.1))
                 add(p + "ple_norm_key.weight", r(HN * D, sc=0.1))
                 add(p + "ple_norm_conv.weight", r(HN * D, sc=0.1))
-            if il in FULL:
+            if full:
                 add(p + "indexer.q_proj.weight", r(2 * 8, D, sc=0.2))
                 add(p + "indexer.k_proj.weight", r(8, D, sc=0.2))
                 add(p + "indexer.q_norm.weight", r(8, sc=0.1))
@@ -105,7 +107,7 @@ def build(np, quants, rng, variant):
         else:
             add(p + "attn_norm.weight", r(D, sc=0.1))
             add(p + "post_attention_norm.weight", r(D, sc=0.1))
-        if il in FULL:
+        if full:
             add(p + "attn_q.weight", r(2 * NH * HD, D, sc=0.2))
             add(p + "attn_k.weight", r(NKV * HD, D, sc=0.2))
             add(p + "attn_v.weight", r(NKV * HD, D, sc=0.2))

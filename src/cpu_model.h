@@ -69,6 +69,24 @@ public:
     bool trace_routing = false;
     std::vector<std::vector<int32_t>> routing_trace;  // one entry per (token, moe layer)
 
+    // MTP draft (the model's own next-token block). The exact wiring is not documented, so variants:
+    //   fam 0: per-stream: x_r = eh_proj([enorm(e), hnorm_r(H_r)]) for each stream r, MTP layer on the
+    //          4 streams, logits from the block's own stream read (nextn.hc_head_*)
+    //   fam 1: h = stream read of H (hnorm, nextn.hc_head_*), x = eh_proj([enorm(e), h]) into the
+    //          streams as at the input, MTP layer, logits from the model's output read
+    //   fam 2: as fam 0, logits from the model's output read
+    //   e_first: [enorm(e), h] (true) or [h, enorm(e)]; pos_off: rotary position p + pos_off;
+    //   hn_whole: hnorm over all n*d values at once (fam 0/2) instead of per stream
+    struct MtpVariant { int fam = 0; bool e_first = true; int pos_off = 0; bool hn_whole = false; };
+    static std::vector<MtpVariant> mtp_variants();
+    static std::string mtp_name(const MtpVariant& v);
+    bool mtp_ok() const { return cfg_.mtp.ok() && cfg_.hc_n > 1 && cfg_.gr(); }
+    // draft the token after `next` from the streams of the last forward (position pos), into the
+    // MTP KV slot `slot` (variant v keeps its own cache); returns the argmax
+    int32_t mtp_draft(const MtpVariant& v, int vi, int32_t next, int pos, int slot);
+    std::vector<float> last_H_;  // streams after the last layer of the last forward (gated residual)
+    bool keep_streams = false;   // device path: copy them back after each token (MTP tests)
+
 protected:
     struct KVLayer {
         std::vector<int8_t> k8, v8;
@@ -96,7 +114,9 @@ protected:
     std::vector<int32_t> draft(int32_t next, int k) const;  // prompt lookup over cur_ + next
     void spec_rewind(size_t consumed);                      // drop unread accepted drafts
     virtual void reset_state();  // zero the recurrent state (no reusable prefix)
-    void attn_full(int il, const float* a, int pos, float* out);
+    void attn_full(int il, const float* a, int pos, float* out, int rope_pos = -1);
+    const LayerDesc& lay(int il) const { return il < cfg_.n_layer ? cfg_.layers[il] : cfg_.mtp.L; }
+    std::vector<KVLayer> mtp_kv_;  // one MTP KV cache per variant (swapped into kv_[n_layer])
     void delta_net(int il, const float* a, float* out);
     void ffn(int il, const float* b, float* out, const float* next_in);
     void matvec(const GTensor* t, uint64_t byte_off, int64_t rows, const float* x, float* y);

@@ -95,7 +95,7 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
     int64_t maxcols = cfg_.n_embd;
     for (auto& t : file_.tensors) maxcols = std::max<int64_t>(maxcols, t.ne[0]);
     scratch_.assign(nt, std::vector<float>((size_t)maxcols));
-    kv_.resize(cfg_.n_layer);
+    kv_.resize(cfg_.n_layer + 1);  // + the MTP block's attention
     ds_.resize(cfg_.n_layer);
     const int conv_dim = 2 * cfg_.ssm_nk * cfg_.ssm_dk + cfg_.ssm_nv * cfg_.ssm_dv;
     for (auto& L : cfg_.layers)
@@ -196,8 +196,8 @@ void CpuModel::matvec(const GTensor* t, uint64_t byte_off, int64_t rows, const f
 // q (optionally packed with an output gate), k, v projections; per-head RMS norm of q and k;
 // rotary embedding on the first rope_dims of each head; causal softmax attention over the KV
 // cache (8-bit per token-head with an absmax scale, or f32); output gate sigmoid; output proj.
-void CpuModel::attn_full(int il, const float* a, int pos, float* out) {
-    const LayerDesc& L = cfg_.layers[il];
+void CpuModel::attn_full(int il, const float* a, int pos, float* out, int rope_pos) {
+    const LayerDesc& L = lay(il);
     const int nh = cfg_.n_head, nkv = cfg_.n_head_kv, hd = cfg_.hd_k, hdv = cfg_.hd_v;
     const GTensor* wq = L.get("wq");
     std::vector<float> qf((size_t)wq->ne[1]), q((size_t)nh * hd), gate, k((size_t)nkv * hd), v((size_t)nkv * hdv);
@@ -221,7 +221,7 @@ void CpuModel::attn_full(int il, const float* a, int pos, float* out) {
     const int rd = std::min(cfg_.rope_dims, hd);
     auto rope = [&](float* x) {
         for (int i = 0; i < rd / 2; ++i) {
-            double th = pos * std::pow((double)cfg_.rope_base, -2.0 * i / rd);
+            double th = (rope_pos >= 0 ? rope_pos : pos) * std::pow((double)cfg_.rope_base, -2.0 * i / rd);
             float c = (float)std::cos(th), s = (float)std::sin(th);
             int i0 = cfg_.rope_neox ? i : 2 * i, i1 = cfg_.rope_neox ? i + rd / 2 : 2 * i + 1;
             float x0 = x[i0], x1 = x[i1];
@@ -307,7 +307,7 @@ void CpuModel::attn_full(int il, const float* a, int pos, float* out) {
 //   S = exp(g) * S;  delta = beta * (v - S^T k);  S += k delta^T;  o = S^T q
 // then o = RMSNorm(o) * w_norm * SiLU(z) per head, and the output projection.
 void CpuModel::delta_net(int il, const float* a, float* out) {
-    const LayerDesc& L = cfg_.layers[il];
+    const LayerDesc& L = lay(il);
     const int nk = cfg_.ssm_nk, nv = cfg_.ssm_nv, dk = cfg_.ssm_dk, dv = cfg_.ssm_dv, K = cfg_.ssm_conv;
     const int ratio = nv / nk;
     const int qk_dim = nk * dk, v_dim = nv * dv, conv_dim = 2 * qk_dim + v_dim;
@@ -435,7 +435,8 @@ void CpuModel::delta_net(int il, const float* a, float* out) {
 // Router: softmax over all experts, top-k (ties to the lower index), renormalized. Each expert
 // is SwiGLU: down(SiLU(gate x) * up x). Shared expert scaled by sigmoid(w . x).
 void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
-    const LayerDesc& L = cfg_.layers[il];
+    const LayerDesc& L = lay(il);
+    const bool main = il < cfg_.n_layer;  // the MTP block reads its experts from the file
     const int d = cfg_.n_embd;
     std::fill(out, out + d, 0.f);
     auto swiglu = [&](uint32_t tg, const uint8_t* g, const uint8_t* u, const uint8_t* gu, uint32_t td, const uint8_t* dn,
@@ -474,7 +475,7 @@ void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
         double ws = 0;
         for (int j = 0; j < topk; ++j) ws += p[idx[j]];
         const bool renorm = cfg_.router != "softmax";
-        if (trace_routing) {
+        if (trace_routing && main) {
             routing_trace.emplace_back(idx.begin(), idx.begin() + topk);
             // how well did the previous MoE layer's guess (its input through this router) match?
             if (pred_layer_ == il) {
@@ -486,7 +487,7 @@ void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
             pred_layer_ = -1;
         }
         // prefetch: guess the next MoE layer's experts by applying its router to this input
-        if (next_in && ((ecache_ && opt_.prefetch) || trace_routing)) {
+        if (main && next_in && ((ecache_ && opt_.prefetch) || trace_routing)) {
             for (int nl = il + 1; nl < cfg_.n_layer; ++nl) {
                 const LayerDesc& N = cfg_.layers[nl];
                 if (!N.moe()) continue;
@@ -512,7 +513,7 @@ void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
         for (int j = 0; j < topk; ++j) {
             const int e = idx[j];
             const float w = renorm ? (float)(p[e] / ws) : p[e];
-            if (ecache_) {
+            if (ecache_ && main) {
                 bool hit = false;
                 const uint8_t* s = ecache_->acquire(il, e, &hit);
                 (hit ? stats.expert_hits : stats.expert_misses)++;
@@ -526,7 +527,7 @@ void CpuModel::ffn(int il, const float* bx, float* out, const float* next_in) {
                 else swiglu(tin->type, sl(tg), sl(tu), nullptr, td->type, sl(td), ff, w, rb_in, rb_dn);
             }
         }
-        if (ecache_) ecache_->step();
+        if (ecache_ && main) ecache_->step();
         if (const GTensor* sg = L.get("sh_gate")) {
             const GTensor* su = L.get("sh_up");
             const GTensor* sd = L.get("sh_down");
@@ -857,6 +858,7 @@ void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
     }
     ++stats.tokens;
     if (gr) {  // learned output contraction of the streams (replaces the final norm)
+        if (keep_streams || mtp_ok()) last_H_ = H;
         if (!want_logits) return;
         gr_read(cfg_.gt("hc_out_norm"), cfg_.gt("hc_out_down"), cfg_.gt("hc_out_up"), H, a.data(), nullptr);
     } else {
@@ -870,6 +872,82 @@ void CpuModel::forward(int32_t tok, int pos, bool want_logits) {
     const GTensor* ow = cfg_.gt("output");
     logits_.resize((size_t)ow->ne[1]);
     matvec(ow, 0, ow->ne[1], a.data(), logits_.data());
+}
+
+// ---------------------------------------------------------------- MTP draft (variants, see cpu_model.h)
+std::vector<CpuModel::MtpVariant> CpuModel::mtp_variants() {
+    std::vector<MtpVariant> v;
+    for (int fam : {0, 2, 1})
+        for (int ef = 1; ef >= 0; --ef)
+            for (int po = 0; po <= 1; ++po)
+                for (int hw = 0; hw <= (fam == 1 ? 0 : 1); ++hw) {
+                    if (fam == 2 && (po || hw)) continue;
+                    MtpVariant m;
+                    m.fam = fam; m.e_first = ef != 0; m.pos_off = po; m.hn_whole = hw != 0;
+                    v.push_back(m);
+                }
+    return v;
+}
+
+std::string CpuModel::mtp_name(const MtpVariant& v) {
+    char b[96];
+    std::snprintf(b, sizeof b, "fam%d_%s_pos%+d%s", v.fam, v.e_first ? "eh" : "he", v.pos_off, v.hn_whole ? "_hnwhole" : "");
+    return b;
+}
+
+int32_t CpuModel::mtp_draft(const MtpVariant& v, int vi, int32_t next, int pos, int slot) {
+    const ArchConfig::Mtp& M = cfg_.mtp;
+    const int n = cfg_.hc_n, d = cfg_.n_embd, nd = n * d, il = cfg_.n_layer;
+    QE_CHECK(mtp_ok() && (int)last_H_.size() == nd, "MTP draft needs the gated-residual streams of a forward pass");
+    if ((int)mtp_kv_.size() <= vi) mtp_kv_.resize((size_t)vi + 1);
+    std::swap(kv_[(size_t)il], mtp_kv_[(size_t)vi]);
+    auto normw = [&](const float* x, int len, const GTensor* w, int woff, float* y) {
+        const std::vector<float>& wv = vec(w);
+        const float add = zero_centred(w) ? 1.0f : 0.0f;
+        double ss = 0;
+        for (int k = 0; k < len; ++k) ss += (double)x[k] * x[k];
+        const float sc = 1.0f / std::sqrt((float)(ss / len) + cfg_.rms_eps);
+        for (int k = 0; k < len; ++k) y[k] = x[k] * sc * (wv[(size_t)woff + k] + add);
+    };
+    std::vector<float> e((size_t)d), en((size_t)d), cat((size_t)2 * d), x((size_t)d), H((size_t)nd, 0.f);
+    const GTensor* te = cfg_.gt("tok_embd");
+    dequant_row(te->type, file_.tensor_data(*te) + (uint64_t)next * qrow_bytes(te->type, te->ne[0]), e.data(), d);
+    normw(e.data(), d, M.enorm, 0, en.data());
+    auto eh = [&](const float* h, float* out) {
+        std::memcpy(&cat[v.e_first ? 0 : (size_t)d], en.data(), (size_t)d * 4);
+        std::memcpy(&cat[v.e_first ? (size_t)d : 0], h, (size_t)d * 4);
+        matvec(M.eh, 0, d, cat.data(), out);
+    };
+    if (v.fam == 1) {
+        std::vector<float> h((size_t)d);
+        gr_read(M.hnorm, M.head_down ? M.head_down : cfg_.gt("hc_out_down"), M.head_up ? M.head_up : cfg_.gt("hc_out_up"), last_H_, h.data(), nullptr);
+        eh(h.data(), x.data());
+        for (int r = 0; r < n; ++r)
+            if (r == 0 || cfg_.hc_init_copy) std::memcpy(&H[(size_t)r * d], x.data(), (size_t)d * 4);
+    } else {
+        std::vector<float> hn((size_t)nd);
+        if (v.hn_whole) normw(last_H_.data(), nd, M.hnorm, 0, hn.data());
+        else for (int r = 0; r < n; ++r) normw(&last_H_[(size_t)r * d], d, M.hnorm, r * d, &hn[(size_t)r * d]);
+        for (int r = 0; r < n; ++r) eh(&hn[(size_t)r * d], &H[(size_t)r * d]);
+    }
+    const LayerDesc& L = M.L;
+    HcCoef co;
+    std::vector<float> in((size_t)d), t((size_t)d);
+    hc_pre(L, "hc_attn", H, co, in.data());
+    if (L.kind == LayerKind::FULL_ATTN) attn_full(il, in.data(), slot, t.data(), pos + v.pos_off);
+    else QE_CHECK(false, "MTP block without attention is not implemented");
+    hc_post(H, co, t.data());
+    hc_pre(L, "hc_ffn", H, co, in.data());
+    ffn(il, in.data(), t.data(), nullptr);
+    hc_post(H, co, t.data());
+    std::vector<float> a((size_t)d);
+    if (v.fam == 0 && M.head_norm && M.head_down && M.head_up) gr_read(M.head_norm, M.head_down, M.head_up, H, a.data(), nullptr);
+    else gr_read(cfg_.gt("hc_out_norm"), cfg_.gt("hc_out_down"), cfg_.gt("hc_out_up"), H, a.data(), nullptr);
+    std::swap(kv_[(size_t)il], mtp_kv_[(size_t)vi]);
+    const GTensor* ow = cfg_.gt("output");
+    std::vector<float> lg((size_t)ow->ne[1]);
+    matvec(ow, 0, ow->ne[1], a.data(), lg.data());
+    return (int32_t)(std::max_element(lg.begin(), lg.end()) - lg.begin());
 }
 
 // ---------------------------------------------------------------- state, prefix reuse, sampling

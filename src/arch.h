@@ -39,7 +39,14 @@ struct ArchConfig {
     int ssm_conv = 4, ssm_dk = 0, ssm_nk = 0, ssm_nv = 0, ssm_dv = 0;
     int hc_n = 1, ple_dim = 0;
     int hc_rank = 0, n_nextn = 0;            // gated-residual low rank; MTP blocks after the main stack
-    std::vector<std::string> skipped;        // tensors of MTP blocks: known, not used yet
+    std::vector<std::string> skipped;        // tensors of MTP blocks not tied to a role
+    // the first MTP block (next-token draft): its layer roles plus the nextn.* tensors by name
+    struct Mtp {
+        LayerDesc L;
+        const GTensor *eh = nullptr, *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr, *head_down = nullptr,
+                      *head_up = nullptr;
+        bool ok() const { return eh && enorm && hnorm && L.kind != LayerKind::NONE; }
+    } mtp;
     // gated residual options
     bool hc_read_first = true, hc_init_copy = true;
     std::string hc_npo = "auto";  // gated-residual / n-gram norm weights zero-centered: auto|yes|no

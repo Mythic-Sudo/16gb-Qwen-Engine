@@ -80,6 +80,10 @@ library. Python is used for tooling and tests only.
 - Hyper-connections (several residual streams mixed by static and dynamic weights): Zhu et al.,
   "Hyper-Connections" (2024). The exact form in this model is assumed until the dump arrives.
 - Per-layer embedding rows (PLE): Gemma 3n model description. Form assumed until the dump.
+- Multi-token prediction block as a speculative-decoding drafter (enorm/hnorm, eh_proj over the
+  concatenated embedding and hidden state, one extra transformer block, shared output head):
+  DeepSeek-V3 technical report. Its wiring for hyper-connection streams here is guessed; `qe mtp-test`
+  measures the readings.
 - Run GPU kernels on CPU threads with emulated simdgroups to test them without a GPU: general
   practice (GPU emulators); the shim here is written from scratch.
 - Byte-level BPE with a regex pre-tokenizer: GPT-2 tokenizer design; the split pattern is the

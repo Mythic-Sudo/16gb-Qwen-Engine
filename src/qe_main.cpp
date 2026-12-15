@@ -35,6 +35,7 @@ static void usage() {
         "  detokenize <model.gguf> id id ...   raw bytes of the tokens to stdout\n"
         "  arch <model.gguf> [--map file]      resolved layer description and unmapped tensors\n"
         "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [run flags]   teacher-forced perplexity\n"
+        "  mtp-test <model.gguf> [-p text | --file f] [-n 96] [--variant name] [run flags]   MTP draft agreement per variant\n"
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
@@ -811,6 +812,64 @@ static int cmd_ppl(int argc, char** argv) {
     return 0;
 }
 
+// MTP draft check: run the text token by token; after each position p, every MTP variant drafts the
+// token after text[p+1] from the streams of p. A variant's agreement with the model's own next
+// greedy choice is the acceptance rate it would give in speculative decoding.
+static int cmd_mtp_test(int argc, char** argv) {
+    CpuOptions o;
+    std::unique_ptr<Device> dev;
+    std::unique_ptr<CpuModel> model;
+    if (!load_cli_model(argc, argv, dev, model, &o, false)) return 1;
+    CpuModel& M = *model;
+    M.keep_streams = true;
+    if (!M.mtp_ok()) { std::printf("{\"mtp\":\"no MTP block with nextn tensors and gated residual streams\"}\n"); return 1; }
+    std::string text = arg_after(argc, argv, "-p", "");
+    const std::string file = arg_after(argc, argv, "--file", "");
+    if (!file.empty()) { std::ifstream f(file); text.assign(std::istreambuf_iterator<char>(f), {}); }
+    std::vector<int32_t> ids = M.tokenize(text);
+    const int n = std::min<int>((int)ids.size(), std::atoi(arg_after(argc, argv, "-n", "96").c_str()));
+    if (n < 4) { std::fprintf(stderr, "qe mtp-test: need at least 4 tokens\n"); return 1; }
+    std::vector<CpuModel::MtpVariant> vs = CpuModel::mtp_variants();
+    const std::string only = arg_after(argc, argv, "--variant", "");
+    std::vector<int> agree(vs.size(), 0), text_hit(vs.size(), 0);
+    std::vector<std::vector<int32_t>> drafts(vs.size(), std::vector<int32_t>((size_t)n, -1));
+    std::vector<int32_t> am((size_t)n, -1);  // model's greedy choice after position p
+    const double t0 = now_sec();
+    M.prefill({ids[0]});
+    for (int p = 0; p + 1 < n; ++p) {
+        const std::vector<float>& lg = M.logits();
+        am[(size_t)p] = (int32_t)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+        for (size_t v = 0; v < vs.size(); ++v) {
+            if (!only.empty() && CpuModel::mtp_name(vs[v]) != only) continue;
+            drafts[v][(size_t)p] = M.mtp_draft(vs[v], (int)v, ids[(size_t)p + 1], p, p);
+        }
+        if (p + 2 < n) M.feed(ids[(size_t)p + 1]);
+    }
+    int best = -1;
+    std::string rows;
+    const int scored = n - 2;  // draft at p predicts position p+2: compare with am[p+1]
+    for (size_t v = 0; v < vs.size(); ++v) {
+        if (drafts[v][0] < 0) continue;
+        for (int p = 0; p < scored; ++p) {
+            agree[v] += drafts[v][(size_t)p] == am[(size_t)p + 1];
+            text_hit[v] += drafts[v][(size_t)p] == ids[(size_t)p + 2];
+        }
+        if (best < 0 || agree[v] > agree[(size_t)best]) best = (int)v;
+        char b[160];
+        std::snprintf(b, sizeof b, "%s{\"variant\":\"%s\",\"agree\":%.4f,\"text_top1\":%.4f}", rows.empty() ? "" : ",",
+                      CpuModel::mtp_name(vs[v]).c_str(), (double)agree[v] / scored, (double)text_hit[v] / scored);
+        rows += b;
+        std::fprintf(stderr, "mtp %-28s agrees with the model %5.1f%%, with the text %5.1f%%\n", CpuModel::mtp_name(vs[v]).c_str(),
+                     100.0 * agree[v] / scored, 100.0 * text_hit[v] / scored);
+    }
+    int model_hit = 0;
+    for (int p = 0; p < scored; ++p) model_hit += am[(size_t)p + 1] == ids[(size_t)p + 2];
+    std::printf("{\"tokens\":%d,\"scored\":%d,\"model_text_top1\":%.4f,\"best\":\"%s\",\"best_agree\":%.4f,\"variants\":[%s],\"seconds\":%.1f}\n",
+                n, scored, (double)model_hit / scored, best >= 0 ? CpuModel::mtp_name(vs[(size_t)best]).c_str() : "",
+                best >= 0 ? (double)agree[(size_t)best] / scored : 0.0, rows.c_str(), now_sec() - t0);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) { usage(); return 1; }
     std::string c = argv[1];
@@ -825,6 +884,7 @@ int main(int argc, char** argv) {
     if (c == "arch") return cmd_arch(argc, argv);
     if (c == "run") return cmd_run(argc, argv);
     if (c == "ppl") return cmd_ppl(argc, argv);
+    if (c == "mtp-test") return cmd_mtp_test(argc, argv);
     usage();
     return 1;
 }

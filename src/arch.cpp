@@ -184,6 +184,23 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
         if (L.has("wq")) L.kind = LayerKind::FULL_ATTN;
         else if (L.has("ssm_out")) L.kind = LayerKind::DELTA_NET;
     }
+    if (n_block > n_layer) {  // MTP block: same roles as a main layer, numbered after the stack
+        LayerDesc& L = mtp.L;
+        L.il = n_layer;
+        for (auto& r : m.roles) {
+            if (r.second.empty() || r.second[0].find("{L}") == std::string::npos) continue;
+            if (const GTensor* t = resolve(r.first, n_layer)) L.t[r.first] = t;
+        }
+        if (L.has("wq")) L.kind = LayerKind::FULL_ATTN;
+        else if (L.has("ssm_out")) L.kind = LayerKind::DELTA_NET;
+        auto nx = [&](const char* s) -> const GTensor* {
+            const GTensor* t = f.tensor("blk." + std::to_string(n_layer) + ".nextn." + s + ".weight");
+            if (t) claimed.insert(t->name);
+            return t;
+        };
+        mtp.eh = nx("eh_proj"); mtp.enorm = nx("enorm"); mtp.hnorm = nx("hnorm");
+        mtp.head_norm = nx("hc_head_norm"); mtp.head_down = nx("hc_head_down"); mtp.head_up = nx("hc_head_up");
+    }
     for (auto& t : f.tensors) {
         if (claimed.count(t.name)) continue;
         int bl = -1;
@@ -192,7 +209,9 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
     }
     if (!skipped.empty())
         log.push_back(std::to_string(n_nextn) + " MTP block(s) after layer " + std::to_string(n_layer - 1) + ": " +
-                      std::to_string(skipped.size()) + " tensors loaded but not used (drafts come from prompt lookup)");
+                      std::to_string(skipped.size()) + " tensors not tied to a role");
+    if (mtp.ok()) log.push_back("MTP block " + std::to_string(n_layer) + ": " + std::to_string(mtp.L.t.size()) + " layer tensors + nextn " +
+                                (mtp.head_down ? "with its own stream read" : "without a stream read") + " (draft source for --mtp)");
     if (const GTensor* te = gt("tok_embd")) n_vocab = (int)te->ne[1];
 
     // ---- options

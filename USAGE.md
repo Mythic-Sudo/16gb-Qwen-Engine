@@ -39,6 +39,15 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 17 run (one command, short by default, supersedes rounds 2 to 16)
+
+    git pull && ./run_round17.sh /path/to/model-00001-of-00002.gguf
+    tail -F results/live.txt      # generated text, word by word, in another terminal
+
+Everything from round 16, plus `qe mtp-test MODEL --file text -n 160 --gpu`: the model's own
+next-token draft block under 14 readings, with the share of drafts that match the model's next
+token. Paste back `results/round17_*/summary.txt`.
+
 ## Round 16 run (one command, short by default, supersedes rounds 2 to 15)
 
     git pull && ./run_round16.sh /path/to/model-00001-of-00002.gguf

@@ -1357,6 +1357,7 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
         }
         flush();
         ++stats.tokens;
+        if (keep_streams) last_H_.assign(Hd, Hd + (size_t)n * d);  // MTP draft input
         if (want_logits) {
             logits_.resize((size_t)output_.rows);
             std::memcpy(logits_.data(), logits_buf_.host, logits_.size() * 4);

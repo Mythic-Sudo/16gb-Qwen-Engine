@@ -498,6 +498,19 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 91. Decode gated-residual norms with 256 threads a row (gr_norm_w, gr_post_norm_w). They ran as
     4 lone simdgroups per launch; 2.6 ms a token on the Mac.
 
+### Iterations 92 and 93 (round 17, unmeasured on Metal)
+
+92. The GGUF carries one MTP block (blk.40: an attention layer with its own MoE, plus nextn.eh_proj,
+    enorm, hnorm and its own stream read hc_head_*). The CPU engine now runs it as a draft source
+    under 14 readings of its wiring, and `qe mtp-test` reports how often each reading's draft
+    equals the model's next greedy token. The main model can run on Metal meanwhile. Toy model:
+    runs on the CPU and the shim with the same results. A reading near 0.6 to 0.8 agreement would
+    make MTP speculative decoding the next decode step.
+93. Per-token bytes of the real model (round 9 dump): about 2.25 GB a token: LM head 417 MB, delta-net
+    and attention projections about 840 MB, gated-residual matrices 360 MB, routed experts about
+    330 MB, shared experts 134 MB, routers 86 MB. At the GPU test's 131 GB/s that is about 17 ms a
+    token (an estimate), so 30 t/s needs the device at about 20 ms and the expert reads hidden.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.
