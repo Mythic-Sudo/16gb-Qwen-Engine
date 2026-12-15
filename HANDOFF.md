@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 30 (2026-12-15, iterations 0 to 110). Code lives in the private GitHub repo
+State after round 31 (2026-12-15, iterations 0 to 111). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
@@ -11,6 +11,8 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
 - Agent use (user, 2026-12-15): time to first token on an agent turn matters as much as decode;
   MoEShift takes about 3 s. Prefix reuse already keeps KV and recurrent-state snapshots
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
+- Round 31: --tensor-gemm2 N (gemmm2_ 64x128 tensor-op tile, own library MetalCtx::load_optional2).
+  Unmeasured.
 - Round 30: --prompt-stream 1 (ExpertCache::set_prompt_mode; prompt reads keep the decode set),
   real-text id check of attention kernels 1 vs 7. Unmeasured.
 - Round 29: two agent turns (+300, +2000 new tokens) after the 60k prompt. Unmeasured.

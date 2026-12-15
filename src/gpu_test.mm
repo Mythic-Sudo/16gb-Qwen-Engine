@@ -750,7 +750,7 @@ static double run_gemm_k(MetalCtx& m, const std::string& kname, uint32_t TR, uin
     [e setThreadgroupMemoryLength:tg_mem atIndex:0];
     for (int r = 0; r < reps; ++r)
         [e dispatchThreadgroups:MTLSizeMake((nrows + TR - 1) / TR, (ntok + TC - 1) / TC, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          threadsPerThreadgroup:MTLSizeMake(kname.compare(0, 7, "gemmm2_") == 0 ? 256 : 128, 1, 1)];
     [e endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -765,7 +765,8 @@ static int test_prompt_gemm(MetalCtx& m, std::mt19937& rng, std::string* js) {
     *js += ", \"prompt_gemm\": [";
     bool first = true;
     struct K { const char* pre; uint32_t TR, TC, mem; };
-    const K ks[] = {{"gemmt_", 32, 32, 32 * 32 * 4 * 2}, {"gemmtw_", 64, 64, 64 * 64 * 4}, {"gemmm_", 64, 64, 64 * 64 * 4}};
+    const K ks[] = {{"gemmt_", 32, 32, 32 * 32 * 4 * 2}, {"gemmtw_", 64, 64, 64 * 64 * 4}, {"gemmm_", 64, 64, 64 * 64 * 4},
+                    {"gemmm2_", 64, 128, 64 * 128 * 4}};
     const uint32_t types[] = {T_Q8_0, T_Q6_K, T_IQ3_S, T_IQ3_XXS, T_IQ4_XS};
     for (uint32_t t : types) {
         // correctness: 200 rows x 2048 inputs x 300 tokens (neither a multiple of 64)
@@ -799,7 +800,7 @@ static int test_prompt_gemm(MetalCtx& m, std::mt19937& rng, std::string* js) {
             got.clear();
             for (auto& pr : smp) got.push_back(((float*)y.contents)[(size_t)pr.first * nr + pr.second]);
             double e = max_rel_err(got.data(), ref.data(), ref.size());
-            const double tol = k.pre[4] == 'm' ? 1e-2 : 1e-4;  // the tensor-op tile works in half precision
+            const double tol = k.pre[4] == 'm' ? 1e-2 : 1e-4;  // gemmm_ and gemmm2_  // the tensor-op tile works in half precision
             bool ok = e < tol;
             fails += !ok;
             run_gemm_k(m, kn, k.TR, k.TC, k.mem, t, wb, xb, yb, br, nc, bt, 1);  // warm

@@ -39,6 +39,13 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 31 run (supersedes rounds 2 to 30)
+
+    git pull && ./run_round31.sh /path/to/model-00001-of-00002.gguf
+
+Round 30's run plus the 64 x 128 prompt tile (`--tensor-gemm2 64`) on the 2.5k prompt; if it is
+faster, the 60k prompt uses it. About 12 to 15 minutes, an estimate.
+
 ## Round 30 run (supersedes rounds 2 to 29)
 
     git pull && ./run_round30.sh /path/to/model-00001-of-00002.gguf

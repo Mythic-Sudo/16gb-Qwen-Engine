@@ -637,6 +637,16 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 111 (round 31, unmeasured on Metal)
+
+- 111: gemm_mpp2 (gemmm2_*), a 64-row x 128-token tensor-op prompt tile on 8 simdgroups, from
+  the same source as gemm_mpp but compiled as its own library (prefix QE_MPP2), so a rejected
+  compile leaves the 64 x 64 tile in place. Each step dequantizes 64 x 64 weights and converts
+  128 x 64 activations, then one matmul2d; dequantization per multiply-add is half of gemmm_.
+  Used when a group averages --tensor-gemm2 N tokens or more (off by default). qe-gpu test checks
+  it against the CPU and times it next to gemmm_. Not compiled here (no Metal 4 compiler in the
+  cloud); the shim falls back and gives the same ids.
+
 ## Iteration 110 (round 30, unmeasured on Metal)
 
 - Round 27 on the Mac (from the coordinator's relay): 64k decode best 20.5 t/s with kernel 7;

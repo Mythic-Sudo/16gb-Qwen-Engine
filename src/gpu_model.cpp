@@ -418,6 +418,25 @@ void GpuModel::gemm_raw(uint32_t type, const DBuf& wbuf, View offs, View grp, Vi
     Launch l;
     std::string tn;
     for (const char* p = qname(type); *p; ++p) tn += (char)std::tolower((unsigned char)*p);
+    if (gopt_.tensor_gemm && gopt_.tensor_gemm2 > 0 && avg_tok >= gopt_.tensor_gemm2 && max_tok > 0 && ncols % 64 == 0 &&
+        dev_->has_kernel("gemmm2_" + tn) && dev_->max_threads("gemmm2_" + tn) >= 256u) {
+        // round 31: 64 weight rows x 128 tokens per threadgroup of 8 simdgroups
+        GemvArgsH ga{nrows, ncols, row_bytes, 0, xs, ys};
+        l.fn = "gemmm2_" + tn;
+        l.args = {B(wbuf), B(*x.b, x.off), B(*y.b, y.off), V(ga), B(*offs.b, offs.off), B(*grp.b, grp.off), B(*xi.b, xi.off),
+                  B(*yi.b, yi.off)};
+        l.grid[0] = (nrows + 63) / 64;
+        l.grid[1] = ((uint32_t)max_tok + 127) / 128;
+        l.grid[2] = (uint32_t)ngroups;
+        l.tg[0] = 256;
+        l.tg_mem = 64 * 128 * 4;
+        dev_->launch(l);
+        if (std::find(tile_types_said_.begin(), tile_types_said_.end(), l.fn) == tile_types_said_.end()) {
+            tile_types_said_.push_back(l.fn);
+            std::fprintf(stderr, "gpu: tensor-op prefill GEMM %s in use (64 x 128 tiles)\n", l.fn.c_str());
+        }
+        return;
+    }
     if (gopt_.tensor_gemm && avg_tok >= gopt_.tensor_gemm_min && max_tok > 0 && ncols % 64 == 0 &&
         dev_->has_kernel("gemmm_" + tn)) {
         // Metal 4 tensor-op tile: 64 weight rows x 64 tokens per threadgroup of 4 simdgroups

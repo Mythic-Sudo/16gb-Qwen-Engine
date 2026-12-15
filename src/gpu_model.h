@@ -41,7 +41,8 @@ struct GpuOptions {
                               // then load once for the whole span; 0: one chunk at a time)
     bool event_moe = false;   // decode: one hand-over per token; the GPU stops at each MoE router on an event
                               // while the host picks the experts (false: a full round trip per MoE layer)
-    int pipe_moe = 0;         // decode: 1 = each MoE layer's experts and everything up to the next router are
+    int pipe_moe = 0;
+    int tensor_gemm2 = 0;     // round 31: 64 x 128 tensor-op tiles when a group averages this many tokens (0 = off)         // decode: 1 = each MoE layer's experts and everything up to the next router are
                               // encoded before the host reads this router; the host then only fills the offsets
                               // and hands the work over (no encoding in the GPU's idle gap); 2 = same, waiting on
                               // a device event instead of a completion wait; 0 = off (round trip per MoE layer)

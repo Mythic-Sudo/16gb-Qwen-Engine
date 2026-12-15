@@ -17,6 +17,11 @@ struct MetalCtx {
     id<MTLLibrary> lib_opt = nil;
     bool opt_tried = false;
     std::string opt_err;
+    // round 31: the 64 x 128 tensor-op tile ("gemmm2_"), its own library from the same source
+    id<MTLLibrary> lib_opt2 = nil;
+    bool opt2_tried = false;
+    std::string opt2_err;
+    bool load_optional2();
     bool load_optional();
     // optional third library: kernels.metal plus kernels_mpp_attn.metal (prompt attention on tensor
     // operations), compiled on the first request for an "attm_" kernel, apart from the GEMM library so
