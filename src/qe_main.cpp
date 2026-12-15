@@ -34,7 +34,7 @@ static void usage() {
         "                                      token ids as a JSON array (text from stdin with -)\n"
         "  detokenize <model.gguf> id id ...   raw bytes of the tokens to stdout\n"
         "  arch <model.gguf> [--map file]      resolved layer description and unmapped tensors\n"
-        "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [run flags]   teacher-forced perplexity\n"
+        "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [--prefix P] [--top-out f] [run flags]   teacher-forced perplexity\n"
         "  mtp-test <model.gguf> [-p text | --file f] [-n 96] [--variant name] [run flags]   MTP draft agreement per variant\n"
         "  run <model.gguf> [-p text | --ids 1,2,3 | --ids-file f] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm -1|0|N] [--prompt-stream 0|1] [--json out.json] [--trace routing.txt]\n"
@@ -517,7 +517,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.super_chunk = std::atoi(arg_after(argc, argv, "--super-chunk", "8192").c_str());
         go.mma_decode = !has_flag(argc, argv, "--no-mma-decode");
         go.dec_splits = std::atoi(arg_after(argc, argv, "--dec-splits", "256").c_str());
-        go.dec_kernel = std::atoi(arg_after(argc, argv, "--dec-kernel", "7").c_str());
+        go.dec_kernel = std::atoi(arg_after(argc, argv, "--dec-kernel", "1").c_str());
         go.few_gemm = !has_flag(argc, argv, "--no-few-gemm");
         go.wide_norm = !has_flag(argc, argv, "--no-wide-norm");
         go.moe_span = std::atoi(arg_after(argc, argv, "--moe-span", "4096").c_str());
@@ -627,6 +627,7 @@ static int cmd_run(int argc, char** argv) {
         if (G) { t.io = G->io_s; t.syncs = G->syncs; }
         return t;
     };
+    std::vector<float> gaps;
     auto generate = [&](const std::vector<int32_t>& prompt, std::vector<int32_t>& out, PrefillStats& ps, double& tp, double& td) {
         if (D && prof_p) { D->per_kernel = true; D->kernel_s.clear(); }
         const Tm p0 = tm_now();
@@ -641,8 +642,15 @@ static int cmd_run(int argc, char** argv) {
         const Tm a = tm_now();
         SampleParams sp;
         out.clear();
+        gaps.clear();
         for (int i = 0; i < n; ++i) {
             if (lf) std::fwrite(M.logits().data(), 4, M.logits().size(), lf);
+            {   // top-1 minus top-2 logit: a small gap is a near-tie that rounding can flip
+                const std::vector<float>& lg = M.logits();
+                float a = -INFINITY, b = -INFINITY;
+                for (float x : lg) { if (x > a) { b = a; a = x; } else if (x > b) b = x; }
+                gaps.push_back(a - b);
+            }
             int32_t t = M.sample(sp);
             out.push_back(t);
             if (live) {
@@ -665,6 +673,7 @@ static int cmd_run(int argc, char** argv) {
     PrefillStats ps;
     double tpf = 0, tdc = 0;
     generate(ids, out, ps, tpf, tdc);
+    const std::vector<float> gaps_first = gaps;
     std::printf("[");
     for (size_t i = 0; i < out.size(); ++i) std::printf("%s%d", i ? "," : "", out[i]);
     std::printf("]\n");
@@ -789,6 +798,8 @@ static int cmd_run(int argc, char** argv) {
             for (size_t i = fake; i < ids.size(); ++i) std::fprintf(jf, "%s%d", i > (size_t)fake ? "," : "", ids[i]);
             std::fprintf(jf, "],\"output\":[");
             for (size_t i = 0; i < out.size(); ++i) std::fprintf(jf, "%s%d", i ? "," : "", out[i]);
+            std::fprintf(jf, "],\"gaps\":[");
+            for (size_t i = 0; i < gaps_first.size(); ++i) std::fprintf(jf, "%s%.4f", i ? "," : "", gaps_first[i]);
             int moe_layers = 0;
             for (auto& L : M.arch().layers) moe_layers += L.moe();
             struct rusage ru;
@@ -867,6 +878,14 @@ static int cmd_ppl(int argc, char** argv) {
     std::vector<double> snll(NS, 0.0);
     std::vector<double> per;   // per scored token
     std::vector<int> perpos;   // its position in the sequence (or chunk)
+    // --top-out f: per scored token "position target argmax top1-top2 nll", to compare two runs
+    // (a kernel change flips a greedy choice only where the two best logits nearly tie)
+    const std::string top_out = arg_after(argc, argv, "--top-out", "");
+    struct Top { int pos, target, am; float gap; };
+    std::vector<Top> tops;
+    // --prefix P: the first P tokens run as one prompt (prompt kernels), the rest token by token
+    // (decode kernels), and only the rest is scored: decode attention checked at depth P
+    const int prefix = std::atoi(arg_after(argc, argv, "--prefix", "0").c_str());
     const double t0 = now_sec();
     int top1 = 0;
     auto score = [&](const std::vector<float>& lg, int target, int pos) {
@@ -883,6 +902,11 @@ static int cmd_ppl(int argc, char** argv) {
             if (sc == 1.0) { per.push_back(std::isfinite(l) ? l : 50.0); perpos.push_back(pos); }
         }
         top1 += am == target;
+        if (!top_out.empty()) {
+            float b2 = -INFINITY;
+            for (size_t v = 0; v < lg.size(); ++v) if ((int)v != am && lg[v] > b2) b2 = lg[v];
+            tops.push_back({pos, target, am, mx - b2});
+        }
     };
     if (chunk >= 4) {
         for (int c0 = 0; c0 + chunk <= n; c0 += chunk) {
@@ -893,6 +917,15 @@ static int cmd_ppl(int argc, char** argv) {
             }
         }
         if (per.empty()) { std::fprintf(stderr, "qe ppl: --chunk %d needs at least %d tokens\n", chunk, chunk); return 1; }
+    } else if (prefix >= 1) {
+        if (prefix + 1 >= n) { std::fprintf(stderr, "qe ppl: --prefix %d needs more than %d tokens (have %d)\n", prefix, prefix + 1, n); return 1; }
+        const double tp0 = now_sec();
+        M.prefill(std::vector<int32_t>(ids.begin(), ids.begin() + prefix));
+        std::fprintf(stderr, "ppl: prefix of %d tokens in %.2fs\n", prefix, now_sec() - tp0);
+        for (int i = prefix; i < n; ++i) {
+            score(M.logits(), ids[i], i - 1);
+            if (i + 1 < n) M.feed(ids[i]);
+        }
     } else {
         M.prefill({ids[0]});
         for (int i = 1; i < n; ++i) {
@@ -916,6 +949,13 @@ static int cmd_ppl(int argc, char** argv) {
         std::snprintf(b, sizeof b, "%s\"%d-%d\":%.4f", buckets.empty() ? "" : ",", edges[e], std::min(edges[e + 1], n) - 1, sum / k);
         buckets += b;
     }
+    if (!top_out.empty()) {
+        if (FILE* f = std::fopen(top_out.c_str(), "w")) {
+            for (size_t i = 0; i < tops.size(); ++i)
+                std::fprintf(f, "%d %d %d %.4f %.5f\n", tops[i].pos, tops[i].target, tops[i].am, tops[i].gap, per[i]);
+            std::fclose(f);
+        }
+    }
     if (!nll_out.empty()) {
         if (FILE* f = std::fopen(nll_out.c_str(), "w")) {
             for (int i = 0; i < cnt; ++i) std::fprintf(f, "%d %.5f\n", perpos[i], per[i]);
@@ -923,9 +963,9 @@ static int cmd_ppl(int argc, char** argv) {
         }
     }
     std::printf("{\"tokens\":%d,\"scored\":%d,\"mean_nll\":%.5f,\"ppl\":%.4f,\"top1\":%.4f,\"best_logit_scale\":%.2f,"
-                "\"nll_at_best_scale\":%.5f,\"by_position\":{%s},\"chunk\":%d,\"seconds\":%.2f}\n",
+                "\"nll_at_best_scale\":%.5f,\"by_position\":{%s},\"chunk\":%d,\"prefix\":%d,\"seconds\":%.2f}\n",
                 n, cnt, mean, std::exp(std::min(mean, 50.0)), (double)top1 / cnt, scales[best], snll[best] / cnt,
-                buckets.c_str(), chunk, now_sec() - t0);
+                buckets.c_str(), chunk, prefix, now_sec() - t0);
     return 0;
 }
 

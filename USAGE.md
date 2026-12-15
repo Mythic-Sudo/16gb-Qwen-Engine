@@ -39,6 +39,18 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 32 run (supersedes rounds 2 to 31)
+
+    git pull && ./run_round32.sh /path/to/model-00001-of-00002.gguf
+
+Round 31's run plus a quality gate: faster kernels are used only if they keep perplexity and
+greedy choices on real text (16k-token prompt, then 512 scored tokens). Decode attention defaults
+to kernel 1 (float). Teacher-forced check by hand:
+
+    ./build/qe ppl MODEL --file text.txt -n 16513 --prefix 16000 --top-out k1.top --gpu --dec-kernel 1
+
+About 18 to 22 minutes, an estimate.
+
 ## Round 31 run (supersedes rounds 2 to 30)
 
     git pull && ./run_round31.sh /path/to/model-00001-of-00002.gguf

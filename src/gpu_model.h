@@ -33,7 +33,7 @@ struct GpuOptions {
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
     int dec_splits = 256;     // long-context decode attention (attn_dec): about this many key chunks per kv head, 0 = off
     bool few_gemm = true;     // gemmn_* for groups of 2+ tokens below the tile sizes (verify passes); false: gemm_grp
-    int dec_kernel = 7;       // 7: tensor-op attd16s8 (round 26 Mac: 20.2 t/s at 64k vs 16.8); 1: attn_dec (round 19), 2: staged keys (round 22), 3 / 4: heads split over simdgroups (round 24); same sums
+    int dec_kernel = 1;       // 1: attn_dec, float sums (round 19). 7: tensor-op attd16s8, half inputs (round 26 Mac: 20.2 t/s at 64k vs 16.8), default again only after the round 32 quality gate; 2: staged keys (round 22), 3 / 4: heads split over simdgroups (round 24)
     bool mma_decode = true;   // decode attention on the matrix-unit kernel (attn_mma4), 64 keys per threadgroup
     int moe_span = 4096;      // in layer-major spans: run each layer's MoE over this many prompt tokens at once
                               // (more tokens per expert in one GEMM; 0 or <= the chunk: per chunk)

@@ -146,6 +146,9 @@ library. Python is used for tooling and tests only.
   scan-resistant replacement (as in 2Q and ARC), own code.
 - Decoding each weight once for all tokens of a small batch (verify passes): the general idea of
   batched GEMV in speculative decoding, from the speculative decoding papers (Leviathan et al. 2023).
+- Checking a lower-precision kernel by teacher-forced perplexity and by whether changed greedy
+  choices are near-ties (small top-1 vs top-2 logit gap): the user's rule for this project and
+  common practice in quantization evaluation; own code.
 
 ## Assumptions (to be checked against the round 1 dump)
 

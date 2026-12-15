@@ -637,6 +637,24 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 112 (round 32, quality gate, unmeasured on Metal)
+
+- User rule (2026-12-15): no quality loss from the model. A speed change becomes default only if
+  perplexity on real text stays within noise and every greedy choice that differs from the float
+  reference is a near-tie (top-1 minus top-2 logit under 0.1).
+- Kernel 7 (half inputs) was default since round 28 without that check, so the decode attention
+  default is back to kernel 1 (float sums). The 64k decode default number drops back to about
+  16.8 t/s (round 26 Mac) until the gate passes.
+- qe ppl --prefix P runs the first P tokens as one prompt and scores the rest token by token
+  through the decode kernels; --top-out writes target, argmax and top-2 gap per scored token.
+  Shim check: --prefix 100 on the toy model matches the token-by-token run (nll within 4e-5, same
+  argmax at all 50 positions).
+- qe run --json now has "gaps" (top-2 logit gap per generated token); id comparisons print the gap
+  where two runs first differ.
+- run_round32.sh: kernel 1 vs 7 (and the fastest kernel from qe-gpu test) and the 64x128 prompt
+  tiles on 16000 real tokens + 512 scored at 16k depth, and on the short eval text. The 64k runs and
+  the 60k prompt use a kernel only if it passed.
+
 ## Iteration 111 (round 31, unmeasured on Metal)
 
 - 111: gemm_mpp2 (gemmm2_*), a 64-row x 128-token tensor-op prompt tile on 8 simdgroups, from

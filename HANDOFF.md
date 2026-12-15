@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 31 (2026-12-15, iterations 0 to 111). Code lives in the private GitHub repo
+State after round 32 (2026-12-15, iterations 0 to 112). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
@@ -11,12 +11,16 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
 - Agent use (user, 2026-12-15): time to first token on an agent turn matters as much as decode;
   MoEShift takes about 3 s. Prefix reuse already keeps KV and recurrent-state snapshots
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
+- Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
+  perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 32: --dec-kernel default back to 1 (float); qe ppl --prefix/--top-out; run --json "gaps";
+  run_round32.sh gates kernel 7, the fastest kernel and --tensor-gemm2 on 16k real text. Unmeasured.
 - Round 31: --tensor-gemm2 N (gemmm2_ 64x128 tensor-op tile, own library MetalCtx::load_optional2).
   Unmeasured.
 - Round 30: --prompt-stream 1 (ExpertCache::set_prompt_mode; prompt reads keep the decode set),
   real-text id check of attention kernels 1 vs 7. Unmeasured.
 - Round 29: two agent turns (+300, +2000 new tokens) after the 60k prompt. Unmeasured.
-- Round 28: defaults --dec-kernel 7 and --io-piece-kb 512 (round 26 Mac: 20.2 t/s at 64k);
+- Round 28: defaults --dec-kernel 7 (back to 1 in round 32 until the quality gate passes) and --io-piece-kb 512 (round 26 Mac: 20.2 t/s at 64k);
   attention kernels 8/9 with parallel softmax; concurrent encoder on the best 64k setup; a 2.5k
   prefill profile. Unmeasured.
 - Round 27: pipelined MoE hand-over in decode (--pipe-moe 1|2, off; Device::hold, wait_sent,
