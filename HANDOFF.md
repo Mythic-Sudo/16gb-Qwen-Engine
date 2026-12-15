@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 32 (2026-12-15, iterations 0 to 112). Code lives in the private GitHub repo
+State after round 33 (2026-12-15, iterations 0 to 113). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
@@ -13,6 +13,9 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 33: --prompt-stream 1 default; prompt n-gram memory on all host threads
+  (CpuModel::engram_apply_many, engram_gather_many; --eg-parallel); gate also tries float kernel 4;
+  7.5 GB expert cache without file cache tested. pipe-moe, 64x128 tiles, concurrent: measured, off.
 - Round 32: --dec-kernel default back to 1 (float); qe ppl --prefix/--top-out; run --json "gaps";
   run_round32.sh gates kernel 7, the fastest kernel and --tensor-gemm2 on 16k real text. Unmeasured.
 - Round 31: --tensor-gemm2 N (gemmm2_ 64x128 tensor-op tile, own library MetalCtx::load_optional2).

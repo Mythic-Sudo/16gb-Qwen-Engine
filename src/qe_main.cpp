@@ -40,7 +40,7 @@ static void usage() {
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm -1|0|N] [--prompt-stream 0|1] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
         "      [--follow-new N[,M..]]   (agent turns: prompt + reply + N new tokens each, prints time to first token)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--tensor-gemm2 0|N] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..9] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..9] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
@@ -485,7 +485,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
     o.prefetch_queue = std::atoi(arg_after(argc, argv, "--prefetch-queue", "2").c_str());
     o.prefill_demote = !has_flag(argc, argv, "--no-prefill-demote");
     o.tail_warm = std::atoi(arg_after(argc, argv, "--tail-warm", "-1").c_str());
-    o.prompt_stream = std::atoi(arg_after(argc, argv, "--prompt-stream", "0").c_str());
+    o.prompt_stream = std::atoi(arg_after(argc, argv, "--prompt-stream", "1").c_str());
     o.n_ctx = std::atoi(arg_after(argc, argv, "--ctx", "65536").c_str());
     // --spec K: prompt-lookup drafts verified in one pass (greedy output unchanged); off with --logits,
     // which needs the logits of every step
@@ -514,6 +514,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         if (has_flag(argc, argv, "--event-moe")) go.event_moe = true;
         go.pipe_moe = std::atoi(arg_after(argc, argv, "--pipe-moe", "0").c_str());
         go.tensor_gemm2 = std::atoi(arg_after(argc, argv, "--tensor-gemm2", "0").c_str());
+        go.eg_parallel = std::atoi(arg_after(argc, argv, "--eg-parallel", "1").c_str());
         go.super_chunk = std::atoi(arg_after(argc, argv, "--super-chunk", "8192").c_str());
         go.mma_decode = !has_flag(argc, argv, "--no-mma-decode");
         go.dec_splits = std::atoi(arg_after(argc, argv, "--dec-splits", "256").c_str());
@@ -628,12 +629,15 @@ static int cmd_run(int argc, char** argv) {
         return t;
     };
     std::vector<float> gaps;
+    double ngram_pre = 0;
     auto generate = [&](const std::vector<int32_t>& prompt, std::vector<int32_t>& out, PrefillStats& ps, double& tp, double& td) {
         if (D && prof_p) { D->per_kernel = true; D->kernel_s.clear(); }
         const Tm p0 = tm_now();
         double t0 = now_sec();
+        const double eg0 = M.ngram_s();
         ps = M.prefill(prompt);
         double t1 = now_sec();
+        ngram_pre = M.ngram_s() - eg0;
         const Tm p1 = tm_now();
         tm_pre.gpu = p1.gpu - p0.gpu; tm_pre.wait = p1.wait - p0.wait; tm_pre.io = p1.io - p0.io;
         tm_pre.syncs = p1.syncs - p0.syncs; tm_pre.launches = p1.launches - p0.launches;
@@ -689,8 +693,8 @@ static int cmd_run(int argc, char** argv) {
         const double np = ps.prompt_tokens - ps.reused_tokens;
         std::fprintf(stderr,
                      "prefill time: %.2f s = blocked on device %.2f (device busy %.2f) + blocked on expert reads %.2f + other host work %.2f; "
-                     "%.1f launches and %.2f syncs per prompt token%s\n",
-                     tpf, tm_pre.wait, tm_pre.gpu, tm_pre.io, tpf - tm_pre.wait - tm_pre.io, tm_pre.launches / np, tm_pre.syncs / np,
+                     "%.1f launches and %.2f syncs per prompt token; n-gram rows %.2f s of the host work%s\n",
+                     tpf, tm_pre.wait, tm_pre.gpu, tm_pre.io, tpf - tm_pre.wait - tm_pre.io, tm_pre.launches / np, tm_pre.syncs / np, ngram_pre,
                      prof_p ? " (profile mode: one command buffer per kernel)" : "");
         if (prof_p && !prefill_kernels.empty()) {
             std::vector<std::pair<double, std::string>> ks;

@@ -719,10 +719,26 @@ int CpuModel::engram_dim() const { return (cfg_.ple_ngram - 1) * cfg_.ple_heads 
 
 // table rows of the hashed n-grams ending at pos (records tok in the history); e: engram_dim() floats
 void CpuModel::engram_gather(int pos, int32_t tok, float* eo) {
-    const int pd = cfg_.ple_dim, N = cfg_.ple_ngram, hp = cfg_.ple_heads;
-    const int nh = (N - 1) * hp, E = nh * pd;
     if ((int)eg_hist_.size() <= pos) eg_hist_.resize((size_t)pos + 1, 0);
     eg_hist_[(size_t)pos] = tok;
+    engram_rows(pos, eo);
+}
+
+void CpuModel::engram_gather_many(int pos0, const int32_t* toks, int n, float* out) {
+    if (n <= 0) return;
+    const double t0 = now_sec();
+    if ((int)eg_hist_.size() < pos0 + n) eg_hist_.resize((size_t)(pos0 + n), 0);
+    for (int t = 0; t < n; ++t) eg_hist_[(size_t)(pos0 + t)] = toks[t];
+    const size_t E = (size_t)engram_dim();
+    auto body = [&](int64_t b, int64_t e, int) { for (int64_t t = b; t < e; ++t) engram_rows(pos0 + (int)t, out + (size_t)t * E); };
+    if (pool_ && n >= 8) pool_->parallel_for(n, body);
+    else body(0, n, 0);
+    host_eg_s += now_sec() - t0;
+}
+
+void CpuModel::engram_rows(int pos, float* eo) {
+    const int pd = cfg_.ple_dim, N = cfg_.ple_ngram, hp = cfg_.ple_heads;
+    const int nh = (N - 1) * hp, E = nh * pd;
     // Token `shift` steps back; crossing the start of the sequence, or (eg_eos reset) passing a
     // ple.eos_token_id token, gives the pad id (Megatron-Bridge docs: "Token shift steps back, or
     // eos_token_id when that crosses a segment start").
@@ -808,6 +824,74 @@ void CpuModel::engram_apply(int il, int pos, const float* k, const float* v, flo
         }
         H[ch] += silu(y) + u[(size_t)ch];
     }
+}
+
+// round 33: engram_apply for nt tokens at once, on all pool threads, same arithmetic per token.
+// Pass 1: gate, u and the normed value c of every token (independent). Pass 2: the causal conv
+// reads c of this chunk or, before pos0, the ring. Then the ring takes the chunk's last c rows.
+void CpuModel::engram_apply_many(int il, int pos0, int nt, const float* Kk, const float* Vv, float* Hh) {
+    const LayerDesc& L = cfg_.layers[il];
+    const int n = cfg_.hc_n, d = cfg_.n_embd, K = cfg_.ple_convk, dil = cfg_.ple_dil;
+    const size_t nd = (size_t)n * d;
+    const int64_t eos = cfg_.ple_eos;
+    const GTensor *wq = L.get("eg_norm_q"), *wk = L.get("eg_norm_k"), *wc = L.get("eg_norm_c");
+    const std::vector<float>&vq = vec(wq), &vk = vec(wk), &vc = vec(wc), &cw = vec(L.get("eg_conv"));
+    const float aq = zero_centred(wq) ? 1.f : 0.f, ak = zero_centred(wk) ? 1.f : 0.f, ac = zero_centred(wc) ? 1.f : 0.f;
+    auto rms = [&](const float* x) {
+        double ss = 0;
+        for (int i = 0; i < d; ++i) ss += (double)x[i] * x[i];
+        return 1.0f / std::sqrt((float)(ss / d) + cfg_.rms_eps);
+    };
+    std::vector<float> U((size_t)nt * nd), C((size_t)nt * nd);
+    auto pass1 = [&](int64_t tb, int64_t te, int) {
+        for (int64_t t = tb; t < te; ++t) {
+            const float* H = Hh + (size_t)t * nd;
+            const float* k = Kk + (size_t)t * nd;
+            const float* v = Vv + (size_t)t * d;
+            float* u = &U[(size_t)t * nd];
+            float* cur = &C[(size_t)t * nd];
+            for (int m = 0; m < n; ++m) {
+                const float* h = H + (size_t)m * d;
+                const float* km = &k[(size_t)m * d];
+                const float sh = rms(h), sk = rms(km);
+                double dot = 0;
+                for (int i = 0; i < d; ++i)
+                    dot += (double)(h[i] * sh * (vq[(size_t)m * d + i] + aq)) * (km[i] * sk * (vk[(size_t)m * d + i] + ak));
+                double sc = dot / std::sqrt((double)d);
+                if (cfg_.eg_signed_sqrt) sc = sc < 0 ? -std::sqrt(-sc) : std::sqrt(sc);
+                const float al = sigm((float)sc);
+                float* um = &u[(size_t)m * d];
+                for (int i = 0; i < d; ++i) um[i] = al * v[i];
+                const float su = rms(um);
+                for (int i = 0; i < d; ++i) cur[(size_t)m * d + i] = um[i] * su * (vc[(size_t)m * d + i] + ac);
+            }
+        }
+    };
+    auto pass2 = [&](int64_t tb, int64_t te, int) {
+        for (int64_t t = tb; t < te; ++t) {
+            const int pos = pos0 + (int)t;
+            int seg0 = 0;
+            if (cfg_.eg_reset_eos && eos >= 0)
+                for (int p = pos; p > 0 && p > pos - (K - 1) * dil; --p)
+                    if ((int64_t)eg_hist_[(size_t)(p - 1)] == eos) { seg0 = p; break; }
+            float* H = Hh + (size_t)t * nd;
+            const float* u = &U[(size_t)t * nd];
+            for (size_t ch = 0; ch < nd; ++ch) {
+                float y = 0;
+                for (int j = 0; j < K; ++j) {
+                    const int p = pos - (K - 1 - j) * dil;
+                    if (p < seg0) continue;
+                    const float cv = p >= pos0 ? C[(size_t)(p - pos0) * nd + ch] : eg_ring_[(size_t)(p % eg_ring_n_) * nd + ch];
+                    y += cw[ch * K + j] * cv;
+                }
+                H[ch] += silu(y) + u[ch];
+            }
+        }
+    };
+    if (pool_ && nt >= 8) { pool_->parallel_for(nt, pass1); pool_->parallel_for(nt, pass2); }
+    else { pass1(0, nt, 0); pass2(0, nt, 0); }
+    for (int t = std::max(0, nt - eg_ring_n_); t < nt; ++t)
+        std::memcpy(&eg_ring_[(size_t)((pos0 + t) % eg_ring_n_) * nd], &C[(size_t)t * nd], nd * 4);
 }
 
 void CpuModel::forward(int32_t tok, int pos, bool want_logits) {

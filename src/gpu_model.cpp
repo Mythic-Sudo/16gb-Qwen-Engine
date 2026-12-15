@@ -626,7 +626,11 @@ void GpuModel::engram_dev(int il, const int32_t* toks, int pos0, int nt) {
     const int T = ch ? nt : 1;
     const float *K = (ch ? PEGK_ : EGK_).as<float>(), *V = (ch ? PEGV_ : EGV_).as<float>();
     float* H = (ch ? PH_ : H_).as<float>();
-    for (int t = 0; t < T; ++t) engram_apply(il, pos0 + t, K + (size_t)t * nd, V + (size_t)t * d, H + (size_t)t * nd);
+    const double t0 = now_sec();
+    if (ch && gopt_.eg_parallel) engram_apply_many(il, pos0, T, K, V, H);
+    else
+        for (int t = 0; t < T; ++t) engram_apply(il, pos0 + t, K + (size_t)t * nd, V + (size_t)t * d, H + (size_t)t * nd);
+    if (ch) host_eg_s += now_sec() - t0;
     (void)toks;
 }
 
@@ -1668,9 +1672,11 @@ void GpuModel::prefill_super(const int32_t* toks, int n, int pos0) {
         const uint64_t rb = qrow_bytes(te->type, te->ne[0]);
         float* Hs = HS_.as<float>();
         float* cs0 = CSS_.as<float>();
-        for (int t = 0; t < n; ++t) {
+        const uint8_t* tdata = file_.tensor_data(*te);  // map once; the rows below read it on all threads
+        auto init_rows = [&](int64_t tb, int64_t te_, int) {
+        for (int t = (int)tb; t < (int)te_; ++t) {
             float* h = Hs + (size_t)t * nd;
-            dequant_row(te->type, file_.tensor_data(*te) + (uint64_t)toks[t] * rb, h, d);
+            dequant_row(te->type, tdata + (uint64_t)toks[t] * rb, h, d);
             for (int r = 1; r < hn; ++r) {
                 if (c.hc_init_copy) std::memcpy(h + (size_t)r * d, h, (size_t)d * 4);
                 else std::memset(h + (size_t)r * d, 0, (size_t)d * 4);
@@ -1683,8 +1689,11 @@ void GpuModel::prefill_super(const int32_t* toks, int n, int pos0) {
                     cs[rd / 2 + i] = (float)std::sin(th);
                 }
             }
-            if (dev_eg_) engram_gather(pos0 + t, toks[t], EGS_.as<float>() + (size_t)t * engram_dim());
         }
+        };
+        if (pool_ && n >= 64) pool_->parallel_for(n, init_rows);
+        else init_rows(0, n, 0);
+        if (dev_eg_) engram_gather_many(pos0, toks, n, EGS_.as<float>());
     }
     const int nch = (n + P - 1) / P;
     for (int ch = 0; ch < nch; ++ch) {
@@ -1783,8 +1792,7 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
                 if (r == 0 || c.hc_init_copy) std::memcpy(dst, X + (size_t)t * d, (size_t)d * 4);
                 else std::memset(dst, 0, (size_t)d * 4);
             }
-        if (dev_eg_)
-            for (int t = 0; t < nt; ++t) engram_gather(pos0 + t, toks[t], PEGE_.as<float>() + (size_t)t * engram_dim());
+        if (dev_eg_) engram_gather_many(pos0, toks, nt, PEGE_.as<float>());
     }
     for (int il = 0; il < c.n_layer; ++il) prefill_layer(il, toks, nt, pos0);
     const uint32_t nvoc = (uint32_t)output_.rows;

@@ -149,6 +149,9 @@ library. Python is used for tooling and tests only.
 - Checking a lower-precision kernel by teacher-forced perplexity and by whether changed greedy
   choices are near-ties (small top-1 vs top-2 logit gap): the user's rule for this project and
   common practice in quantization evaluation; own code.
+- Splitting a causal depthwise convolution over a sequence into an independent per-token pass and
+  a pass that reads earlier tokens' inputs (so both run in parallel): standard practice for
+  convolution layers in sequence models; own code.
 
 ## Assumptions (to be checked against the round 1 dump)
 

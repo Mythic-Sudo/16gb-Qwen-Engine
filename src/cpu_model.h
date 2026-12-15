@@ -28,7 +28,7 @@ struct CpuOptions {
     bool page_cache = true;       // slot cache reads go through the OS file cache (reclaimable, not process
                                   // memory), so a re-read of an evicted expert often skips the SSD; false: F_NOCACHE
     bool prefill_demote = true;   // after a prompt, let decode guesses displace the experts the prompt loaded
-    int prompt_stream = 0;        // round 30: prompt reads do not displace the decode working set (no demote)
+    int prompt_stream = 1;        // round 30: prompt reads do not displace the decode working set (no demote); default since round 33 (round 31 Mac: +300 agent turn first token 3.9 s vs 9.1 off)
     int tail_warm = -1;           // after a prompt (with demote): -1 off; 0 = keep the experts the prompt's last
                                   // 256 tokens used ranked above the rest; N > 0 = also read up to N of the
                                   // most used missing ones per layer in the background
@@ -97,6 +97,7 @@ public:
     int32_t mtp_draft(const MtpVariant& v, int vi, int32_t next, int pos, int slot);
     std::vector<float> last_H_;  // streams after the last layer of the last forward (gated residual)
     bool keep_streams = false;   // device path: copy them back after each token (MTP tests)
+    double ngram_s() const { return host_eg_s; }  // host seconds reading n-gram rows in prompts
 
 protected:
     struct KVLayer {
@@ -143,6 +144,12 @@ protected:
     void engram(int il, int pos, int32_t tok, std::vector<float>& H);
     int engram_dim() const;
     void engram_gather(int pos, int32_t tok, float* e);
+    // round 33: the rows of n tokens at once, read on all pool threads (each row is a small random
+    // read of the n-gram table; one at a time they kept the host busy through long prompts)
+    void engram_gather_many(int pos0, const int32_t* toks, int n, float* out);
+    void engram_rows(int pos, float* e);
+    void engram_apply_many(int il, int pos0, int nt, const float* K, const float* V, float* H);   // rows for pos from the recorded history (thread-safe)
+    double host_eg_s = 0;                  // host seconds in n-gram row reads (prompts)
     void engram_apply(int il, int pos, const float* k, const float* v, float* H);
     bool engram_at(int il) const;
     std::vector<int32_t> eg_hist_;  // token at each position (n-gram keys)

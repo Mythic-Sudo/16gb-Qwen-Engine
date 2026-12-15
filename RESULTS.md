@@ -637,6 +637,26 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 113 (round 33, unmeasured on Metal)
+
+- Round 31 on the Mac (coordinator's relay): warm 64k decode 21.2 t/s best (47.1 ms: busy 32.2,
+  reads 10.5), kernel 8 alone 21.1, kernel 7 20.3. After the real 60k prompt 12.8 t/s (busy 43.2,
+  reads 29.3). Agent turn +300: 4.22 s to first token (device 2.06, reads 1.85); +2000: 12.90 s
+  (device 10.8). 60k prompt 255 t/s (235 s, 44 s host). 2.5k prompt 391 t/s, short decode 23.0,
+  peak 7.43 GB, ppl 2.74, all id checks same. Prompt stream on: 2.5k agent turns first token
+  3.93 / 3.80 s vs 9.13 / 5.23 off. 64x128 tiles: GEMM faster (iq3_s 7.04 vs 6.04 TFLOP/s) but the
+  2.5k prompt slower (317 vs 391 t/s). pipe-moe 2 raised device busy (31.3 -> 34.8 ms) and slowed
+  short decode (23.0 -> 22.1). Concurrent encoder no gain. qe-gpu test at 64k: attd16s8p 6.2 ms
+  per 10 layers, attn_dec4 (float) 7.1 ms.
+- Reading: with --pipe-moe 2 the command buffer waits on an event while the host reads experts, so
+  read stalls count as device busy; the 43 ms after the prompt is mostly expert reads. Off.
+- 113: --prompt-stream 1 default. Prompt n-gram memory (gate, value norm, causal conv) over all
+  host threads in two passes (--eg-parallel, default 1); the n-gram table rows are read in
+  parallel too, and the token embedding rows. Shim: logits bit-identical with 0 and 1, also with
+  64- and 10-token chunks (the conv reads the ring across chunks).
+- Quality gate now tries kernel 4 (float) and the two fastest kernels from qe-gpu test.
+- 7.5 GB expert cache without the OS file cache, on the 64k decode and two agent turns.
+
 ## Iteration 112 (round 32, quality gate, unmeasured on Metal)
 
 - User rule (2026-12-15): no quality loss from the model. A speed change becomes default only if

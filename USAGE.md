@@ -39,6 +39,15 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 33 run (supersedes rounds 2 to 32)
+
+    git pull && ./run_round33.sh /path/to/model-00001-of-00002.gguf
+
+Round 32's quality gate (now also float kernel 4), prompt n-gram memory on all host threads
+(`--eg-parallel 0` = one thread), and a 7.5 GB expert cache without the OS file cache
+(`--no-page-cache --expert-cache-gb 7.5`). Prompt stream is on by default. About 18 to 22 minutes,
+an estimate.
+
 ## Round 32 run (supersedes rounds 2 to 31)
 
     git pull && ./run_round32.sh /path/to/model-00001-of-00002.gguf
