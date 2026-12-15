@@ -998,6 +998,53 @@ kernel void gr_post_norm(device float* H [[buffer(0)]], device const float* w [[
     for (uint k = lane; k < a.d; k += 32) y[k] = h[k] * sc * (wr[k] + a.add);
 }
 
+// Decode versions of gr_norm / gr_post_norm: 256 threads per (token, stream) row instead of 32, so
+// one token's 4 rows of 2048 do not run as 4 lone simdgroups (round 12 Mac: 32 us per launch).
+// Threadgroup memory: 8 floats.
+kernel void gr_norm_w(device const float* H [[buffer(0)]], device const float* w [[buffer(1)]], device float* xn [[buffer(2)]],
+                      constant GrArgs& a [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], threadgroup float* red [[threadgroup(0)]]) {
+    device const float* h = H + ulong(row) * a.d;
+    device const float* wr = w + ulong(row % a.n) * a.d;
+    device float* y = xn + ulong(row) * a.d;
+    float s = 0;
+    for (uint i = tid; i < a.d; i += 256) s += h[i] * h[i];
+    s = simd_sum(s);
+    if (lane == 0) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s = 0;
+    for (uint j = 0; j < 8; ++j) s += red[j];
+    const float sc = rsqrt(s / float(a.d) + a.eps);
+    for (uint i = tid; i < a.d; i += 256) y[i] = h[i] * sc * (wr[i] + a.add);
+}
+
+kernel void gr_post_norm_w(device float* H [[buffer(0)]], device const float* w [[buffer(1)]], device float* xn [[buffer(2)]],
+                           constant GrArgs& a [[buffer(3)]], device const float* wg [[buffer(4)]], device const float* t [[buffer(5)]],
+                           uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                           threadgroup float* red [[threadgroup(0)]]) {
+    const uint tok = row / a.n, i = row - tok * a.n;
+    device float* h = H + ulong(row) * a.d;
+    device const float* wr = w + ulong(i) * a.d;
+    device const float* tr = t + ulong(tok) * a.d;
+    device float* y = xn + ulong(row) * a.d;
+    const float gi = wg[ulong(tok) * a.n + i];
+    float s = 0;
+    for (uint k = tid; k < a.d; k += 256) {
+        const float v = h[k] + gi * tr[k];
+        h[k] = v;
+        s += v * v;
+    }
+    s = simd_sum(s);
+    if (lane == 0) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s = 0;
+    for (uint j = 0; j < 8; ++j) s += red[j];
+    const float sc = rsqrt(s / float(a.d) + a.eps);
+    for (uint k = tid; k < a.d; k += 256) y[k] = h[k] * sc * (wr[k] + a.add);
+}
+
 // threads 0..R-1: r = silu(dinv * dw[roff + j]); threads R..R+n-1: write gates
 kernel void gr_gate(device const float* dw [[buffer(0)]], device float* r [[buffer(1)]], device float* wg [[buffer(2)]],
                     constant GrArgs& a [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {

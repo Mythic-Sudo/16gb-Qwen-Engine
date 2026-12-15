@@ -1,10 +1,17 @@
 # HANDOFF
 
-State after round 15 (2026-12-15, iterations 0 to 87). Code lives in the private GitHub repo
+State after round 16 (2026-12-15, iterations 0 to 91). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
 ### What changed since round 11, and what is untested
+
+- Round 16: tile shape 1 (64x32) is the default again (round 12 Mac: 161 t/s vs 66 t/s for 64x64).
+  `--moe-span 2048`: inside a super-chunk span, the MoE of each layer runs once over 2048 prompt
+  tokens (2 chunks of 1024) so each expert is read once per 2048 tokens; `--moe-span 0` is round 15.
+  Decode attention on attn_mma4 (`--no-mma-decode` is the flash kernel), aimed at the 10 t/s decode
+  after a 20k prompt. Decode residual norms with 256 threads a row (`--no-wide-norm`). Shim tests
+  pass; untested on Metal: everything, including the extra workspace for moe-span (about 0.4 GB).
 
 - Round 15: `--tensor-gemm` (off by default), Metal 4 tensor-op prompt GEMM in kernels_mpp.metal,
   compiled apart on first use (`QE_NO_TENSOR_OPS=1` skips it). Entirely untested: compile, results,

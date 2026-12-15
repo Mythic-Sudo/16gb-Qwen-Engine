@@ -39,6 +39,16 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 16 run (one command, short by default, supersedes rounds 2 to 15)
+
+    git pull && ./run_round16.sh /path/to/model-00001-of-00002.gguf
+    tail -F results/live.txt      # generated text, word by word, in another terminal
+
+New flags for qe run, qe ppl and qe-server: `--moe-span N` (prompt MoE over N tokens at once,
+default 2048, 0 = per chunk), `--no-mma-decode` (decode attention on the flash kernel),
+`--no-wide-norm` (decode residual norms with one simdgroup a row). `--tile-shape` default is 1.
+Paste back `results/round16_*/summary.txt`.
+
 ## Round 15 run (one command, short by default, supersedes rounds 2 to 14)
 
     git pull && ./run_round15.sh /path/to/model-00001-of-00002.gguf

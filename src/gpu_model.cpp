@@ -306,24 +306,32 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     // prefill workspace: rows for one prompt chunk (pages are committed when first touched)
     pchunk_ = std::max(0, std::min(g.prefill_chunk, nctx));
     if (pchunk_ > 1) {
-        const size_t P = (size_t)pchunk_, PK = P * topk;
+        const size_t P = (size_t)pchunk_;
+        // MoE rows: a whole MoE group of a layer-major span when that is on, else one chunk
+        moe_span_ = 0;
+        if (dev_gr_ && g.super_chunk > pchunk_ && g.moe_span > pchunk_) {
+            const int sup = (int)std::min<int64_t>(g.super_chunk / (int64_t)P * (int64_t)P, nctx);
+            moe_span_ = std::min(g.moe_span / pchunk_ * pchunk_, sup);
+            if (moe_span_ <= pchunk_) moe_span_ = 0;
+        }
+        const size_t PM = moe_span_ > 0 ? (size_t)moe_span_ : P, PK = PM * topk;
         int64_t qrow = 1;
         for (const LayerDesc& L : c.layers) if (L.kind == LayerKind::FULL_ATTN) qrow = std::max<int64_t>(qrow, lw_[L.il].wq.rows);
-        PX_ = dev_->alloc(P * d * 4); PA_ = dev_->alloc(P * d * 4); PB_ = dev_->alloc(P * d * 4); PT_ = dev_->alloc(P * d * 4);
+        PX_ = dev_->alloc(P * d * 4); PA_ = dev_->alloc(P * d * 4); PB_ = dev_->alloc(PM * d * 4); PT_ = dev_->alloc(PM * d * 4);
         PQ_ = dev_->alloc(P * qrow * 4); PK_ = dev_->alloc(P * nkv * hd * 4 + 4); PV_ = dev_->alloc(P * nkv * hdv * 4 + 4);
         PO_ = dev_->alloc(P * nh * hdv * 4 + 4); PCS_ = dev_->alloc(P * std::max(1, c.rope_dims) * 4);
         PPROJ_ = dev_->alloc(P * max_proj * 4); PZ_ = dev_->alloc(P * nv * dv * 4 + 4); PBA_ = dev_->alloc(P * 2 * nv * 4 + 4);
-        PO2_ = dev_->alloc(P * nv * dv * 4 + 4); PRL_ = dev_->alloc(P * E * 4); PIDS_ = dev_->alloc(PK * 4);
-        PWTS_ = dev_->alloc(PK * 4); PSG_ = dev_->alloc(P * 4);
+        PO2_ = dev_->alloc(P * nv * dv * 4 + 4); PRL_ = dev_->alloc(PM * E * 4); PIDS_ = dev_->alloc(PK * 4);
+        PWTS_ = dev_->alloc(PK * 4); PSG_ = dev_->alloc(PM * 4);
         PHG_ = dev_->alloc(PK * 2 * max_ff * 4); PHU_ = dev_->alloc(PK * max_ff * 4); PHS_ = dev_->alloc(PK * max_ff * 4);
-        PYS_ = dev_->alloc((PK + P) * d * 4);
+        PYS_ = dev_->alloc((PK + PM) * d * 4);
         IDN_ = dev_->alloc(PK * 4); GD_ = dev_->alloc(16); XT_ = dev_->alloc(PK * 4); XP_ = dev_->alloc(PK * 4);
         GRP_ = dev_->alloc((size_t)E * 8 + 8); GOFF_ = dev_->alloc((size_t)3 * E * 8 + 8);
         for (size_t i = 0; i < PK; ++i) IDN_.as<uint32_t>()[i] = (uint32_t)i;
         if (dev_gr_) {
             const size_t nd = (size_t)c.hc_n * d;
             PH_ = dev_->alloc(P * nd * 4); PXN_ = dev_->alloc(P * nd * 4); PG_ = dev_->alloc(P * nd * 4);
-            PDW_ = dev_->alloc(P * gr_rows_ * 4); PR_ = dev_->alloc(P * gr_rank_ * 4); PWG_ = dev_->alloc(P * c.hc_n * 4 + 4);
+            PDW_ = dev_->alloc(P * gr_rows_ * 4); PR_ = dev_->alloc(P * gr_rank_ * 4); PWG_ = dev_->alloc(PM * c.hc_n * 4 + 4);  // write gates live from the MoE input to its residual step
             if (dev_eg_) {
                 PEGE_ = dev_->alloc(P * engram_dim() * 4); PEGK_ = dev_->alloc(P * nd * 4); PEGV_ = dev_->alloc(P * d * 4);
             }
@@ -337,6 +345,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
             CSS_ = dev_->alloc(S * std::max(1, c.rope_dims) * 4);
             if (dev_eg_) EGS_ = dev_->alloc(S * engram_dim() * 4);
             GDS_ = dev_->alloc((S / P + 1) * 16);
+            if (moe_span_ > 0) GDM_ = dev_->alloc((S / (size_t)moe_span_ + 1) * 16);
         }
         if (g.seq_kernels) {
             if (conv_dim > 0) PDX_ = dev_->alloc(P * (size_t)conv_dim * 4 + 4);
@@ -502,18 +511,21 @@ void GpuModel::gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt
                (uint32_t)(c.hc_read_first ? R : 0), has_w ? 1u : 0u, c.hc_div ? inv : 1.0f,
                (write_gates ? c.gr_sum : c.out_sum) ? 1.0f : inv, c.rms_eps, g.add, (uint32_t)rows};
     if (post_pend_ && post_nt_ != nt) gr_flush_post();
+    const bool wide = !ch && gopt_.wide_norm && dev_->has_kernel("gr_norm_w") && dev_->has_kernel("gr_post_norm_w");  // decode: 256 threads a row
     if (post_pend_) {
         Launch l;
-        l.fn = "gr_post_norm";
+        l.fn = wide ? "gr_post_norm_w" : "gr_post_norm";
         l.args = {B(H), B(arena_, g.norm.off), B(XN), V(ga), B(WG), B(*post_pend_)};
         l.grid[0] = (uint32_t)(n * T);
+        if (wide) { l.tg[0] = 256; l.tg_mem = 32; }
         dev_->launch(l);
         post_pend_ = nullptr;
     } else {
         Launch l;
-        l.fn = "gr_norm";
+        l.fn = wide ? "gr_norm_w" : "gr_norm";
         l.args = {B(H), B(arena_, g.norm.off), B(XN), V(ga)};
         l.grid[0] = (uint32_t)(n * T);
+        if (wide) { l.tg[0] = 256; l.tg_mem = 32; }
         dev_->launch(l);
     }
     if (ch) gemm(g.down, XN, (uint32_t)(n * d), DW, 0, (uint32_t)rows, nt);
@@ -739,7 +751,27 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     }
     const uint32_t T = (uint32_t)pos + 1, chunk = (uint32_t)gopt_.attn_chunk, nch = (T + chunk - 1) / chunk;
     QE_CHECK((int)nch <= max_chunks_, "position past the context");
-    if (flash_ok()) {
+    std::string dmma;
+    if (gopt_.mma_decode && gopt_.mma_attn > 0 && nh % std::max(1, nkv) == 0 && nh / std::max(1, nkv) <= 8 && hd == hdv) {
+        dmma = "attn_mma4_" + std::to_string(hd);
+        if (!dev_->has_kernel(dmma) || dev_->max_threads(dmma) < 128) dmma.clear();
+    }
+    if (!dmma.empty()) {
+        // one query token: the 8 query heads of a kv head are the rows of the matrix products; each
+        // threadgroup takes one 64-key chunk (round 12 Mac: the per-lane kernel took 3.6 ms a layer at 20k)
+        Launch l;
+        l.fn = dmma;
+        AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T, chunk, 1.0f / std::sqrt((float)hd), qstride};
+        l.args = {B(*q.b, q.off), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(po_), B(pml_), V(aa), V(SeqArgsH{1, 0, nch, 0})};
+        l.grid[0] = (uint32_t)nkv;
+        l.grid[1] = nch;
+        l.grid[2] = 1;
+        l.tg[0] = 128;
+        l.tg_mem = (uint32_t)(16 * std::max(hd, hdv) + 4 * 320) * 4;
+        dev_->launch(l);
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "gpu: matrix-unit decode attention (%s, %u keys per threadgroup)\n", dmma.c_str(), chunk); }
+    } else if (flash_ok()) {
         Launch l;
         l.fn = "attn_flash";
         AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T, chunk, 1.0f / std::sqrt((float)hd), qstride};
@@ -1425,7 +1457,12 @@ void GpuModel::prefill_super(const int32_t* toks, int n, int pos0) {
     flush();  // device idle: the host writes below are safe
     tile_ok_ = true;
     static bool said = false;
-    if (!said) { said = true; std::fprintf(stderr, "gpu: prompt runs layer by layer over spans of up to %d tokens\n", super_); }
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "gpu: prompt runs layer by layer over spans of up to %d tokens", super_);
+        if (moe_span_ > 0) std::fprintf(stderr, ", MoE over %d tokens at once", moe_span_);
+        std::fprintf(stderr, "\n");
+    }
     {
         const GTensor* te = c.gt("tok_embd");
         const uint64_t rb = qrow_bytes(te->type, te->ne[0]);
@@ -1454,18 +1491,52 @@ void GpuModel::prefill_super(const int32_t* toks, int n, int pos0) {
         GDS_.as<uint32_t>()[ch * 4 + 0] = 0;
         GDS_.as<uint32_t>()[ch * 4 + 1] = (uint32_t)std::min(P, n - ch * P);
     }
-    const DBuf sPH = PH_, sPCS = PCS_, sPEGE = PEGE_, sGD = GD_;
-    for (int il = 0; il < c.n_layer; ++il)
-        for (int ch = 0; ch < nch; ++ch) {
-            const int t0 = ch * P, nt = std::min(P, n - t0);
-            PH_ = view_of(HS_, (uint64_t)t0 * nd * 4, (size_t)nt * nd * 4);
-            PCS_ = view_of(CSS_, (uint64_t)t0 * std::max(rd, 1) * 4, (size_t)nt * rdc * 4);
-            if (dev_eg_) PEGE_ = view_of(EGS_, (uint64_t)t0 * engram_dim() * 4, (size_t)nt * engram_dim() * 4);
-            GD_ = view_of(GDS_, (uint64_t)ch * 16, 16);
-            prefill_layer(il, toks + t0, nt, pos0 + t0);
-            gr_flush_post();  // a deferred residual step belongs to this chunk's streams
+    const int M = moe_span_ > 0 ? moe_span_ : P, ngr = (n + M - 1) / M;  // MoE groups: whole chunks
+    for (int gi = 0; gi < ngr && moe_span_ > 0; ++gi) {
+        GDM_.as<uint32_t>()[gi * 4 + 0] = 0;
+        GDM_.as<uint32_t>()[gi * 4 + 1] = (uint32_t)std::min(M, n - gi * M);
+    }
+    const DBuf sPH = PH_, sPCS = PCS_, sPEGE = PEGE_, sGD = GD_, sPB = PB_, sPT = PT_, sPWG = PWG_;
+    auto views = [&](int ch, int g0) {  // chunk ch of the MoE group starting at token g0
+        const int t0 = ch * P, nt = std::min(P, n - t0);
+        PH_ = view_of(HS_, (uint64_t)t0 * nd * 4, (size_t)nt * nd * 4);
+        PCS_ = view_of(CSS_, (uint64_t)t0 * std::max(rd, 1) * 4, (size_t)nt * rdc * 4);
+        if (dev_eg_) PEGE_ = view_of(EGS_, (uint64_t)t0 * engram_dim() * 4, (size_t)nt * engram_dim() * 4);
+        GD_ = view_of(GDS_, (uint64_t)ch * 16, 16);
+        PB_ = view_of(sPB, (uint64_t)(t0 - g0) * d * 4, (size_t)nt * d * 4);
+        PT_ = view_of(sPT, (uint64_t)(t0 - g0) * d * 4, (size_t)nt * d * 4);
+        PWG_ = view_of(sPWG, (uint64_t)(t0 - g0) * hn * 4, (size_t)nt * hn * 4);
+        return nt;
+    };
+    for (int il = 0; il < c.n_layer; ++il) {
+        if (moe_span_ <= 0) {
+            for (int ch = 0; ch < nch; ++ch) {
+                const int nt = views(ch, ch * P);
+                prefill_layer(il, toks + ch * P, nt, pos0 + ch * P);
+                gr_flush_post();  // a deferred residual step belongs to this chunk's streams
+            }
+            continue;
         }
-    PH_ = sPH; PCS_ = sPCS; PEGE_ = sPEGE; GD_ = sGD;
+        // each MoE group: the mixers of its chunks, one MoE over all their tokens, then the residual steps
+        for (int gi = 0; gi < ngr; ++gi) {
+            const int g0 = gi * M, gn = std::min(M, n - g0), ch0 = g0 / P, ch1 = (g0 + gn + P - 1) / P;
+            for (int ch = ch0; ch < ch1; ++ch) {
+                const int nt = views(ch, g0);
+                prefill_layer(il, toks + ch * P, nt, pos0 + ch * P, 1);
+                gr_flush_post();
+            }
+            PB_ = view_of(sPB, 0, (size_t)gn * d * 4);
+            PT_ = view_of(sPT, 0, (size_t)gn * d * 4);
+            GD_ = view_of(GDM_, (uint64_t)gi * 16, 16);
+            moe_batch(il, gn);
+            for (int ch = ch0; ch < ch1; ++ch) {
+                const int nt = views(ch, g0);
+                prefill_layer(il, toks + ch * P, nt, pos0 + ch * P, 2);
+                gr_flush_post();
+            }
+        }
+    }
+    PH_ = sPH; PCS_ = sPCS; PEGE_ = sPEGE; GD_ = sGD; PB_ = sPB; PT_ = sPT; PWG_ = sPWG;
     flush();
     tile_ok_ = false;
     stats.tokens += (uint64_t)n;
@@ -1539,13 +1610,18 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
 }
 
 // one layer of a prompt chunk (rows in the P* buffers; streams in PH_ on the gated-residual path)
-void GpuModel::prefill_layer(int il, const int32_t* toks, int nt, int pos0) {
+void GpuModel::prefill_layer(int il, const int32_t* toks, int nt, int pos0, int part) {
     const ArchConfig& c = cfg_;
     const int d = c.n_embd;
     const int rd = std::min(c.rope_dims, c.hd_k);
     const int nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v, nv = c.ssm_nv, dv = c.ssm_dv;
     const LayerDesc& L = c.layers[il];
     const LayerW& w = lw_[il];
+    if (part == 2) {  // after a span-wide MoE: this chunk's residual step and n-gram memory
+        gr_post_dev(PT_, nt);
+        if (!c.eg_before && engram_at(il)) host_engram_rows(il, toks, pos0, nt);
+        return;
+    }
     if (dev_gr_) {
         if (c.eg_before && engram_at(il)) host_engram_rows(il, toks, pos0, nt);
         gr_pre_dev(w.gr_attn, PA_, true, nt);
@@ -1599,6 +1675,7 @@ void GpuModel::prefill_layer(int il, const int32_t* toks, int nt, int pos0) {
     if (dev_gr_) {
         gr_post_dev(PT_, nt);
         gr_pre_dev(w.gr_ffn, PB_, true, nt);
+        if (part == 1) return;  // the caller runs the MoE over several chunks
         moe_batch(il, nt);
         gr_post_dev(PT_, nt);
         if (!c.eg_before && engram_at(il)) host_engram_rows(il, toks, pos0, nt);
@@ -1811,7 +1888,12 @@ double GpuModel::extra_workspace_bytes() const {
     if (P >= 2 && c.hc_n > 1 && gopt_.super_chunk > P)
         sup = std::floor(gopt_.super_chunk / P) * P * 4.0 * (c.hc_n * c.n_embd + std::max(1, c.rope_dims) +
                                                             (c.engram() ? (c.ple_ngram - 1.0) * c.ple_heads * c.ple_dim : 0.0));
-    return P < 2 ? 0 : P * 4 * (K * (4 * ff + c.n_embd) + 20.0 * c.n_embd + c.n_expert + 4 * K + gr) + sup;
+    double moe = 0;  // MoE rows beyond one chunk when the MoE runs over several chunks of a span
+    if (P >= 2 && c.hc_n > 1 && gopt_.super_chunk > P && gopt_.moe_span > P) {
+        const double M = std::min(std::floor(gopt_.moe_span / P) * P, std::floor(gopt_.super_chunk / P) * P);
+        if (M > P) moe = (M - P) * 4 * (K * (4 * ff + c.n_embd) + 3.0 * c.n_embd + c.n_expert + 5 * K + 1);
+    }
+    return P < 2 ? 0 : P * 4 * (K * (4 * ff + c.n_embd) + 20.0 * c.n_embd + c.n_expert + 4 * K + gr) + sup + moe;
 }
 
 bool GpuModel::fake_past(int n, int32_t tok) {

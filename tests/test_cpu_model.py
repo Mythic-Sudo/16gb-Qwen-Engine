@@ -420,6 +420,8 @@ def main():
                                     (True, ["--gpu-shim", "--prefill-chunk", "5", "--super-chunk", "10"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "5", "--super-chunk", "15", "--expert-cache-gb", "0.0001"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "5", "--super-chunk", "0"], False),
+                                    (True, ["--gpu-shim", "--prefill-chunk", "5", "--super-chunk", "15", "--moe-span", "10"], False),
+                                    (True, ["--gpu-shim", "--prefill-chunk", "5", "--super-chunk", "10", "--moe-span", "0"], False),
                                     (True, ["--gpu-shim", "--event-moe"], False),
                                     (True, ["--gpu-shim", "--event-moe", "--expert-cache-gb", "0.0001"], False),
                                     (True, ["--gpu-shim", "--event-moe", "--expert-cache-gb", "0.0001", "--no-overlap-io"], False),

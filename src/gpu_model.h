@@ -16,7 +16,7 @@ struct GpuOptions {
     bool tile_gemm = true;    // tiled simdgroup-matrix GEMM for prompt chunks where the format has one
     bool tensor_gemm = false; // prompt GEMMs on Metal 4 tensor operations (kernels_mpp.metal) where they compile
     int tensor_gemm_min = 16; // ... for groups that average at least this many tokens
-    int tile_shape = 2;       // 0: 32x32 tiles; 1: 64 rows x 32 tokens; 2: 64x32 for small groups (experts), 64x64 when a group averages 48+ tokens
+    int tile_shape = 1;       // 0: 32x32 tiles; 1: 64 rows x 32 tokens (default: round 12 Mac, 161 t/s vs 66 for 2); 2: 64x64 when a group averages 48+ tokens
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
     bool dev_gr = true;       // gated-residual (hyper-connection) math on the device (false: on the CPU between device steps)
     bool fast_q8 = true;      // Q8_0-specific GEMV (8 lanes per block, split-K over simdgroups for short wide matrices)
@@ -28,6 +28,10 @@ struct GpuOptions {
     bool dn_reg = true;       // prompt-chunk delta-net scan with the state in registers (false: threadgroup-memory dn_scan)
     int mma_attn = 8;         // prompt-chunk attention on the matrix units, query tokens per threadgroup (4 or 8; 0: off)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
+    bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
+    bool mma_decode = true;   // decode attention on the matrix-unit kernel (attn_mma4), 64 keys per threadgroup
+    int moe_span = 2048;      // in layer-major spans: run each layer's MoE over this many prompt tokens at once
+                              // (more tokens per expert in one GEMM; 0 or <= the chunk: per chunk)
     int super_chunk = 8192;   // prompt tokens run layer by layer through all their chunks (each layer's experts
                               // then load once for the whole span; 0: one chunk at a time)
     bool event_moe = false;   // decode: one hand-over per token; the GPU stops at each MoE router on an event
@@ -93,9 +97,12 @@ private:
     void gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt = 0);
     void gr_post_dev(const DBuf& out, int nt = 0);
     void gr_flush_post();                 // launch a deferred gr_post (fuse_gr) on its own
-    void prefill_layer(int il, const int32_t* toks, int nt, int pos0);
+    void prefill_layer(int il, const int32_t* toks, int nt, int pos0, int part = 0);  // part 1: up to the MoE input, 2: after the MoE
+
     void prefill_super(const int32_t* toks, int n, int pos0);
     DBuf HS_, CSS_, EGS_, GDS_;           // super-chunk prefill: streams, rope rows, n-gram rows, chunk sizes
+    DBuf GDM_;                            // dense row counts of the MoE groups of a span
+    int moe_span_ = 0;                    // tokens per MoE group in a span (0: per chunk)
     int super_ = 0;                       // tokens per layer-major super-chunk (0: off)
     // event_moe: a MoE layer whose router the host still has to read (device event values)
     struct MoePend { int il, nl; uint64_t sig, wa, wb; };

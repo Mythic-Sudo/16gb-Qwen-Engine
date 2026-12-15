@@ -473,6 +473,31 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   for 3.2k-token prompts (vs 120 t/s); this kernel is unmeasured. The shim cannot run it, so the
   GPU test now compares gemmt_, gemmtw_ and gemmm_ against the CPU reference and times them.
 
+### Round 12 measured on the Mac (Claude Code session, IQ3_XXS model)
+
+- Quality: GPU perplexity nll 1.0096 (ppl 2.74, top-1 0.739). Chat output correct.
+- Decode 18.53 t/s (54.0 ms a token: 37.5 waiting on the device, 32.4 device busy, 14.1 expert
+  reads, 2.3 host; 1333 launches and 42 syncs a token). 256 tokens: 18.15 t/s, 7.75 GB.
+  At 2000 tokens of context 17.83 t/s.
+- Prompt of 3184 tokens: 66 t/s with 64x64 tiles (new default, a regression), 161 t/s with 64x32
+  tiles, 160 t/s with the old tile, 118 t/s for the round 11 settings.
+- 20744-token prompt: 56 t/s (1024 chunks, 8.31 GB), 41 t/s (4096 chunks, 6.99 GB). Decode after
+  it 10.25 and 9.09 t/s: device time grows about 36 ms a token, 3.6 ms per attention layer.
+- Largest decode kernels (ms a token): q8_0 GEMV 4.92, Q6_K LM head 3.84, iq3_s 3.28, q8_0 x4
+  2.71, gated-residual post norm 2.60, q5_k 2.54. Largest prompt kernels (ms per 1000 tokens):
+  q5_k GEMM 3319, q8_0 2838, iq4_xs 2230, q4_k 1313, attention 622.
+
+### Iterations 88 to 91 (round 16, unmeasured on Metal)
+
+88. Tile shape 1 back as the default (64x64 tiles likely spill 16 accumulators).
+89. `--moe-span 2048`: prompt MoE over span groups of 2048 tokens. The layer runs in two parts per
+    chunk (up to the MoE input, then after the MoE), with one MoE batch for the whole group between
+    them. Shim tests match per-chunk results (rel err under 1.4e-4, no greedy mismatches).
+90. Decode attention on the matrix-unit kernel attn_mma4 (64 keys per threadgroup, 4 simdgroups)
+    instead of flash, whose register arrays likely spill at head dim 256. Same ids on the shim.
+91. Decode gated-residual norms with 256 threads a row (gr_norm_w, gr_post_norm_w). They ran as
+    4 lone simdgroups per launch; 2.6 ms a token on the Mac.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.
