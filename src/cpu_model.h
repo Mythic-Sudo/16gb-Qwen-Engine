@@ -148,6 +148,16 @@ protected:
     // read of the n-gram table; one at a time they kept the host busy through long prompts)
     void engram_gather_many(int pos0, const int32_t* toks, int n, float* out);
     void engram_rows(int pos, float* e);
+    // table row index of each of the engram_dim()/ple_dim heads for pos (-1: a zero row); thread-safe
+    void engram_row_ids(int pos, int64_t* rows) const;
+    // round 34: background reads of a whole prompt's n-gram rows, span by span, on many reader
+    // threads (deep SSD queue), so later spans' rows arrive while the device runs earlier spans
+    struct EgPrefetch;
+    EgPrefetch* egpf_ = nullptr;          // owned; deleted in engram_prefetch_end
+    int eg_readers_ = 0;                   // 0: no prefetch; else reader threads per span
+    void engram_prefetch_start(int pos0, const int32_t* toks, int n, int span);
+    bool engram_prefetch_take(int pos0, int n, float* out);  // false: not covered by the prefetch
+    void engram_prefetch_end();
     void engram_apply_many(int il, int pos0, int nt, const float* K, const float* V, float* H);   // rows for pos from the recorded history (thread-safe)
     double host_eg_s = 0;                  // host seconds in n-gram row reads (prompts)
     void engram_apply(int il, int pos, const float* k, const float* v, float* H);

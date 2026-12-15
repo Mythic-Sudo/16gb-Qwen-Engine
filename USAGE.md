@@ -39,6 +39,15 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 34 run (supersedes rounds 2 to 33)
+
+    git pull && ./run_round34.sh /path/to/model-00001-of-00002.gguf
+
+Decode attention kernel 10 (`--dec-kernel 10`, kernel 1's float arithmetic with wider loads) in the
+quality gate, a gate noise floor (kernel 1 twice and with `--dec-splits 512`), prompt n-gram rows
+read ahead on 32 threads (`--eg-readers 0` = off), and a 6.5 GB vs 7.5 GB expert cache. About 18
+to 22 minutes, an estimate.
+
 ## Round 33 run (supersedes rounds 2 to 32)
 
     git pull && ./run_round33.sh /path/to/model-00001-of-00002.gguf

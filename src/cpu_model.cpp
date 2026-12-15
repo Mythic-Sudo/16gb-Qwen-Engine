@@ -10,6 +10,10 @@
 #include <cstring>
 #include <numeric>
 #include <sys/mman.h>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 namespace qe {
 
@@ -18,7 +22,21 @@ static inline float sigm(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 static inline float softplus(float x) { return x > 20.f ? x : std::log1p(std::exp(x)); }
 static inline float gelu_tanh(float x) { return 0.5f * x * (1.0f + std::tanh(0.7978845608f * (x + 0.044715f * x * x * x))); }
 
+struct CpuModel::EgPrefetch {
+    int pos0 = 0, n = 0, span = 0, nh = 0;
+    uint64_t rb = 0;
+    std::vector<int64_t> ids;   // n * nh row indices (-1: zero row)
+    std::vector<uint8_t> raw;   // n * nh * rb raw rows
+    std::mutex mu;
+    std::condition_variable cv;
+    int spans_done = 0;
+    std::atomic<bool> failed{false}, stop{false};
+    std::thread driver;
+    double wall_s = 0;
+};
+
 CpuModel::~CpuModel() {
+    engram_prefetch_end();
     ecache_.reset();
     if (ecache_mem_) munmap(ecache_mem_, ecache_bytes_);
 }
@@ -721,11 +739,29 @@ int CpuModel::engram_dim() const { return (cfg_.ple_ngram - 1) * cfg_.ple_heads 
 void CpuModel::engram_gather(int pos, int32_t tok, float* eo) {
     if ((int)eg_hist_.size() <= pos) eg_hist_.resize((size_t)pos + 1, 0);
     eg_hist_[(size_t)pos] = tok;
-    engram_rows(pos, eo);
+    // round 34: one token's rows are a few random SSD reads; issue them together on the pool
+    const int pd = cfg_.ple_dim, nh = (cfg_.ple_ngram - 1) * cfg_.ple_heads;
+    if (!pool_ || nh < 2 || nh > 64) { engram_rows(pos, eo); return; }
+    const GTensor* pe = cfg_.gt("ple_embd");
+    const uint64_t rb = qrow_bytes(pe->type, pd);
+    int64_t rows[64];
+    engram_row_ids(pos, rows);
+    std::atomic<bool> bad{false};
+    pool_->parallel_for(nh, [&](int64_t b, int64_t e, int) {
+        std::vector<uint8_t> raw(rb);
+        for (int64_t hh = b; hh < e; ++hh) {
+            float* dst = eo + (size_t)hh * pd;
+            if (rows[hh] < 0) { std::fill(dst, dst + pd, 0.f); continue; }
+            if (!file_.read_at(*pe, (uint64_t)rows[hh] * rb, raw.data(), rb)) { bad = true; continue; }
+            dequant_row(pe->type, raw.data(), dst, pd);
+        }
+    });
+    QE_CHECK(!bad, "n-gram table read failed");
 }
 
 void CpuModel::engram_gather_many(int pos0, const int32_t* toks, int n, float* out) {
     if (n <= 0) return;
+    if (engram_prefetch_take(pos0, n, out)) return;
     const double t0 = now_sec();
     if ((int)eg_hist_.size() < pos0 + n) eg_hist_.resize((size_t)(pos0 + n), 0);
     for (int t = 0; t < n; ++t) eg_hist_[(size_t)(pos0 + t)] = toks[t];
@@ -736,9 +772,8 @@ void CpuModel::engram_gather_many(int pos0, const int32_t* toks, int n, float* o
     host_eg_s += now_sec() - t0;
 }
 
-void CpuModel::engram_rows(int pos, float* eo) {
-    const int pd = cfg_.ple_dim, N = cfg_.ple_ngram, hp = cfg_.ple_heads;
-    const int nh = (N - 1) * hp, E = nh * pd;
+void CpuModel::engram_row_ids(int pos, int64_t* rows) const {
+    const int N = cfg_.ple_ngram, hp = cfg_.ple_heads;
     // Token `shift` steps back; crossing the start of the sequence, or (eg_eos reset) passing a
     // ple.eos_token_id token, gives the pad id (Megatron-Bridge docs: "Token shift steps back, or
     // eos_token_id when that crosses a segment start").
@@ -752,13 +787,11 @@ void CpuModel::engram_rows(int pos, float* eo) {
         return (int64_t)eg_hist_[(size_t)(pos - shift)];
     };
     auto tok_at = [&](int p) -> int64_t { return back(pos - p); };
-    const GTensor* pe = cfg_.gt("ple_embd");
-    const uint64_t rb = qrow_bytes(pe->type, pd);
-    std::fill(eo, eo + E, 0.f);
-    float* e = eo;
-    std::vector<uint8_t> raw(rb);
     for (int o = 2; o <= N; ++o) {
-        if (pos - (o - 1) < 0 && cfg_.ple_pad < 0) continue;  // incomplete n-gram, no pad id: zero rows
+        if (pos - (o - 1) < 0 && cfg_.ple_pad < 0) {  // incomplete n-gram, no pad id: zero rows
+            for (int h = 0; h < hp; ++h) rows[(o - 2) * hp + h] = -1;
+            continue;
+        }
         uint64_t mix = 0;
         for (int j = 0; j < o; ++j) {
             // j-th token of the n-gram: newest first (xor_cur_first / add) or oldest first
@@ -773,11 +806,118 @@ void CpuModel::engram_rows(int pos, float* eo) {
             const int64_t pm = (int64_t)cfg_.ple_vocab[(size_t)hh];
             int64_t rem = (int64_t)mix % pm;
             if (rem < 0) rem += pm;
-            const uint64_t row = (uint64_t)cfg_.ple_off[(size_t)hh] + (uint64_t)rem;
-            QE_CHECK(file_.read_at(*pe, row * rb, raw.data(), rb), "n-gram table read failed");
-            dequant_row(pe->type, raw.data(), e + (size_t)hh * pd, pd);
+            rows[hh] = cfg_.ple_off[(size_t)hh] + rem;
         }
     }
+}
+
+void CpuModel::engram_rows(int pos, float* eo) {
+    const int pd = cfg_.ple_dim, nh = (cfg_.ple_ngram - 1) * cfg_.ple_heads;
+    const GTensor* pe = cfg_.gt("ple_embd");
+    const uint64_t rb = qrow_bytes(pe->type, pd);
+    int64_t rows[64];
+    QE_CHECK(nh <= 64, "too many n-gram heads");
+    engram_row_ids(pos, rows);
+    std::vector<uint8_t> raw(rb);
+    for (int hh = 0; hh < nh; ++hh) {
+        float* e = eo + (size_t)hh * pd;
+        if (rows[hh] < 0) { std::fill(e, e + pd, 0.f); continue; }
+        QE_CHECK(file_.read_at(*pe, (uint64_t)rows[hh] * rb, raw.data(), rb), "n-gram table read failed");
+        dequant_row(pe->type, raw.data(), e, pd);
+    }
+}
+
+void CpuModel::engram_prefetch_start(int pos0, const int32_t* toks, int n, int span) {
+    engram_prefetch_end();
+    if (eg_readers_ <= 0 || n <= 0 || !cfg_.engram() || !ple_on()) return;
+    const GTensor* pe = cfg_.gt("ple_embd");
+    if (!pe) return;
+    if ((int)eg_hist_.size() < pos0 + n) eg_hist_.resize((size_t)(pos0 + n), 0);
+    for (int t = 0; t < n; ++t) eg_hist_[(size_t)(pos0 + t)] = toks[t];
+    EgPrefetch* P = new EgPrefetch();
+    P->pos0 = pos0; P->n = n; P->span = std::max(1, span);
+    P->nh = (cfg_.ple_ngram - 1) * cfg_.ple_heads;
+    P->rb = qrow_bytes(pe->type, cfg_.ple_dim);
+    P->ids.resize((size_t)n * P->nh);
+    P->raw.resize((size_t)n * P->nh * P->rb);
+    EgPrefetch* p = P;
+    const int readers = eg_readers_;
+    p->driver = std::thread([this, p, pe, readers]() {
+        const double t0 = now_sec();
+        const int nsp = (p->n + p->span - 1) / p->span;
+        for (int s = 0; s < nsp && !p->stop; ++s) {
+            const int b = s * p->span, e = std::min(p->n, b + p->span);
+            const size_t m = (size_t)(e - b) * p->nh;
+            for (int t = b; t < e; ++t) engram_row_ids(p->pos0 + t, &p->ids[(size_t)t * p->nh]);
+            std::atomic<size_t> next{0};
+            auto work = [&]() {
+                for (;;) {
+                    const size_t k0 = next.fetch_add(8);
+                    if (k0 >= m || p->stop) return;
+                    const size_t k1 = std::min(m, k0 + 8);
+                    for (size_t k = k0; k < k1; ++k) {
+                        const size_t gi = (size_t)b * p->nh + k;
+                        const int64_t r = p->ids[gi];
+                        if (r < 0) continue;
+                        if (!file_.read_at(*pe, (uint64_t)r * p->rb, &p->raw[gi * p->rb], p->rb)) p->failed = true;
+                    }
+                }
+            };
+            std::vector<std::thread> th;
+            for (int i = 1; i < readers; ++i) th.emplace_back(work);
+            work();
+            for (auto& t : th) t.join();
+            {
+                std::lock_guard<std::mutex> lk(p->mu);
+                p->spans_done = s + 1;
+            }
+            p->cv.notify_all();
+        }
+        p->wall_s = now_sec() - t0;
+        std::lock_guard<std::mutex> lk(p->mu);
+        p->spans_done = 1 << 30;
+        p->cv.notify_all();
+    });
+    egpf_ = P;
+}
+
+bool CpuModel::engram_prefetch_take(int pos0, int n, float* out) {
+    EgPrefetch* p = egpf_;
+    if (!p || n <= 0 || pos0 < p->pos0 || pos0 + n > p->pos0 + p->n) return false;
+    const double t0 = now_sec();
+    const int need = (pos0 + n - p->pos0 + p->span - 1) / p->span;  // spans covering the last token
+    {
+        std::unique_lock<std::mutex> lk(p->mu);
+        p->cv.wait(lk, [&] { return p->spans_done >= need; });
+    }
+    QE_CHECK(!p->failed, "n-gram table read failed");
+    const int pd = cfg_.ple_dim, nh = p->nh;
+    const GTensor* pe = cfg_.gt("ple_embd");
+    const size_t E = (size_t)engram_dim();
+    auto body = [&](int64_t b, int64_t e, int) {
+        for (int64_t t = b; t < e; ++t) {
+            const size_t ti = (size_t)(pos0 - p->pos0 + t);
+            for (int hh = 0; hh < nh; ++hh) {
+                float* d = out + (size_t)t * E + (size_t)hh * pd;
+                const size_t gi = ti * nh + hh;
+                if (p->ids[gi] < 0) std::fill(d, d + pd, 0.f);
+                else dequant_row(pe->type, &p->raw[gi * p->rb], d, pd);
+            }
+        }
+    };
+    if (pool_ && n >= 64) pool_->parallel_for(n, body);
+    else body(0, n, 0);
+    host_eg_s += now_sec() - t0;
+    return true;
+}
+
+void CpuModel::engram_prefetch_end() {
+    if (!egpf_) return;
+    egpf_->stop = true;
+    if (egpf_->driver.joinable()) egpf_->driver.join();
+    std::fprintf(stderr, "n-gram rows: %d tokens read ahead in %.2f s on %d threads\n", egpf_->n, egpf_->wall_s, eg_readers_);
+    delete egpf_;
+    egpf_ = nullptr;
 }
 
 // key gate per stream, value, conv over the recent gated values; adds into the n streams H

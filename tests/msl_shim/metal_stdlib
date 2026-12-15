@@ -21,6 +21,8 @@ typedef unsigned char uchar; typedef unsigned short ushort; typedef unsigned int
 typedef _Float16 half;
 struct uint3 { uint x, y, z; };
 struct uint2 { uint x, y; };
+struct uint4 { uint x, y, z, w; uint operator[](uint i) const { return i == 0 ? x : i == 1 ? y : i == 2 ? z : w; } };
+struct float4 { float x, y, z, w; float operator[](uint i) const { return i == 0 ? x : i == 1 ? y : i == 2 ? z : w; } };
 
 #ifdef QE_SHIM_THREADS
 namespace qe_shim {

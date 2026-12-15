@@ -198,6 +198,30 @@ static void test_attention() {
         std::snprintf(name, sizeof name, "attention staged-key decode partials equal attn_dec, chunk %u", chd);
         expect(name, pod, pod1, 0.0);
     }
+    // round 34 kernel 10 (attn_decv): same chunks, partials and (max, sum) must equal attn_dec's exactly
+    for (uint chd : {32u, 64u, 96u, 160u, 320u}) {
+        const uint ncd = (T + chd - 1) / chd;
+        std::vector<float> pod((size_t)nh * ncd * hdv), pmld((size_t)nh * ncd * 2), pod1((size_t)nh * ncd * hdv), pmld1((size_t)nh * ncd * 2);
+        std::vector<float> tq(8 * 256), tq1(8 * 256);
+        AttnArgs ad{nh, nkv, hd, hdv, T, chd, scale, 2 * hd};
+        SeqArgs sd{1, 0, ncd, 0};
+        for (uint y = 0; y < (ncd + 3) / 4; ++y)
+            for (uint h = 0; h < nkv; ++h) {
+                dispatch(uint3{1, 1, 1}, 128, [&](uint3, uint tid, uint lane, uint sg) {
+                    attn_decv<256, 256>(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), pod.data(), pmld.data(), ad, sd,
+                                        uint3{h, y, 0}, tid, sg, lane, tq.data());
+                });
+                dispatch(uint3{1, 1, 1}, 128, [&](uint3, uint tid, uint lane, uint sg) {
+                    attn_dec<256, 256>(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), pod1.data(), pmld1.data(), ad, sd,
+                                       uint3{h, y, 0}, tid, sg, lane, tq1.data());
+                });
+            }
+        char name[96];
+        std::snprintf(name, sizeof name, "kernel 10 decode partials equal attn_dec, chunk %u", chd);
+        expect(name, pod, pod1, 0.0);
+        std::snprintf(name, sizeof name, "kernel 10 decode max and sum equal attn_dec, chunk %u", chd);
+        expect(name, pmld, pmld1, 0.0);
+    }
     // heads split over simdgroups (round 24, 2 or 4 heads each): partials and (max, sum) equal attn_dec's
     for (uint hps : {2u, 4u})
         for (uint chd : {32u, 96u, 320u}) {

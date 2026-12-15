@@ -108,6 +108,7 @@ GpuModel::GrW GpuModel::add_gr(const GTensor* norm, const GTensor* down, const G
 
 bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuOptions& g, Device* dev, std::string* err) {
     gopt_ = g;  // before load: the automatic cache size subtracts the prefill workspace
+    eg_readers_ = g.eg_readers;
     if (!load(path, o, err)) return false;
     dev_ = dev;
     const ArchConfig& c = cfg_;
@@ -853,7 +854,8 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     // 3 / 4: heads split over simdgroups, 2 or 4 heads each (round 24)
     // 5 / 6 / 7: tensor operations (round 26: attd16_256, attd8_256, attd16s8_256; QB rows, NSG simdgroups)
     const int dkn = gopt_.dec_kernel;
-    std::string dk = (dkn == 2 ? "attn_dec2_" : dkn == 3 ? "attn_dec3_" : dkn == 4 ? "attn_dec4_" : "attn_dec_") + std::to_string(hd);
+    // 10: attn_decv (round 34), kernel 1's arithmetic with 8 heads fixed at compile time and wide loads
+    std::string dk = (dkn == 2 ? "attn_dec2_" : dkn == 3 ? "attn_dec3_" : dkn == 4 ? "attn_dec4_" : (dkn == 10 && G == 8) ? "attn_decv_" : "attn_dec_") + std::to_string(hd);
     uint32_t dqb = 0, dnsg = 0;
     // 8 / 9: as 7 / 5 with the softmax on all threads (round 28: attd16s8p_256, attd16p_256)
     if (dkn >= 5 && dkn <= 9 && hd == 256 && hdv == 256) {
@@ -1643,7 +1645,9 @@ void GpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
         return;
     }
     if (super_ > pchunk_ && n > pchunk_) {
+        if (dev_eg_) engram_prefetch_start(pos0, toks, n, super_);
         for (int i = 0; i < n; i += super_) prefill_super(toks + i, std::min(super_, n - i), pos0 + i);
+        engram_prefetch_end();
         return;
     }
     for (int i = 0; i < n; i += pchunk_) prefill_chunk(toks + i, std::min(pchunk_, n - i), pos0 + i);

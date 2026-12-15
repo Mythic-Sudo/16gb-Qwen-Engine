@@ -637,6 +637,30 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 114 (round 34, unmeasured on Metal)
+
+- Round 32 and 33 on the Mac (coordinator's relay): 64k decode kernel 1 16.5 t/s, attn_dec_256 20.1
+  of 44 ms device time; with 7.5 GB cache 16.9. After the real 60k prompt 15.0 t/s with 7.5 GB
+  (reads 15.6 ms). Agent turns +300 3.15 s, +2000 12.0 s. 60k prompt 228 t/s (263 s: device wait
+  242, host 19.8 of which n-gram rows 18.9). Peak 9.43 GB. Round 32 gate: kernels 7 and 8 passed
+  on that round's text; round 33 gate: kernels 4 (float) and 8 failed at one position (16361,
+  kernel 1 gap 0.263, theirs 2.1 and 1.8, both with lower nll). qe-gpu test: kernel 4 rel err
+  5.39e-7 vs kernel 1 6.34e-7, so the Metal build of kernel 4 does not repeat kernel 1's bits.
+- Reading (estimate): the n-gram table is 10.7 GiB, so each prompt token's 4 rows are random SSD
+  reads; on 8 pool threads that was about 13k reads/s. Kernel 1 does one threadgroup-memory load
+  per multiply-add and indexes its 8-head arrays with a run-time count.
+- 114a: --eg-readers 32 (default): at the start of a long prompt a background thread reads every
+  token's n-gram rows span by span on 32 threads; each span's rows wait only for that span. Decode
+  reads a token's rows together on the pool. Shim: logits identical with 0 and 32.
+- 114b: --dec-kernel 10 (attn_decv): kernel 1's per-lane arithmetic with 8 heads fixed at compile
+  time and 16-byte key and query loads. Shim: partials and (max, sum) bit-identical to kernel 1
+  for 5 chunk sizes. qe-gpu test prints for each kernel whether its Metal output is bit-identical
+  to kernel 1's.
+- Gate noise floor: kernel 1 runs twice and with 512 splits; candidate mismatches that also
+  appear between kernel 1 runs are reported. Pass rule unchanged.
+- Expert cache 6.5 GB vs 7.5 GB (no file cache); the smaller wins unless the larger cuts agent
+  first-token time by 5% or more.
+
 ## Iteration 113 (round 33, unmeasured on Metal)
 
 - Round 31 on the Mac (coordinator's relay): warm 64k decode 21.2 t/s best (47.1 ms: busy 32.2,

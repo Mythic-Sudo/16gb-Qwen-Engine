@@ -303,7 +303,9 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
         // long-context decode kernels as the engine runs them: about 256 chunks per kv head (round 19
         // attn_dec, round 22 attn_dec2 with staged keys, round 24 attn_dec3/4 with heads split), and
         // the head-split kernels again with about 1024 chunks per kv head
+        std::vector<float> k1out;
         for (uint32_t splits : {256u, 1024u}) {
+            k1out.clear();
             const uint32_t want = (T + splits - 1) / splits, chunk = std::max(32u, (want + 31) / 32 * 32), nch = (T + chunk - 1) / chunk;
             id<MTLBuffer> po = m.buffer(4ull * nh * nch * hdv), pml = m.buffer(8ull * nh * nch);
             AttnArgsH aa{nh, nkv, hd, hdv, T, chunk, scale, 2 * hd};
@@ -323,7 +325,7 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
             };
             // round 26: tensor-op kernels attd16_256 (16 rows, 4 simdgroups), attd8_256 (8 rows, 4),
             // attd16s8_256 (16 rows, 8), each from its own library; half inputs, so a looser tolerance
-            for (const char* kn : {"attn_dec_256", "attn_dec2_256", "attn_dec3_256", "attn_dec4_256", "attd16_256", "attd8_256", "attd16s8_256", "attd16s8p_256", "attd16p_256"}) {
+            for (const char* kn : {"attn_dec_256", "attn_decv_256", "attn_dec2_256", "attn_dec3_256", "attn_dec4_256", "attd16_256", "attd8_256", "attd16s8_256", "attd16s8p_256", "attd16p_256"}) {
                 const std::string ks_(kn);
                 const bool td = ks_.compare(0, 4, "attd") == 0;
                 if (splits != 256 && (kn[8] == '2' || td)) continue;
@@ -343,12 +345,26 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
                 const double e = max_rel_err((float*)out.contents, ref.data(), ref.size());
                 const bool ok = e < (td ? 2e-2 : 1e-4);
                 fails += !ok;
+                // round 34: exact comparison with kernel 1's output (bitwise), so a kernel meant to keep
+                // kernel 1's arithmetic shows whether the Metal compiler kept it
+                const float* ov = (const float*)out.contents;
+                if (ks_ == "attn_dec_256") k1out.assign(ov, ov + ref.size());
+                std::string bits;
+                if (ks_ != "attn_dec_256" && k1out.size() == ref.size()) {
+                    size_t nd = 0; double md = 0;
+                    for (size_t i = 0; i < ref.size(); ++i)
+                        if (std::memcmp(&ov[i], &k1out[i], 4) != 0) { ++nd; md = std::max(md, (double)std::fabs(ov[i] - k1out[i])); }
+                    char bb[96];
+                    std::snprintf(bb, sizeof bb, "  vs kernel 1: %s", nd == 0 ? "bit-identical" : "");
+                    bits = bb;
+                    if (nd) { std::snprintf(bb, sizeof bb, "%zu of %zu values differ (max %.2e)", nd, ref.size(), md); bits += bb; }
+                }
                 const int reps = T > 1000 ? 20 : 5;
                 const double s1 = run_k(m, kn, bind1, grid, tgs, false, tgm, reps);
                 const double s2 = run_k(m, "attn_combine", bind2, MTLSizeMake(hdv, nh, 1), MTLSizeMake(64, 1, 1), true, 0, reps);
                 const double gbs = ((double)T * nkv * (hd + hdv + 8)) / s1 / 1e9;
-                std::printf("%s %s T=%-5u chunk %-4u rel err %.2e  pass1 %.3f ms (%5.1f GB/s of KV)  pass2 %.3f ms; x10 layers %.1f ms\n",
-                            ok ? "ok  " : "FAIL", kn, T, chunk, e, s1 * 1e3, gbs, s2 * 1e3, 10 * (s1 + s2) * 1e3);
+                std::printf("%s %s T=%-5u chunk %-4u rel err %.2e  pass1 %.3f ms (%5.1f GB/s of KV)  pass2 %.3f ms; x10 layers %.1f ms%s\n",
+                            ok ? "ok  " : "FAIL", kn, T, chunk, e, s1 * 1e3, gbs, s2 * 1e3, 10 * (s1 + s2) * 1e3, bits.c_str());
                 char b[256];
                 std::snprintf(b, sizeof b, "%s{\"kernel\": \"%s\", \"T\": %u, \"chunk\": %u, \"ok\": %s, \"pass1_ms\": %.4f, \"pass2_ms\": %.4f, \"kv_GBps\": %.2f}",
                               first ? "" : ", ", kn, T, chunk, ok ? "true" : "false", s1 * 1e3, s2 * 1e3, gbs);

@@ -152,6 +152,10 @@ library. Python is used for tooling and tests only.
 - Splitting a causal depthwise convolution over a sequence into an independent per-token pass and
   a pass that reads earlier tokens' inputs (so both run in parallel): standard practice for
   convolution layers in sequence models; own code.
+- Reading random table rows ahead of use with many outstanding requests (deep I/O queue) while the
+  GPU works on earlier data: general prefetching and I/O queue-depth practice; own code.
+- Estimating a quality gate's noise floor by repeating the reference with another summation order:
+  common practice in numerical testing; own code.
 
 ## Assumptions (to be checked against the round 1 dump)
 
