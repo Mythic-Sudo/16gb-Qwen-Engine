@@ -1178,7 +1178,10 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     const bool tatt = gopt_.tensor_attn && qh_tokens_ > 0 && PQH_.host && dev_->has_kernel("attm_256") &&
                       dev_->has_kernel("attm_qh") && dev_->max_threads("attm_256") >= 256u;
     // round 35: --attm 2 picks attm2_256 (64 keys per step, softmax on all threads), same partials
-    const bool tatt2 = tatt && gopt_.attm == 2 && dev_->has_kernel("attm2_256") && dev_->max_threads("attm2_256") >= 256u;
+    // round 38: --attm 0 (default) picks attm2_256 once the chunk's keys pass 4096 (round 35 Mac: it
+    // passed the 16k quality gate, cut the +2000 turn at 60k from 12.5 to 9.2 s, 2.5k prompt 507 vs 520)
+    const bool want2 = gopt_.attm == 2 || (gopt_.attm == 0 && pos0 + nt > 4096);
+    const bool tatt2 = tatt && want2 && dev_->has_kernel("attm2_256") && dev_->max_threads("attm2_256") >= 256u;
     const uint32_t tok_per_tg = tatt ? 8u : !mma.empty() ? (mma[8] == '8' ? 8u : 4u) : 4u;
     if ((tatt || !mma.empty()) && gopt_.attn_tgs > 0) {
         // fewer, longer key chunks while the grid keeps at least attn_tgs threadgroups: each chunk
@@ -1270,6 +1273,11 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
             l.by_threads = true;
             dev_->launch(l);
         }
+    }
+    static bool said2 = false;
+    if (tatt2 && !said2 && gopt_.attm == 0) {
+        said2 = true;
+        std::fprintf(stderr, "gpu: prompt attention attm2_256 from %d keys on (--attm 0)\n", pos0 + nt);
     }
     static bool said = false;
     if (!said) {

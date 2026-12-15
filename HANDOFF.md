@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 37 (2026-12-15, iterations 0 to 117). Code lives in the private GitHub repo
+State after round 38 (2026-12-16, iterations 0 to 118). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
@@ -13,6 +13,8 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 38: --attm 0 default (attm2_256 past 4096 keys; passed the round 35 gate). Measured round 35:
+  60k prompt 388 t/s, agent turn +300 3.13 s, +2000 8.05 s.
 - Round 37: --sync-mode 1|2 (decode hand-over: Device::signal_mark / spin_until, GpuModel::sync_to,
   per-layer commit in the decode loop, shared expert before the sync in mode 2). Unmeasured.
 - Round 36: --dec-kernel 11 / 12 (attn_dechv in kernels.metal: head split plus wide loads; shim

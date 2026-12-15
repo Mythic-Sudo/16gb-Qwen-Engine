@@ -36,7 +36,7 @@ struct GpuOptions {
     // round 37 decode sync: 0 = completion waits; 1 = spin on a device event at each sync and hand each
     // layer's work over as soon as it is encoded; 2 = 1 and the shared expert runs while the host routes
     int sync_mode = 0;
-    int attm = 1;             // round 35: prompt attention kernel, 1 = attm_256 (32 keys per step), 2 = attm2_256 (64)
+    int attm = 0;             // prompt attention kernel: 1 = attm_256 (32 keys per step), 2 = attm2_256 (64), 0 = attm2 past 4096 keys (round 38)
     int eg_readers = 32;      // round 34: prompt n-gram rows read ahead on this many threads (0 = off)
     int eg_parallel = 1;      // round 33: prompt n-gram gate and conv on all host threads (0 = token by token)
     int dec_kernel = 1;       // 1: attn_dec, float sums (round 19). 7: tensor-op attd16s8, half inputs (round 26 Mac: 20.2 t/s at 64k vs 16.8), default again only after the round 32 quality gate; 2: staged keys (round 22), 3 / 4: heads split over simdgroups (round 24)

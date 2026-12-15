@@ -637,6 +637,17 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 118 (round 38, unmeasured on Metal)
+
+- Round 35 on the Mac: attm2 passed the 16k gate (ppl 1.3503 vs 1.3493, nll +0.00075; 3 of 513
+  choices changed, each a near-tie: gaps 0.104/0.080, 0.083/0.017, 0.102/0.036). 60k prompt
+  388 t/s (155 s; 296 with attm), agent turn +300 3.13 s, +2000 8.05 s (11.33 with attm). At
+  58k depth, 2000 tokens: attm 12.49 s, attm2 9.21 s; attm was 68% of device time there. 2.5k
+  prompt: attm2 507 t/s vs attm 520. 64k decode kernel 10 17.7 t/s, 6.5 GB cache 17.9 (19.5 in
+  round 34: run-to-run spread; kernel 4 timed 0.89 ms per layer vs 0.68 in round 34). Peak 8.90 GB.
+- 118: --attm 0 default: attm2_256 once a chunk's keys pass 4096, attm_256 below.
+- Round 38 times a 16k real prompt with --tensor-gemm2 256 and --moe-span 8192 against the default.
+
 ## Iteration 117 (round 37, unmeasured on Metal)
 
 - Reading of round 34's 64k decode (51.4 ms per token): device busy 37.7, waiting beyond busy 4.6,

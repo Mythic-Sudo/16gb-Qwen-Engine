@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 38 run (supersedes rounds 2 to 37)
+
+    git pull && ./run_round38.sh /path/to/model-00001-of-00002.gguf
+
+Prompt attention attm2 past 4096 keys by default (`--attm 0`; `--attm 1` = the round 20 kernel),
+a 16k real prompt with three GEMM layouts, plus everything from rounds 36 and 37. About 22 to 26
+minutes, an estimate.
+
 ## Round 37 run (supersedes rounds 2 to 36)
 
     git pull && ./run_round37.sh /path/to/model-00001-of-00002.gguf
