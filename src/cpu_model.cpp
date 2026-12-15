@@ -149,10 +149,12 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
         QE_CHECK(mem != MAP_FAILED, "cannot reserve %.2f GB for the expert cache", ecache_bytes_ / 1e9);
         ecache_mem_ = (uint8_t*)mem;
         QE_CHECK(files_.open(file_.shard_paths(), !o.page_cache), "cannot open %s for expert streaming", path.c_str());
-        ecache_.reset(new ExpertCache(&files_, parts, ecache_mem_, nslots, slot, 8, CachePolicy::LRFU, 0.02));
+        ecache_.reset(new ExpertCache(&files_, parts, ecache_mem_, nslots, slot, std::max(1, o.io_threads), CachePolicy::LRFU, 0.02));
+        ecache_->piece_bytes = (uint64_t)std::max(0, o.io_piece_kb) << 10;
         ecache_->max_prefetch_queue = std::max(0, o.prefetch_queue);
-        std::fprintf(stderr, "expert cache: %d slots of %.2f MB (%.2f GB), reads %s\n", nslots, slot / 1e6, nslots * slot / 1e9,
-                     o.page_cache ? "through the OS file cache" : "bypass the OS file cache (F_NOCACHE)");
+        std::fprintf(stderr, "expert cache: %d slots of %.2f MB (%.2f GB), reads %s, %d threads, %s\n", nslots, slot / 1e6, nslots * slot / 1e9,
+                     o.page_cache ? "through the OS file cache" : "bypass the OS file cache (F_NOCACHE)", std::max(1, o.io_threads),
+                     o.io_piece_kb > 0 ? (std::to_string(o.io_piece_kb) + " KB pieces").c_str() : "one read per tensor slice");
     }
     return true;
 }

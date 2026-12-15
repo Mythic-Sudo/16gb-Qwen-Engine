@@ -23,6 +23,8 @@ struct CpuOptions {
     bool prefetch = true;         // with the slot cache: predict next layer's experts
     int prefetch_k = 0;           // next-layer guesses loaded per MoE layer in decode (0 = top-k)
     int prefetch_queue = 2;       // guesses allowed to wait in the read queue
+    int io_threads = 8;           // expert read threads
+    int io_piece_kb = 256;        // expert reads split into pieces of this size (0: one read per tensor slice)
     bool page_cache = true;       // slot cache reads go through the OS file cache (reclaimable, not process
                                   // memory), so a re-read of an evicted expert often skips the SSD; false: F_NOCACHE
     bool prefill_demote = true;   // after a prompt, let decode guesses displace the experts the prompt loaded

@@ -28,7 +28,7 @@ static void usage() {
         "                                      memory budget split (estimates from header)\n"
         "  dequant <model.gguf> <tensor> [row] [nrows]   f32 rows to stdout (binary)\n"
         "  check-tensors <model.gguf>          dequantize sample rows of every tensor, report NaN/Inf\n"
-        "  expert-bench <model.gguf> [--tokens 48] [--threads 1,4,8,16,32] [--cache] [--json f]\n"
+        "  expert-bench <model.gguf> [--tokens 48] [--threads 1,4,8,16,32] [--cache] [--json f] [--misses 2,3] [--piece-kb 0,128,256] [--no-sweep]\n"
         "                                      random top-k expert reads, + full expert sweep\n"
         "  tokenize <model.gguf> [-|text] [--no-special] [--pieces]\n"
         "                                      token ids as a JSON array (text from stdin with -)\n"
@@ -37,7 +37,7 @@ static void usage() {
         "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [run flags]   teacher-forced perplexity\n"
         "  mtp-test <model.gguf> [-p text | --file f] [-n 96] [--variant name] [run flags]   MTP draft agreement per variant\n"
         "  run <model.gguf> [-p text | --ids 1,2,3 | --ids-file f] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
-        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--no-prefill-demote] [--json out.json] [--trace routing.txt]\n"
+        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 256] [--no-prefill-demote] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
         "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1|2|3|4] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
@@ -277,6 +277,9 @@ static int cmd_expert_bench(int argc, char** argv) {
     int tokens = std::atoi(arg_after(argc, argv, "--tokens", "48").c_str());
     std::vector<int> thr = parse_list(arg_after(argc, argv, "--threads", "1,4,8,16,32"));
     bool cached = has_flag(argc, argv, "--cache");
+    // round 25: experts missed per layer (decode misses 2 or 3 of 8, not all) and read piece sizes
+    std::vector<int> miss_list = parse_list(arg_after(argc, argv, "--misses", ""));
+    std::vector<int> piece_list = parse_list(arg_after(argc, argv, "--piece-kb", "0"));
     std::string json_path = arg_after(argc, argv, "--json", "");
     int k = (int)std::max<int64_t>(1, m.n_expert_used);
     uint64_t max_exp = 0;
@@ -326,8 +329,52 @@ static int cmd_expert_bench(int argc, char** argv) {
         first = false;
     }
     js += "]";
+    // round 25: a decode-like load: only `misses` experts per layer, each slice split into pieces
+    if (!miss_list.empty()) {
+        js += ", \"miss_sweep\": [";
+        bool f2 = true;
+        for (int nt : thr)
+            for (int mi : miss_list)
+                for (int pk : piece_list) {
+                    IOPool pool(f.shard_paths(), nt, !cached);
+                    std::vector<double> lms;
+                    uint64_t bytes = 0;
+                    const uint64_t piece = pk > 0 ? (uint64_t)pk << 10 : 0;
+                    double t0 = now_sec();
+                    for (int tok = 0; tok < std::max(4, tokens / 4); ++tok)
+                        for (auto& l : m.moe) {
+                            std::set<int> chosen;
+                            while ((int)chosen.size() < std::min(mi, k)) chosen.insert((int)(rng() % (uint64_t)m.n_expert));
+                            std::vector<ReadReq> reqs;
+                            uint8_t* p = (uint8_t*)dst;
+                            for (int e : chosen)
+                                for (auto& et : l.tensors) {
+                                    const uint64_t off = et.t->file_offset + et.slice_bytes * (uint64_t)e;
+                                    const uint64_t step = piece > 0 ? piece : et.slice_bytes;
+                                    for (uint64_t o = 0; o < et.slice_bytes; o += step)
+                                        reqs.push_back({off + o, std::min(step, et.slice_bytes - o), p + o});
+                                    p += align_up(et.slice_bytes, 16384);
+                                }
+                            double a = now_sec();
+                            bytes += pool.read_all(reqs);
+                            lms.push_back((now_sec() - a) * 1e3);
+                        }
+                    double dt = now_sec() - t0, mean = 0;
+                    for (double x : lms) mean += x;
+                    mean /= std::max<size_t>(1, lms.size());
+                    std::printf("  misses %d per layer, %s, threads %2d: layer mean %.3f ms, p50 %.3f, p99 %.3f; %.2f GB/s\n", mi,
+                                pk > 0 ? (std::to_string(pk) + " KB pieces").c_str() : "whole slices", nt, mean, pct(lms, 0.5), pct(lms, 0.99),
+                                bytes / dt / 1e9);
+                    char b[256];
+                    std::snprintf(b, sizeof b, "%s{\"threads\": %d, \"misses\": %d, \"piece_kb\": %d, \"layer_mean_ms\": %.4f, \"layer_p50_ms\": %.4f, \"GBps\": %.4f}",
+                                  f2 ? "" : ", ", nt, mi, pk, mean, pct(lms, 0.5), bytes / dt / 1e9);
+                    js += b;
+                    f2 = false;
+                }
+        js += "]";
+    }
     // full sweep with large reads, max thread count
-    {
+    if (!has_flag(argc, argv, "--no-sweep")) {
         int nt = *std::max_element(thr.begin(), thr.end());
         IOPool pool(f.shard_paths(), nt, !cached);
         const uint64_t chunk = 8ull << 20;
@@ -349,11 +396,12 @@ static int cmd_expert_bench(int argc, char** argv) {
         std::printf("  sweep of all expert bytes (%s, 8 MiB reads, %d threads): %.2f GB/s, %.2f s\n",
                     human_bytes((double)bytes).c_str(), nt, bytes / dt / 1e9, dt);
         char b[256];
-        std::snprintf(b, sizeof b, ", \"sweep\": {\"threads\": %d, \"bytes\": %llu, \"GBps\": %.4f, \"seconds\": %.3f}}", nt,
+        std::snprintf(b, sizeof b, ", \"sweep\": {\"threads\": %d, \"bytes\": %llu, \"GBps\": %.4f, \"seconds\": %.3f}", nt,
                       (unsigned long long)bytes, bytes / dt / 1e9, dt);
         js += b;
         std::free(big);
     }
+    js += "}";
     std::free(dst);
     if (!json_path.empty()) {
         FILE* jf = std::fopen(json_path.c_str(), "w");
@@ -430,6 +478,8 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
     }
     o.prefetch = !has_flag(argc, argv, "--no-prefetch");
     o.page_cache = !has_flag(argc, argv, "--no-page-cache");
+    o.io_threads = std::atoi(arg_after(argc, argv, "--io-threads", "8").c_str());
+    o.io_piece_kb = std::atoi(arg_after(argc, argv, "--io-piece-kb", "256").c_str());
     o.prefetch_k = std::atoi(arg_after(argc, argv, "--prefetch-k", "0").c_str());
     o.prefetch_queue = std::atoi(arg_after(argc, argv, "--prefetch-queue", "2").c_str());
     o.prefill_demote = !has_flag(argc, argv, "--no-prefill-demote");

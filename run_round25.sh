@@ -1,0 +1,270 @@
+#!/bin/bash
+# Round 25: one command. Supersedes rounds 2 to 24 (their unmeasured checks are kept below).
+# Measured runs from earlier rounds were dropped to keep the run short (MTP readings, old GEMM tiles,
+# prompt experts kept, MoE per chunk, narrow norms, the round 12 decode attention).
+# Targets are now at 64k context: decode over 30 t/s and prompt over 600 t/s with about 64000 tokens.
+# Bar to beat: MoEShift gets about 20 t/s decode at 64k on this Mac.
+# New in round 25: expert reads are split into 256 KB pieces spread over the I/O threads, so each
+#   missing expert keeps several SSD reads in flight instead of 3 in a row on one thread
+#   (--io-piece-kb 0 = round 24 whole slices; --io-threads N, default 8). Same bytes, so same ids.
+#   qe expert-bench times layer reads for 2, 3 and 8 misses with whole slices and with pieces.
+# From round 24 (round 22 on the Mac: 64k decode 12.7 t/s with the round 19 kernel, staged keys
+# slower; 60k prompt 252 t/s with tensor attention, same perplexity; file cache and 12 guesses no gain;
+# 8 GB expert cache slower):
+#   defaults: tensor-op prompt attention on (--no-tensor-attn = off), round 19 decode kernel (--dec-kernel 1).
+#   --dec-kernel 3 / 4: 64k decode attention with the 8 query heads split over simdgroups (2 or 4
+#   heads each). Fewer registers per lane, so more simdgroups run at once; same sums, same ids.
+#   qe-gpu test times kernels 1 to 4 at 64k keys, with 256 and 1024 chunks per kv head.
+#   7 GB expert cache tried (peak was 7.6 GB; 8 GB was slower). Runs measured before were dropped.
+# From round 23:
+#   gemmn_*: a weight pass for groups of 2 to 7 tokens (speculative verify passes, small expert groups)
+#   that decodes each weight once and multiplies it into up to 8 tokens, instead of once per token
+#   (--no-few-gemm = round 22). Speculative decoding (--spec 4, prompt lookup: drafts copied from
+#   earlier text, checked in one pass, same greedy ids) is timed on the long decode and after the
+#   real 60k prompt. Its speed depends on how often the text repeats; the 60k prompt is source text
+#   repeated 3 times, so lookups hit often there. Both numbers are reported apart from plain decode.
+# From round 22:
+#   attn_dec2: the 64k decode attention kernel copies each 32-key block into threadgroup memory with
+#   contiguous reads before scoring (--dec-kernel 1 = round 19 kernel; same sums, so same ids).
+#   qe-gpu test times both at 64k keys. --prefetch-k 12 (more next-layer guesses) and
+#   --prefetch-queue 6 (more guesses waiting to be read) are compared at short context and at 64k.
+# From round 21: expert reads now go through the OS file cache by default (--no-page-cache = old
+#   behaviour, F_NOCACHE). The file cache is reclaimable memory the OS keeps outside the process, so an
+#   expert our own cache evicted is often read back from RAM instead of the SSD. The *_nopc runs go
+#   first, before other runs fill the file cache. *_ec8 runs try an 8 GB expert cache (peak must stay
+#   under 10 GB). vm_stat at the end shows how much file cache the OS held.
+# New in round 20 (round 17 on the Mac: tensor-op GEMMs about 17x faster than the old tiles, same ids):
+#   tensor-op prompt GEMMs on by default (--no-tensor-gemm = old tiles), from 32 tokens per expert,
+#   MoE over 4096 prompt tokens at once (--moe-span).
+#   --tensor-attn: prompt attention on tensor operations too (own library; off by default until
+#   measured). Compared below on a 2.5k, 15k and 60k prompt. Half-precision inputs, so ids may differ
+#   slightly; the perplexity shows whether that matters.
+#   prompt attention uses fewer, longer key chunks (--attn-tgs 0 = round 19 chunks).
+# From round 19:
+#   decode attention at long context: one kernel scores a whole 32-key block per simdgroup (each lane
+#   its own key, all 8 query heads of a kv head at once) and splits the keys into about 256 chunks per
+#   kv head, so the GPU stays full at 64k (--dec-splits N, default 256, 0 = round 16 kernels).
+#   --concurrent: decode launches that do not depend on each other (k and v projections, the delta-net
+#   gate projections, the shared expert, the next router) may overlap on the GPU. Off by default.
+#   A real 64k prompt: about 60000 tokens of source text, then 64 tokens of decode on that real cache.
+# From round 18: prompt experts are demoted after a prompt (--no-prefill-demote), 32x32 tiles default.
+# From round 17: "qe mtp-test" scores 14 readings of the model's own draft block (MTP).
+# From round 16: --moe-span 2048, --no-wide-norm, --no-mma-decode. From round 15: --tensor-gemm.
+# Watch generation live: tail -F results/live.txt
+# From round 14: prompts run layer by layer over spans of 8192 tokens (--super-chunk, 0 = off).
+# From round 13: --event-moe (decode: one hand-over per token; the GPU pauses at each MoE router on
+# an event while the host picks the experts, instead of a full round trip per layer). Off by default
+# until measured; this script compares it. Round 12 changes (each behind a flag, all on by default):
+#   --mma-attn 8|4|0   prompt attention on the matrix units, keys read once per 16-key tile (0 = round 10 kernel)
+#   --no-dn-reg        delta-net prompt scan with state in registers off (round 10 kernel)
+#   --tile-shape 2|1|0 prompt GEMM tiles 64x64 / 64x32 / 32x32 (0 = round 10 tiles)
+#   --no-fast-q8       decode Q8_0 GEMV with 8 lanes per block and split work off
+#   --no-fuse-gr       gated-residual post step fused into the next norm off
+#
+#   ./run_round25.sh /path/to/model-00001-of-00002.gguf
+#
+# Short run (user asked for less Mac time): about 12 to 15 minutes, an estimate. Runs settled in
+# earlier rounds were dropped. SKIP64=1 leaves the 60k prompt out. FULL=1 adds make check and the
+# CPU perplexity.
+# Output: results/round25_<host>_<time>.tar.gz and results/.../summary.txt (paste that file back).
+set -u
+cd "$(dirname "$0")"
+if [ $# -lt 1 ]; then sed -n 2,40p "$0"; exit 1; fi
+TS=$(date +%Y%m%d_%H%M%S)
+HOST=$(hostname -s 2>/dev/null || echo mac)
+OUT="results/round25_${HOST}_${TS}"
+mkdir -p "$OUT"
+LOG="$OUT/run.log"
+LIVE="$OUT/live.txt"; : >"$LIVE"; ln -sfn "$(basename "$OUT")/live.txt" results/live.txt
+BUDGET_GB=${BUDGET_GB:-10}
+PPL_N=256; GEN=64; PF_TOKENS=2500
+step() { echo; echo "===== $* =====" | tee -a "$LOG"; }
+run() { echo "+ $*" >>"$LOG"; "$@" >>"$LOG" 2>&1; local rc=$?; echo "  -> exit $rc" | tee -a "$LOG"; return 0; }
+TIMECMD=""; [ "$(uname)" = Darwin ] && TIMECMD="/usr/bin/time -l"
+limit() { local s=$1 o=$2; shift 2; echo "+ $* (limit ${s}s)" >>"$LOG"
+  $TIMECMD perl -e 'alarm shift; exec @ARGV' "$s" "$@" >"$o" 2>"$o.err"; local rc=$?
+  grep -E "maximum resident|real" "$o.err" | tail -2 >>"$LOG"; echo "  -> exit $rc" | tee -a "$LOG"; return 0; }
+
+step "system"
+{ sw_vers; uname -a; sysctl -n machdep.cpu.brand_string hw.memsize hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null;
+  clang --version | head -1; python3 --version; git log --oneline 2>/dev/null | head -3; } >"$OUT/system.txt" 2>&1
+cat "$OUT/system.txt" >>"$LOG"
+step "build"
+run make -j8
+step "unit tests (make check, FULL=1 only)"
+[ "${FULL:-0}" = 1 ] && run sh -c "make check >'$OUT/check.txt' 2>&1"
+grep -E "metal|FAIL|SKIP|router" "$OUT/check.txt" 2>/dev/null | tee -a "$LOG" | head -20
+step "GPU kernels (correctness and the new attention timing)"
+run sh -c "./build/qe-gpu test --json '$OUT/gpu_test.json' >'$OUT/gpu_test.txt' 2>&1"
+grep -E "FAIL|router|metal:|all ok|attn_dec|attm_|gemmm_" "$OUT/gpu_test.txt" 2>/dev/null | tee -a "$LOG" | head -20
+
+MODEL="$1"; M="$OUT/model1"; mkdir -p "$M"; echo "$MODEL" >"$M/path.txt"
+step "header dump and tensor mapping ($MODEL)"
+python3 tools/gguf_dump.py "$MODEL" --json "$M/dump.json" >"$M/dump.txt" 2>&1
+./build/qe arch "$MODEL" >"$M/arch.txt" 2>&1; ARC=$?
+tail -32 "$M/arch.txt" | tee -a "$LOG"
+EXTRA=""; [ $ARC = 2 ] && { echo "  unmapped tensors; running with --allow-unmapped" | tee -a "$LOG"; EXTRA="--allow-unmapped"; }
+G="--gpu --mem-budget-gb $BUDGET_GB $EXTRA"
+TEXT="$M/eval_text.txt"; cp tests/data/eval_text.txt "$TEXT"
+./build/qe tokenize "$MODEL" --pieces - <"$TEXT" >"$M/eval_tokens.txt" 2>&1
+echo "  eval text: $(grep -c '^\[' "$M/eval_tokens.txt") tokens" | tee -a "$LOG"
+
+P0="The capital of France is"
+same() { # a b label
+  if cmp -s "$M/$1.txt" "$M/$2.txt"; then echo "$3: same ids" | tee -a "$LOG"; else echo "$3: ids DIFFER (see $1.txt and $2.txt)" | tee -a "$LOG"; fi; }
+dec() { # name limit tokens prompt extra args...
+  local n=$1 s=$2 k=$3 p=$4; shift 4
+  limit $s "$M/$n.txt" ./build/qe run "$MODEL" -p "$p" -n $k --spec 0 $G "$@" --json "$M/$n.json" --live "$LIVE" --live-title "$n"
+  grep -E "^decode time|prefill .* tok" "$M/$n.txt.err" | tail -2 | tee -a "$LOG"; }
+vm_stat >"$OUT/vm_stat_start.txt" 2>&1
+
+
+step "perplexity with the defaults on Metal (whole text; round 9 best reading was 1.357)"
+limit 900 "$M/ppl_gpu.txt" ./build/qe ppl "$MODEL" --file "$TEXT" -n 100000 $G
+cat "$M/ppl_gpu.txt" | tee -a "$LOG"; grep -E "metal:|qe:" "$M/ppl_gpu.txt.err" | head -5 | tee -a "$LOG"
+if [ "${FULL:-0}" = 1 ]; then
+  limit 2400 "$M/ppl_cpu.txt" ./build/qe ppl "$MODEL" --file "$TEXT" -n $PPL_N $EXTRA
+  cat "$M/ppl_cpu.txt" | tee -a "$LOG"
+fi
+
+step "chat with the defaults, Metal (speculative decoding off, then on: the ids must match)"
+CHAT="<|im_start|>user
+Write one sentence about the sea.<|im_end|>
+<|im_start|>assistant
+"
+STORY="The river runs past the old mill and under a stone bridge before it reaches the town. Every morning"
+gen() { # name spec prompt
+  limit 1200 "$M/$1.txt" ./build/qe run "$MODEL" -p "$3" -n $GEN --spec $2 $G --json "$M/$1.json" --live "$LIVE" --live-title "$1"
+  python3 - "$M/$1.json" "$MODEL" "$M/$1.text" <<'PY'
+import json, subprocess, sys
+try:
+    ids = json.load(open(sys.argv[1]))["output"]
+    t = subprocess.run(["./build/qe", "detokenize", sys.argv[2]] + [str(i) for i in ids], capture_output=True).stdout.decode("utf-8", "replace")
+    open(sys.argv[3], "w").write(t)
+except Exception as e:
+    open(sys.argv[3], "w").write("(no output: %s)" % e)
+PY
+  echo "  $1: $(python3 -c "import sys; print(repr(open(sys.argv[1]).read()[:400]))" "$M/$1.text")" | tee -a "$LOG"
+}
+gen gen_chat_s0 0 "$CHAT"
+gen gen_chat_s4 4 "$CHAT"
+python3 - "$M" <<'PY' | tee -a "$LOG"
+import json, os, sys
+m = sys.argv[1]
+try:
+    a = json.load(open(os.path.join(m, "gen_chat_s0.json")))["output"]; b = json.load(open(os.path.join(m, "gen_chat_s4.json")))["output"]
+    k = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), None)
+    print("  speculative decoding: %s" % ("same ids (lossless)" if a == b else "DIFFERENT ids from position %s" % k))
+except Exception as e:
+    print("  speculative decoding: no comparison (%s)" % e)
+PY
+
+
+
+step "64k context: decode at 64000 tokens of context, 256 tokens (target over 30 t/s); read pieces vs whole slices, 16 I/O threads"
+dec decode_64k_256 1200 256 "$P0" --fake-past 64000
+dec decode_64k_256_p0 1200 256 "$P0" --fake-past 64000 --io-piece-kb 0; same decode_64k_256 decode_64k_256_p0 "64k decode, 256 KB read pieces vs whole slices"
+dec decode_64k_256_t16 1200 256 "$P0" --fake-past 64000 --io-threads 16; same decode_64k_256 decode_64k_256_t16 "64k decode, 16 I/O threads vs 8"
+step "expert reads by misses per layer and piece size"
+limit 300 "$M/expert_bench.txt" ./build/qe expert-bench "$MODEL" --tokens 32 --threads 8,16 --misses 3,8 --piece-kb 0,128,256,512 --no-sweep --json "$M/expert_bench.json"
+grep -E "misses .* per layer" "$M/expert_bench.txt" | tee -a "$LOG"
+step "decode at short context"
+dec decode_0 600 $GEN "$P0"
+
+step "a real ${PF_TOKENS}-token prompt"
+cat src/cpu_model.cpp HANDOFF.md NOTES.md 2>/dev/null | head -c 200000 >"$OUT/long_prompt.txt"
+PROMPT=$(python3 -c "import sys; print(open(sys.argv[1], errors='replace').read()[:int(sys.argv[2])*4])" "$OUT/long_prompt.txt" "$PF_TOKENS")
+pre() { local n=$1 s=$2; shift 2
+  limit $s "$M/$n.txt" ./build/qe run "$MODEL" -p "$PROMPT" -n 64 --spec 0 $G "$@" --json "$M/$n.json" --live "$LIVE" --live-title "$n"
+  grep -E "^prefill|^decode time" "$M/$n.txt.err" | tail -4 | tee -a "$LOG"; }
+pre prefill_real 600
+
+if [ "${SKIP64:-0}" != 1 ]; then
+  step "a real 64k prompt: about 60000 tokens, then 128 tokens of decode on that cache (targets: prompt 600 t/s, decode 30 t/s)"
+  python3 -c "import sys; t=open(sys.argv[1], errors='replace').read(); open(sys.argv[2], 'w').write((t * 3)[:400000])" "$OUT/long_prompt.txt" "$OUT/prompt64.txt"
+  ./build/qe tokenize "$MODEL" - <"$OUT/prompt64.txt" >"$OUT/prompt64_ids_all.txt" 2>"$OUT/prompt64_tok.err"
+  python3 -c "import json, sys; ids = json.load(open(sys.argv[1])); n = min(len(ids), 60000); open(sys.argv[2], 'w').write(','.join(map(str, ids[:n]))); print('  64k prompt: %d tokens' % n)" "$OUT/prompt64_ids_all.txt" "$OUT/prompt64_ids.txt" | tee -a "$LOG"
+  p64() { local n=$1; shift
+    limit 3000 "$M/$n.txt" ./build/qe run "$MODEL" --ids-file "$OUT/prompt64_ids.txt" -n 128 --spec 0 $G "$@" --json "$M/$n.json" --live "$LIVE" --live-title "$n"
+    grep -E "^prefill|^decode time" "$M/$n.txt.err" | tail -4 | tee -a "$LOG"; }
+  p64 prefill_64k
+fi
+
+vm_stat >"$OUT/vm_stat_end.txt" 2>&1
+step "summary"
+python3 - "$OUT" <<'PY' | tee "$OUT/summary.txt" | tee -a "$LOG"
+import json, os, sys
+out = sys.argv[1]; m = os.path.join(out, "model1")
+def first_json(p):
+    try:
+        for ln in open(p, errors="replace"):
+            if ln.startswith("{"): return json.loads(ln)
+    except OSError: pass
+    return None
+def rss(p):
+    try:
+        for ln in open(p + ".err", errors="replace"):
+            if "maximum resident" in ln: return int(ln.split()[0]) / 1e9
+    except OSError: pass
+    return None
+def jget(n):
+    try: return json.load(open(os.path.join(m, n + ".json")))
+    except Exception: return None
+tps = lambda n, k="decode_tps": (jget(n) or {}).get(k, 0)
+def io(n):
+    d = jget(n)
+    return "%.1f t/s (reads %.1f ms, busy %.1f ms)" % (d.get("decode_tps", 0), d.get("expert_io_ms_per_token", 0), d.get("device_busy_ms_per_token", 0)) if d else "no result"
+def hits(n):
+    try:
+        for ln in open(os.path.join(m, n + ".txt.err"), errors="replace"):
+            if "expert hits" in ln:
+                h, mi = int(ln.split("expert hits")[1].split()[0]), int(ln.split("misses")[1].split()[0])
+                return "%.1f%%" % (100.0 * h / max(1, h + mi))
+    except Exception: pass
+    return "-"
+rs = [r for r in (rss(os.path.join(m, n)) for n in os.listdir(m) if n.endswith(".txt") and os.path.exists(os.path.join(m, n + ".err"))) if r]
+print("round 25 (short run): expert reads in 256 KB pieces over the I/O threads; _p0 = whole slices (round 24), _t16 = 16 I/O threads")
+d64 = max(tps(n) for n in ("decode_64k_256", "decode_64k_256_p0", "decode_64k_256_t16"))
+pj = jget("prefill_64k") or {}
+print("TARGETS (at 64k context)")
+print("  decode at 64k over 30 t/s:  after the real 60k prompt %.1f t/s; fake 64k cache best %.1f t/s  %s" % (tps("prefill_64k"), d64, "MET" if max(d64, tps("prefill_64k")) > 30 else "not yet"))
+print("  prompt at 64k over 600 t/s: %s" % ("%.0f t/s (%d tokens, %.0f s)" % (pj.get("prefill_tps", 0), pj.get("prefill_tokens_run", 0), pj.get("prefill_seconds", 0)) if pj else "no result"))
+print("  peak RSS under 10 GB:       worst %.2f GB  %s" % (max(rs) if rs else 0, "MET" if rs and max(rs) < 10 else "check"))
+print("  bar: MoEShift about 20 t/s at 64k")
+print("64k decode, 256 tokens: pieces %s, hits %s" % (io("decode_64k_256"), hits("decode_64k_256")))
+print("                        whole slices %s" % io("decode_64k_256_p0"))
+print("                        16 I/O threads %s" % io("decode_64k_256_t16"))
+print("after the real 60k prompt: %s, hits %s" % (io("prefill_64k"), hits("prefill_64k")))
+print("short decode: %s; 2.5k prompt %.0f t/s" % (io("decode_0"), tps("prefill_real", "prefill_tps")))
+try:
+    eb = json.load(open(os.path.join(m, "expert_bench.json"))).get("miss_sweep", [])
+    for th in sorted(set(r["threads"] for r in eb)):
+        print("expert-bench %d threads, layer ms (whole / 128 / 256 / 512 KB pieces): %s" % (th, "; ".join(
+            "%d misses %s" % (mi, " / ".join("%.2f" % r["layer_mean_ms"] for r in eb if r["threads"] == th and r["misses"] == mi))
+            for mi in sorted(set(r["misses"] for r in eb)))))
+except Exception as e: print("expert-bench: no result (%s)" % e)
+d = first_json(os.path.join(m, "ppl_gpu.txt"))
+print("ppl_gpu  %s" % ("%d tokens: mean nll %.4f, ppl %.2f, top1 %.3f" % (d["scored"], d["mean_nll"], d["ppl"], d["top1"]) if d else "no result"))
+for n in ("gen_chat_s0",):
+    try: print("%s: %r" % (n, open(os.path.join(m, n + ".text"), errors="replace").read()[:200]))
+    except OSError: print("%s: no result" % n)
+for n in ("prefill_64k", "decode_64k_256", "decode_0"):
+    d = jget(n)
+    if d and d.get("decode_ms_per_token"):
+        print("%-15s per token %.1f ms: waiting on device %.1f (busy %.1f), expert reads %.1f, host %.1f" % (n, d["decode_ms_per_token"],
+              d["device_wait_ms_per_token"], d["device_busy_ms_per_token"], d["expert_io_ms_per_token"], d["host_ms_per_token"]))
+try:
+    for ln in open(os.path.join(m, "prefill_64k.txt.err"), errors="replace"):
+        if ln.startswith("prefill time"): print("prefill_64k: " + ln.strip())
+except OSError: pass
+PY
+{ echo "--- id checks"; grep -E "long-context decode attention|concurrent|expert cache:" "$M"/decode_64k.txt.err "$M"/decode_0_conc.txt.err 2>/dev/null | head -3; grep -E ": same ids|ids DIFFER|speculative decoding:" "$LOG"
+  echo "--- GPU kernel test (64k decode attention: kernels 1 to 4)"; grep -E "FAIL|attn_dec|all ok" "$OUT/gpu_test.txt" 2>/dev/null | head -12
+  echo "--- steps that failed (command, then exit code)"; grep -B1 -E "exit [1-9]" "$LOG" | grep -E "^\+|exit" | cut -c1-200 | head -20
+  for f in "$M"/*.txt.err; do grep -lE "error|failed|did not reach|QE_CHECK" "$f" >/dev/null 2>&1 && { echo "--- errors in $(basename "$f")"; grep -E "error|failed|did not reach" "$f" | head -3; }; done
+} | tee -a "$OUT/summary.txt"
+tar -czf "$OUT.tar.gz" -C results "$(basename "$OUT")"
+echo
+echo "Generated text of every step: $(pwd)/$LIVE"
+echo "Done. Paste this file back: $(pwd)/$OUT/summary.txt"
+grep -E "exit [1-9]" "$LOG" >/dev/null && echo "(some steps reported errors; they are in the log, send it anyway)"

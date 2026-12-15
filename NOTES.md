@@ -130,6 +130,8 @@ library. Python is used for tooling and tests only.
   read weights through mmap; prompted by the user's report of MoEShift's 64k speed (its code not read).
 - Splitting query heads over simdgroups to cut registers per lane and raise occupancy: general GPU
   practice (register pressure limits resident threads), own reasoning from the round 22 numbers.
+- Splitting each expert read into pieces queued over many threads to raise SSD queue depth: general
+  storage practice (NVMe throughput grows with requests in flight), own reasoning from round 22.
 - Decoding each weight once for all tokens of a small batch (verify passes): the general idea of
   batched GEMV in speculative decoding, from the speculative decoding papers (Leviathan et al. 2023).
 

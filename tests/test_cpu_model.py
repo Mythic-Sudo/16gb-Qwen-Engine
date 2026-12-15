@@ -408,10 +408,13 @@ def main():
         n = 12
         for kv_q8, extra, split in ((False, [], False), (True, [], False), (True, ["--expert-cache-gb", "0.0001"], False),
                                     (True, ["--expert-cache-gb", "0.0001", "--no-prefetch"], False),
+                                    (True, ["--expert-cache-gb", "0.0001", "--io-piece-kb", "1", "--io-threads", "3"], False),
+                                    (True, ["--expert-cache-gb", "0.0001", "--io-piece-kb", "0", "--io-threads", "1"], True),
                                     (True, ["--expert-cache-gb", "0.0001"], True),
                                     (True, ["--gpu-shim"], False),
                                     (True, ["--gpu-shim", "--expert-cache-gb", "0.0001"], True),
                                     (True, ["--gpu-shim", "--expert-cache-gb", "0.0001", "--no-overlap-io"], False),
+                                    (True, ["--gpu-shim", "--expert-cache-gb", "0.0001", "--io-piece-kb", "1"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "0"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "5"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "5", "--expert-cache-gb", "0.0001"], False),

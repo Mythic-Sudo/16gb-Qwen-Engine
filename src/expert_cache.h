@@ -87,6 +87,9 @@ public:
     // offsets of each part inside a slot
     const std::vector<uint64_t>& part_offsets(int layer) const { return part_off_[layer]; }
     int max_prefetch_queue = 2;
+    // reads are split into pieces of this many bytes (0: one read per part), so one missing expert
+    // keeps several I/O threads busy instead of one (round 25; the SSD needs queue depth)
+    uint64_t piece_bytes = 256 << 10;
     uint64_t loads = 0, prefetches_issued = 0, prefetch_hits = 0, bytes_read = 0;
 
 private:
@@ -103,7 +106,10 @@ private:
     std::vector<uint8_t> was_prefetch_;
     std::mutex m_;
     std::condition_variable cv_, io_cv_;
-    std::deque<std::pair<int, uint64_t>> q_;  // (slot, key)
+    struct Job { int slot; uint32_t part; uint64_t off, len; bool first; };  // one piece of one part
+    std::deque<Job> q_;
+    std::vector<uint32_t> pending_;  // pieces still to land, per slot
+    std::vector<uint64_t> slot_key_;  // the key being loaded into each slot
     std::vector<std::thread> io_;
     bool stop_ = false;
 };

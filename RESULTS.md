@@ -627,6 +627,17 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   64k). Real 60k prompt: 136 t/s, 252 t/s with --tensor-attn, same ppl 2.74 and same ids. After
   it, decode 9.8 t/s (expert reads 45 ms). Short decode 22.5 t/s. Peak 7.56 GB.
 
+## Iteration 105 (round 25, unmeasured on Metal)
+
+- 105: expert reads in pieces. Round 22 at 64k: 27 ms of expert reads per token, 45 ms after the
+  real 60k prompt. Each missing expert went to one I/O thread as 3 reads in a row (gate, up, down,
+  about 0.4 MB each), so a layer with 2 or 3 misses kept only 2 or 3 reads in flight on an SSD that
+  wants many. Now each part splits into 256 KB pieces queued as separate jobs over all I/O threads;
+  the slot turns ready when its last piece lands (--io-piece-kb 0 = round 24, --io-threads N).
+  Same bytes in the same places, so same ids: toy model tests pass with 1 KB pieces, 3 threads, on
+  the CPU and the GPU shim. expert-bench gains --misses/--piece-kb to time layer reads directly.
+  Expected gain is an estimate until the Mac runs it.
+
 ## Iteration 104 (round 24, unmeasured on Metal)
 
 - Defaults from round 22: tensor-op prompt attention on (--no-tensor-attn = off), decode kernel 1.
