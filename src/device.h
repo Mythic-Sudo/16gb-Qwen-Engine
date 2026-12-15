@@ -40,6 +40,7 @@ public:
     virtual DBuf wrap(const void* p, size_t bytes) = 0;     // no-copy view of page-aligned host memory
     virtual void launch(const Launch& l) = 0;               // queued in order
     virtual void flush() = 0;                               // run everything queued, wait
+    virtual void commit() {}                                // hand queued work to the device without waiting
     virtual bool has_kernel(const std::string& k) const = 0;
     // timing, filled by flush(): GPU execution time of the command buffers and host time spent
     // blocked waiting for them (Metal; the shim leaves both at 0)

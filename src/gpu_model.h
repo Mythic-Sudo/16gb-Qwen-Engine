@@ -20,6 +20,7 @@ struct GpuOptions {
     int gemv1_rows = 4096;    // GEMVs with fewer output rows (all matrices together) use one row per simdgroup (0: off)
     bool flash_attn = true;   // register-resident attention kernel for decode and prompt chunks (false: round 9 kernels)
     int flash_chunk = 2048;   // keys per simdgroup in prompt-chunk attention with the flash kernel
+    bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
 };
 
 class GpuModel : public CpuModel {
@@ -82,7 +83,8 @@ private:
     bool chunk_ok() const;
     void gemv(const W& w, const DBuf& x, uint64_t xoff, const DBuf& y, uint64_t yoff);
     void gemv_raw(uint32_t type, const DBuf& wbuf, const DBuf& offs, uint64_t offs_at, int nmat, uint32_t nrows, uint32_t ncols,
-                  uint64_t row_bytes, uint32_t x_stride, uint32_t y_stride, const DBuf& x, uint64_t xoff, const DBuf& y, uint64_t yoff);
+                  uint64_t row_bytes, uint32_t x_stride, uint32_t y_stride, const DBuf& x, uint64_t xoff, const DBuf& y, uint64_t yoff,
+                  uint64_t name_rows = 0);  // name_rows: rows that pick the kernel (0: nrows * nmat)
     void norm_rows(const DBuf& x, uint64_t xoff, const W& w, const DBuf& y, uint64_t yoff, int n, int nrows, int stride, bool plus_one);
     void add(const DBuf& x, const DBuf& y, int n, float s = 1.0f);
     void flush();
@@ -118,6 +120,8 @@ private:
     DBuf EGE_, EGK_, EGV_, PEGE_, PEGK_, PEGV_;
     void engram_dev(int il, const int32_t* toks, int pos0, int nt);
     uint32_t gr_rows_ = 0, gr_rank_ = 0;  // largest down rows / rank
+    uint32_t max_ff_ = 1;  // largest expert / shared / dense ff (scratch row length)
+    DBuf rperm_;           // decode MoE: position of each routed expert in the launch order (per layer)
     // arena of resident weights (host memory wrapped as one device buffer)
     uint8_t* arena_host_ = nullptr;
     uint64_t arena_bytes_ = 0;

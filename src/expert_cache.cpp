@@ -2,6 +2,7 @@
 #include "expert_cache.h"
 #include "common.h"
 #include "io_pool.h"
+#include <algorithm>
 #include <cmath>
 
 namespace qe {
@@ -192,26 +193,45 @@ void ExpertCache::prefetch(int layer, int expert) {
     if (start_load(k, true) >= 0) ++prefetches_issued;
 }
 
-std::vector<const uint8_t*> ExpertCache::acquire_many(int layer, const std::vector<int>& experts, uint64_t* hits) {
+std::vector<const uint8_t*> ExpertCache::acquire_many(int layer, const std::vector<int>& experts, uint64_t* hits,
+                                                    std::vector<char>* ready) {
     std::vector<int> slot(experts.size(), -1);
     std::unique_lock<std::mutex> lk(m_);
+    bool demand = false;
     for (size_t i = 0; i < experts.size(); ++i) {
         uint64_t k = CachePolicy::key(layer, experts[i]);
         int s = pol_.find(k);
-        if (s >= 0) ++*hits;
-        else
+        if (s >= 0) {
+            ++*hits;
+            if (was_prefetch_[s]) { ++prefetch_hits; was_prefetch_[s] = 0; }
+        } else {
             while ((s = start_load(k, false)) < 0) cv_.wait(lk);  // all pinned: wait for a slot
+            demand = true;
+        }
         pol_.touch(s);
         pol_.pin(s);
         slot[i] = s;
     }
+    // demand loads go ahead of queued prefetch guesses (their order among themselves is kept)
+    if (demand && q_.size() > 1)
+        std::stable_partition(q_.begin(), q_.end(), [&](const std::pair<int, uint64_t>& j) { return !was_prefetch_[j.first]; });
     std::vector<const uint8_t*> out(experts.size());
+    if (ready) ready->assign(experts.size(), 0);
     for (size_t i = 0; i < experts.size(); ++i) {
         const int s = slot[i];
-        cv_.wait(lk, [&] { return st_[s] == READY; });
+        if (ready) (*ready)[i] = st_[s] == READY;
+        else cv_.wait(lk, [&] { return st_[s] == READY; });
         out[i] = base_ + (uint64_t)s * slot_bytes_;
     }
     return out;
+}
+
+void ExpertCache::wait_slots(const std::vector<const uint8_t*>& slots) {
+    std::unique_lock<std::mutex> lk(m_);
+    for (const uint8_t* p : slots) {
+        const int s = (int)((uint64_t)(p - base_) / slot_bytes_);
+        cv_.wait(lk, [&] { return st_[s] == READY; });
+    }
 }
 
 void ExpertCache::load_ahead(int layer, const std::vector<int>& experts) {

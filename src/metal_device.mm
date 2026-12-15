@@ -102,6 +102,18 @@ public:
         }
     }
 
+    void commit() override {
+        if (!cb_ || per_kernel) return;
+        @autoreleasepool {
+            [enc_ endEncoding];
+            [cb_ commit];
+            sent_.push_back(cb_);
+        }
+        cb_ = nil;
+        enc_ = nil;
+        queued_ = 0;
+    }
+
     void flush() override {
         if (!cb_ && sent_.empty()) return;
         @autoreleasepool {

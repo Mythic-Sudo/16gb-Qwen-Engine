@@ -409,6 +409,7 @@ def main():
                                     (True, ["--expert-cache-gb", "0.0001"], True),
                                     (True, ["--gpu-shim"], False),
                                     (True, ["--gpu-shim", "--expert-cache-gb", "0.0001"], True),
+                                    (True, ["--gpu-shim", "--expert-cache-gb", "0.0001", "--no-overlap-io"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "0"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "5"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "5", "--expert-cache-gb", "0.0001"], False),

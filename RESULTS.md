@@ -404,6 +404,14 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Note: the fast Q6_K and one-row GEMV sum in a different order than the old kernels, so a greedy id
   can differ after many tokens on a near tie. The round compares ids for each change.
 
+## Round 11 (expert reads overlapped with GPU work; not measured on the Mac)
+
+- 73 (kept): decode hands the cached experts and the shared expert to the GPU before waiting for
+  missing experts, then runs the missing ones as a second launch; sums unchanged (router order).
+  Missing experts jump ahead of prefetch guesses in the read queue. Toy models on the shim: same
+  logits. Estimate: hides part of round 9's 13.4 ms per token of expert reads. Unmeasured.
+- 74 (kept): short run script by default (`run_round11.sh`, FULL=1 for the long steps).
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

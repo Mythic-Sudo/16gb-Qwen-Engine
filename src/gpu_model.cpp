@@ -279,8 +279,10 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     rids_ = dev_->alloc((size_t)c.n_layer * topk * 4); rwts_ = dev_->alloc((size_t)c.n_layer * topk * 4);
     pred_logits_ = dev_->alloc((size_t)2 * E * 4);
     eoffs_ = dev_->alloc((size_t)c.n_layer * 3 * topk * 8);
-    hg_ = dev_->alloc((size_t)topk * 2 * max_ff * 4); hu_ = dev_->alloc((size_t)topk * max_ff * 4);
-    hs_ = dev_->alloc((size_t)topk * max_ff * 4); ys_ = dev_->alloc((size_t)(topk + 1) * d * 4); sgl_ = dev_->alloc(16);
+    // one row more than the routed experts: the shared expert's own scratch (it runs alongside them)
+    hg_ = dev_->alloc((size_t)(topk + 1) * 2 * max_ff * 4); hu_ = dev_->alloc((size_t)(topk + 1) * max_ff * 4);
+    hs_ = dev_->alloc((size_t)(topk + 1) * max_ff * 4); max_ff_ = (uint32_t)max_ff;
+    rperm_ = dev_->alloc((size_t)c.n_layer * topk * 4); ys_ = dev_->alloc((size_t)(topk + 1) * d * 4); sgl_ = dev_->alloc(16);
     // prefill workspace: rows for one prompt chunk (pages are committed when first touched)
     pchunk_ = std::max(0, std::min(g.prefill_chunk, nctx));
     if (pchunk_ > 1) {
@@ -337,9 +339,9 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
 // ---------------------------------------------------------------- launch helpers
 void GpuModel::gemv_raw(uint32_t type, const DBuf& wbuf, const DBuf& offs, uint64_t offs_at, int nmat, uint32_t nrows,
                         uint32_t ncols, uint64_t row_bytes, uint32_t x_stride, uint32_t y_stride, const DBuf& x, uint64_t xoff,
-                        const DBuf& y, uint64_t yoff) {
+                        const DBuf& y, uint64_t yoff, uint64_t name_rows) {
     Launch l;
-    l.fn = gemv_name(type, ncols, (uint64_t)nrows * (uint64_t)std::max(1, nmat));
+    l.fn = gemv_name(type, ncols, name_rows ? name_rows : (uint64_t)nrows * (uint64_t)std::max(1, nmat));
     const bool fast = l.fn.find("_fast_r") != std::string::npos;
     const uint32_t NR = fast ? (uint32_t)(l.fn.back() - '0') : (l.fn.compare(0, 6, "gemv1_") == 0 ? 1 : 4),
                    SG = (uint32_t)std::max(1, gopt_.gemv_sg);
@@ -864,11 +866,12 @@ void GpuModel::ffn_layer(int il) {
     const LayerDesc& L = cfg_.layers[il];
     const ArchConfig& c = cfg_;
     const int d = c.n_embd;
-    auto swiglu = [&](const DBuf& g, uint64_t goff, const DBuf& u, uint64_t uoff, uint32_t ff, uint32_t gstride, uint32_t nmat) {
+    auto swiglu = [&](const DBuf& g, uint64_t goff, const DBuf& u, uint64_t uoff, uint32_t ff, uint32_t gstride, uint32_t nmat,
+                      uint64_t yoff = 0) {
         Launch l;
         l.fn = "swiglu_s";
         SwArgsH sa{ff, gstride, ff * nmat};
-        l.args = {B(g, goff), B(u, uoff), B(hs_), V(sa)};
+        l.args = {B(g, goff), B(u, uoff), B(hs_, yoff), V(sa)};
         l.grid[0] = ff * nmat;
         l.tg[0] = 256;
         l.by_threads = true;
@@ -915,35 +918,45 @@ void GpuModel::ffn_layer(int il) {
         }
         // slot offsets of the chosen experts: gate (or gate_up), up, down
         uint64_t* eo = eoffs_.as<uint64_t>() + (size_t)il * 3 * topk;
-        // all misses of this layer are queued before waiting on any, so the I/O threads read them
-        // in parallel (one acquire() per expert waited for each read in turn)
+        const std::vector<int> idv(ids, ids + topk);
+        for (int j = 0; j < topk; ++j) QE_CHECK(idv[j] >= 0 && idv[j] < E, "router returned expert %d", idv[j]);
+        // overlap: experts already in the cache (and the shared expert) go to the GPU while the
+        // missing ones are read; the misses follow in a second launch. All misses of the layer are
+        // queued before waiting on any, so the I/O threads read them in parallel.
+        const bool ovl = ecache_ && gopt_.overlap_io;
         std::vector<const uint8_t*> slots;
+        std::vector<char> ready;
         if (ecache_) {
-            for (int j = 0; j < topk; ++j) QE_CHECK(ids[j] >= 0 && ids[j] < E, "router returned expert %d", ids[j]);
             uint64_t hits = 0;
             const double t0 = now_sec();
-            slots = ecache_->acquire_many(il, std::vector<int>(ids, ids + topk), &hits);
+            slots = ecache_->acquire_many(il, idv, &hits, ovl ? &ready : nullptr);
             io_s += now_sec() - t0;
             stats.expert_hits += hits;
             stats.expert_misses += (uint64_t)topk - hits;
         }
-        for (int j = 0; j < topk; ++j) {
-            const int e = ids[j];
-            QE_CHECK(e >= 0 && e < E, "router returned expert %d", e);
+        // launch order: resident experts first, then the ones still loading (router order otherwise)
+        std::vector<int> ord;
+        for (int j = 0; j < topk; ++j) if (!ovl || ready[(size_t)j]) ord.push_back(j);
+        const int nready = (int)ord.size();
+        for (int j = 0; j < topk; ++j) if (ovl && !ready[(size_t)j]) ord.push_back(j);
+        uint32_t* perm = rperm_.as<uint32_t>() + (size_t)il * topk;  // router position -> launch row
+        for (int q = 0; q < topk; ++q) {
+            const int j = ord[(size_t)q], e = idv[(size_t)j];
+            perm[j] = (uint32_t)q;
             if (ecache_) {
-                const uint8_t* s = slots[(size_t)j];
+                const uint8_t* sp = slots[(size_t)j];
                 held_.push_back({il, e});
                 const auto& po = ecache_->part_offsets(il);
-                const uint64_t base = (uint64_t)(s - ecache_mem_);
-                if (w.fused_gu) { eo[j] = base + po[0]; eo[2 * topk + j] = base + po[1]; }
-                else { eo[j] = base + po[0]; eo[topk + j] = base + po[1]; eo[2 * topk + j] = base + po[2]; }
+                const uint64_t base = (uint64_t)(sp - ecache_mem_);
+                if (w.fused_gu) { eo[q] = base + po[0]; eo[2 * topk + q] = base + po[1]; }
+                else { eo[q] = base + po[0]; eo[topk + q] = base + po[1]; eo[2 * topk + q] = base + po[2]; }
             } else {
-                if (w.fused_gu) eo[j] = w.exp_arena_off[2] + (uint64_t)e * w.exp_stride[2];
+                if (w.fused_gu) eo[q] = w.exp_arena_off[2] + (uint64_t)e * w.exp_stride[2];
                 else {
-                    eo[j] = w.exp_arena_off[0] + (uint64_t)e * w.exp_stride[0];
-                    eo[topk + j] = w.exp_arena_off[1] + (uint64_t)e * w.exp_stride[1];
+                    eo[q] = w.exp_arena_off[0] + (uint64_t)e * w.exp_stride[0];
+                    eo[topk + q] = w.exp_arena_off[1] + (uint64_t)e * w.exp_stride[1];
                 }
-                eo[2 * topk + j] = w.exp_arena_off[3] + (uint64_t)e * w.exp_stride[3];
+                eo[2 * topk + q] = w.exp_arena_off[3] + (uint64_t)e * w.exp_stride[3];
             }
         }
         if (ecache_) ecache_->step();
@@ -951,50 +964,71 @@ void GpuModel::ffn_layer(int il) {
         const uint64_t eo_at = (uint64_t)il * 3 * topk * 8;
         const GTensor* tin = L.get(w.fused_gu ? "exp_gate_up" : "exp_gate");
         const uint32_t ff = (uint32_t)(w.fused_gu ? tin->ne[1] / 2 : tin->ne[1]);
-        if (w.fused_gu) {
-            gemv_raw(w.eg_type, wb, eoffs_, eo_at, topk, 2 * ff, (uint32_t)d, w.eg_rb, 0, 2 * ff, b_, 0, hg_, 0);
-            swiglu(hg_, 0, hg_, (uint64_t)ff * 4, ff, 2 * ff, (uint32_t)topk);
-        } else {
-            gemv_raw(w.eg_type, wb, eoffs_, eo_at, topk, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hg_, 0);
-            gemv_raw(w.eu_type, wb, eoffs_, eo_at + (uint64_t)topk * 8, topk, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hu_, 0);
-            swiglu(hg_, 0, hu_, 0, ff, ff, (uint32_t)topk);
+        // the shared expert first: it needs nothing from the cache (scratch row topk of hg_/hu_/hs_)
+        const uint64_t yo = (uint64_t)topk * d * 4;
+        if (w.sh_gate) {
+            const uint32_t sff = (uint32_t)w.sh_gate.rows;
+            const uint64_t go = (uint64_t)topk * 2 * max_ff_ * 4, uo = (uint64_t)topk * max_ff_ * 4;
+            gemv(w.sh_gate, b_, 0, hg_, go);
+            gemv(w.sh_up, b_, 0, hu_, uo);
+            swiglu(hg_, go, hu_, uo, sff, sff, 1, uo);
+            gemv(w.sh_down, hs_, uo, ys_, yo);
+            if (w.sh_gate_inp)
+                gemv_raw(T_F32, arena_, offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8, 1, 1, (uint32_t)d, (uint64_t)d * 4, 0, 0, b_, 0, sgl_, 0);
         }
-        gemv_raw(w.ed_type, wb, eoffs_, eo_at + (uint64_t)2 * topk * 8, topk, (uint32_t)d, ff, w.ed_rb, ff, (uint32_t)d, hs_, 0, ys_, 0);
+        // routed experts in launch rows [a, b); the kernel choice follows all topk rows, as before
+        auto experts = [&](int a, int bq) {
+            const int n = bq - a;
+            if (n <= 0) return;
+            const uint64_t A = (uint64_t)a;
+            if (w.fused_gu) {
+                gemv_raw(w.eg_type, wb, eoffs_, eo_at + A * 8, n, 2 * ff, (uint32_t)d, w.eg_rb, 0, 2 * ff, b_, 0, hg_, A * 2 * ff * 4,
+                         (uint64_t)topk * 2 * ff);
+                swiglu(hg_, A * 2 * ff * 4, hg_, A * 2 * ff * 4 + (uint64_t)ff * 4, ff, 2 * ff, (uint32_t)n, A * ff * 4);
+            } else {
+                gemv_raw(w.eg_type, wb, eoffs_, eo_at + A * 8, n, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hg_, A * ff * 4,
+                         (uint64_t)topk * ff);
+                gemv_raw(w.eu_type, wb, eoffs_, eo_at + ((uint64_t)topk + A) * 8, n, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hu_,
+                         A * ff * 4, (uint64_t)topk * ff);
+                swiglu(hg_, A * ff * 4, hu_, A * ff * 4, ff, ff, (uint32_t)n, A * ff * 4);
+            }
+            gemv_raw(w.ed_type, wb, eoffs_, eo_at + ((uint64_t)2 * topk + A) * 8, n, (uint32_t)d, ff, w.ed_rb, ff, (uint32_t)d, hs_,
+                     A * ff * 4, ys_, A * d * 4, (uint64_t)topk * d);
+        };
+        experts(0, nready);
+        if (nready < topk) {
+            dev_->commit();  // the GPU works on these while the reads finish
+            std::vector<const uint8_t*> wait;
+            for (int q = nready; q < topk; ++q) wait.push_back(slots[(size_t)ord[(size_t)q]]);
+            const double t0 = now_sec();
+            ecache_->wait_slots(wait);
+            io_s += now_sec() - t0;
+            experts(nready, topk);
+        }
         {
+            // experts summed in router order whatever the launch order (same sums as before)
             Launch l;
-            l.fn = "moe_combine";
+            l.fn = "moe_combine_perm";
             MixArgsH ma{(uint32_t)d, (uint32_t)topk, 0};
-            l.args = {B(ys_), B(rwts_, (uint64_t)il * topk * 4), B(t_), V(ma)};
+            l.args = {B(ys_), B(rwts_, (uint64_t)il * topk * 4), B(t_), V(ma), B(rperm_, (uint64_t)il * topk * 4)};
             l.grid[0] = (uint32_t)d;
             l.tg[0] = 256;
             l.by_threads = true;
             dev_->launch(l);
         }
         if (w.sh_gate) {
-            const uint32_t sff = (uint32_t)w.sh_gate.rows;
-            const uint64_t yo = (uint64_t)topk * d * 4;
-            gemv(w.sh_gate, b_, 0, hg_, 0);
-            gemv(w.sh_up, b_, 0, hu_, 0);
-            swiglu(hg_, 0, hu_, 0, sff, sff, 1);
-            gemv(w.sh_down, hs_, 0, ys_, yo);
+            Launch l;
             if (w.sh_gate_inp) {
-                gemv_raw(T_F32, arena_, offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8, 1, 1, (uint32_t)d, (uint64_t)d * 4, 0, 0, b_, 0, sgl_, 0);
-                Launch l;
                 l.fn = "add_sig";
                 l.args = {B(t_), B(ys_, yo), B(sgl_)};
-                l.grid[0] = (uint32_t)d;
-                l.tg[0] = 256;
-                l.by_threads = true;
-                dev_->launch(l);
             } else {
-                Launch l;
                 l.fn = "add_scaled";
                 l.args = {B(t_), B(ys_, yo), V(1.0f)};
-                l.grid[0] = (uint32_t)d;
-                l.tg[0] = 256;
-                l.by_threads = true;
-                dev_->launch(l);
             }
+            l.grid[0] = (uint32_t)d;
+            l.tg[0] = 256;
+            l.by_threads = true;
+            dev_->launch(l);
         }
     } else if (w.ffn_gate) {
         const uint32_t ff = (uint32_t)w.ffn_gate.rows;

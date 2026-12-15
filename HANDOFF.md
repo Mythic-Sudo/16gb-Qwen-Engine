@@ -1,11 +1,27 @@
 # HANDOFF
 
-State after round 10 (2026-12-15, iterations 0 to 72). Round 10 is packaged and waits for a run
-on the Mac (`./run_round10.sh model-00001-of-00002.gguf`, supersedes rounds 2 to 9). Round 9 on
-the Mac reached NLL 1.357 with a reading that gave coherent chat; that reading is now the default.
-Round 10 adds faster decode kernels (Q6_K GEMV, one-row GEMV, register-resident attention) and
-fixes the long-prompt path (attention that streams keys once, tiled GEMM for the IQ expert
-formats). Read this first when picking the work up.
+State after round 11 (2026-12-15, iterations 0 to 74). From here a Claude Code session on the
+Mac mini takes over and measures directly, so the run-a-round-and-send-it-back loop ends. Round 10
+(`run_round10.sh`) is unmeasured; round 11 (`run_round11.sh`) adds the items below on top of it.
+
+### What changed since round 10, and what is untested
+
+- 73: decode overlaps expert reads with GPU work. After the router sync, the cached experts and the
+  shared expert are encoded and handed to the GPU (`Device::commit`), then the host waits for the
+  missing experts and encodes them as a second launch. `moe_combine_perm` sums in router order, so
+  the sums are the same as before. Missing experts are now read before queued prefetch guesses.
+  `--no-overlap-io` turns it off. Tested: toy models on the CPU-thread shim (hit, partial and
+  all-miss layers all seen; same logits as without the cache). Untested: Metal, real speed, and
+  whether CPU writes into the cache buffer while a command buffer runs cause any stall on Metal.
+- 74: `run_round11.sh` is short by default (about 10 to 15 minutes, estimate); `FULL=1` adds make
+  check, the GPU kernel timing, the CPU perplexity, the token-by-token prompt, the 15k-token prompt,
+  decode at 15000 tokens of context and the variant search. `run_round10.sh` runs decode at 15000
+  only with `FULL=1`.
+- Still unmeasured on Metal from round 10: the new defaults (chat should read well), the Q6_K and
+  one-row GEMVs, register-resident attention, the IQ tiled GEMM decoders, commit-every 48.
+
+Suggested first commands on the Mac: `make -j8 && ./run_round11.sh <model-00001-of-00002.gguf>`, then
+read `summary.txt`. Lines ending "ids DIFFER" in the first tokens point at a bug in that change.
 
 ## Where things are
 

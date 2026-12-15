@@ -202,6 +202,11 @@ static std::map<std::string, Fn>& table() {
     t["moe_combine"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) { moe_combine(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<MixArgs>(l, 3), g.x); }, true);
     };
+    t["moe_combine_perm"] = [](const Launch& l) {
+        run(l, [&](uint3, uint, uint, uint, uint3 g) {
+            moe_combine_perm(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<MixArgs>(l, 3), P<uint>(l, 4), g.x);
+        }, true);
+    };
     t["add_sig"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) { add_sig(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), g.x); }, true);
     };

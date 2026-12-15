@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 11 run (one command, short by default, supersedes rounds 2 to 10)
+
+    ./run_round11.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
+
+About 10 to 15 minutes (estimate); `FULL=1` adds the long steps (about 1.5 hours more, estimate).
+New flag for `qe run` and `qe-server`: `--no-overlap-io` (wait for all of a layer's expert reads
+before any expert runs, the round 10 behaviour).
+
 ## Round 10 run (one command, supersedes rounds 2 to 9)
 
     ./run_round10.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf

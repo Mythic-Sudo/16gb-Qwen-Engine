@@ -984,6 +984,17 @@ kernel void moe_combine(device const float* ys [[buffer(0)]], device const float
     out[i] = s;
 }
 
+// moe_combine with the expert rows in launch order: row perm[j] holds router position j, and the
+// sum still runs over j in router order, so the result does not depend on the launch order
+kernel void moe_combine_perm(device const float* ys [[buffer(0)]], device const float* w [[buffer(1)]],
+                             device float* out [[buffer(2)]], constant MixArgs& a [[buffer(3)]],
+                             device const uint* perm [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.d) return;
+    float s = a.accumulate ? out[i] : 0.0f;
+    for (uint j = 0; j < a.k; ++j) s += w[j] * ys[ulong(perm[j]) * a.d + i];
+    out[i] = s;
+}
+
 // x[i] += y[i] * sigmoid(s[0])   (shared-expert gate computed on the device)
 kernel void add_sig(device float* x [[buffer(0)]], device const float* y [[buffer(1)]],
                     device const float* s [[buffer(2)]], uint i [[thread_position_in_grid]]) {
