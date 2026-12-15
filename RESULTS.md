@@ -451,6 +451,17 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - 84 (kept): full unrolling on the register-array loops of attn_mma and dn_scan_reg (the Mac session
   found that without it, per-thread arrays spill to memory). Shim tests unchanged.
 
+## Round 14 (long prompts read each expert once per span; not measured on the Mac)
+
+- 85 (kept): layer-major spans (`--super-chunk 8192`, on by default). Every chunk of a span goes
+  through a layer before any goes through the next, so a layer's experts (about 300 MB) stay in the
+  cache across the span's chunks. Estimate for a 15k prompt: expert reads drop from about 15 passes
+  over most of the 12 GB of experts to about 2. Only the streams and the host-written rope and
+  n-gram rows live for the whole span; buffers are swapped to views per chunk (`DBuf::base`).
+  Shim toy models (real and flat, cache on and off): same logits and ids as chunk by chunk.
+- 86 (kept): `--live FILE` writes generated text token by token; run scripts point every step at
+  `results/<round>/live.txt` (link `results/live.txt`).
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

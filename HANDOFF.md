@@ -1,10 +1,13 @@
 # HANDOFF
 
-State after round 13 (2026-12-15, iterations 0 to 83). Code lives in the private GitHub repo
+State after round 14 (2026-12-15, iterations 0 to 86). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
 ### What changed since round 11, and what is untested
+
+- Round 14: `--super-chunk` spans (on by default) and `--live`. Untested on Metal: buffer views
+  (`setBuffer` offset = view base + argument offset), real expert-read savings at 15k.
 
 - Round 13: `--event-moe` (off by default). Untested on Metal: shared-event waits inside a command
   buffer, the host spin wait (60 s timeout aborts with a message), and whether the GPU time per

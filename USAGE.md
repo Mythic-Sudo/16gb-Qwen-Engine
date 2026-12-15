@@ -39,6 +39,21 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 14 run (one command, short by default, supersedes rounds 2 to 13)
+
+    git pull && ./run_round14.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
+
+Paste back `results/round14_<host>_<time>/summary.txt`. Watch the generated text while it runs:
+
+    tail -F results/live.txt
+
+New flags for `qe run` and `qe-server`:
+- `--super-chunk N` (default 8192; 0 = off): prompts run layer by layer over spans of N tokens, so
+  each layer's experts are read about once per span instead of once per 1024-token chunk. Costs
+  about 33 KB per span token for the streams (about 270 MB at 8192, counted in the memory budget).
+- `--live FILE` and `--live-title T` (`qe run` only): append each generated token's text to FILE as
+  soon as it exists, under a header line.
+
 ## Round 13 run (one command, short by default, supersedes rounds 2 to 12)
 
     git pull && ./run_round13.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf

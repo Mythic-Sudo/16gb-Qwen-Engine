@@ -14,8 +14,18 @@ struct DBuf {
     void* host = nullptr;  // CPU address of the contents
     size_t bytes = 0;
     void* native = nullptr;  // id<MTLBuffer> on Metal (retained by the device)
+    uint64_t base = 0;       // a view: host already points `base` bytes into the native buffer
     template <class T> T* as() const { return (T*)host; }
 };
+
+// a view of bytes [off, off + n) of a buffer, usable wherever the buffer is
+inline DBuf view_of(const DBuf& p, uint64_t off, size_t n) {
+    DBuf v = p;
+    v.host = (char*)p.host + off;
+    v.bytes = n;
+    v.base = p.base + off;
+    return v;
+}
 
 struct KArg {
     const DBuf* buf = nullptr;  // buffer argument (nullptr: inline bytes)

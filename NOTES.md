@@ -61,6 +61,8 @@ library. Python is used for tooling and tests only.
   update into the next norm: general GPU tuning practice. Own code.
 - Keep the GPU queue fed across a host decision with events instead of ending the command buffer
   (GPU waits on a host-signalled event): general Metal practice (MTLSharedEvent). Own code.
+- Run a long prompt layer by layer across chunks so each layer's offloaded experts load once: the
+  layer-major prefill idea already credited above (MoE offloading practice), extended past one chunk.
 - One-row GEMV for small matrices and wider loads for Q6_K: general GPU tuning practice (memory
   coalescing); the kernels are my own.
 - Serve all query heads of a kv head from one K/V read in decode attention: grouped-query

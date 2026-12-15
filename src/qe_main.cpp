@@ -38,7 +38,8 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 2|1|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 2|1|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
+        "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
 }
@@ -452,6 +453,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.flash_chunk = std::atoi(arg_after(argc, argv, "--flash-chunk", "2048").c_str());
         go.fuse_gr = !has_flag(argc, argv, "--no-fuse-gr");
         if (has_flag(argc, argv, "--event-moe")) go.event_moe = true;
+        go.super_chunk = std::atoi(arg_after(argc, argv, "--super-chunk", "8192").c_str());
         go.fast_q8 = !has_flag(argc, argv, "--no-fast-q8");
         go.tile_shape = std::atoi(arg_after(argc, argv, "--tile-shape", "2").c_str());
         go.dn_reg = !has_flag(argc, argv, "--no-dn-reg");
@@ -507,6 +509,14 @@ static int cmd_run(int argc, char** argv) {
     }
     std::string lp = arg_after(argc, argv, "--logits", "");
     FILE* lf = lp.empty() ? nullptr : std::fopen(lp.c_str(), "wb");
+    // --live FILE: append each generated token's text as soon as it exists (watch with tail -f)
+    const std::string livep = arg_after(argc, argv, "--live", "");
+    FILE* live = livep.empty() ? nullptr : std::fopen(livep.c_str(), "ab");
+    if (live) {
+        const std::string hdr = arg_after(argc, argv, "--live-title", "");
+        std::fprintf(live, "\n===== %s =====\n", hdr.empty() ? "generation" : hdr.c_str());
+        std::fflush(live);
+    }
     auto parse_ids = [](const std::string& s) {
         std::vector<int32_t> v;
         for (size_t p = 0; p < s.size();) {
@@ -550,6 +560,11 @@ static int cmd_run(int argc, char** argv) {
             if (lf) std::fwrite(M.logits().data(), 4, M.logits().size(), lf);
             int32_t t = M.sample(sp);
             out.push_back(t);
+            if (live) {
+                const std::string piece = M.tokenizer().decode(std::vector<int32_t>{t});
+                std::fwrite(piece.data(), 1, piece.size(), live);
+                std::fflush(live);
+            }
             if (M.is_eog(t)) break;
             M.spec_room = n - i - 2;  // tokens still to be fed after this one
             if (i + 1 < n) M.feed(t);

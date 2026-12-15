@@ -328,6 +328,16 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
                 PEGE_ = dev_->alloc(P * engram_dim() * 4); PEGK_ = dev_->alloc(P * nd * 4); PEGV_ = dev_->alloc(P * d * 4);
             }
         }
+        if (dev_gr_ && g.super_chunk > (int)P) {
+            // layer-major super-chunks: the per-token state that lives across layers (streams), and the
+            // host-written rows (rope, n-gram), for every token of the span; scratch stays chunk-sized
+            super_ = (int)std::min<int64_t>(g.super_chunk / (int64_t)P * (int64_t)P, nctx);
+            const size_t S = (size_t)super_, nd = (size_t)c.hc_n * d;
+            HS_ = dev_->alloc(S * nd * 4);
+            CSS_ = dev_->alloc(S * std::max(1, c.rope_dims) * 4);
+            if (dev_eg_) EGS_ = dev_->alloc(S * engram_dim() * 4);
+            GDS_ = dev_->alloc((S / P + 1) * 16);
+        }
         if (g.seq_kernels) {
             if (conv_dim > 0) PDX_ = dev_->alloc(P * (size_t)conv_dim * 4 + 4);
             if (nh > 0 && hdv > 0) {
@@ -1377,7 +1387,69 @@ void GpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
         CpuModel::forward_batch(toks, n, pos0);
         return;
     }
+    if (super_ > pchunk_ && n > pchunk_) {
+        for (int i = 0; i < n; i += super_) prefill_super(toks + i, std::min(super_, n - i), pos0 + i);
+        return;
+    }
     for (int i = 0; i < n; i += pchunk_) prefill_chunk(toks + i, std::min(pchunk_, n - i), pos0 + i);
+}
+
+// a span of up to super_ prompt tokens, layer by layer: every chunk of the span goes through layer il
+// before any goes through il + 1, so each layer's experts are read from the SSD about once per span
+// (one chunk at a time, a 15k prompt re-reads most of the 12 GB of experts for every chunk). Only the
+// streams (n rows per token) and the host-written rows live for the whole span. Gated-residual path only.
+void GpuModel::prefill_super(const int32_t* toks, int n, int pos0) {
+    const ArchConfig& c = cfg_;
+    const int d = c.n_embd, hn = c.hc_n, P = pchunk_;
+    const size_t nd = (size_t)hn * d;
+    const int rd = std::min(c.rope_dims, c.hd_k), rdc = std::max(1, c.rope_dims);
+    flush();  // device idle: the host writes below are safe
+    tile_ok_ = true;
+    static bool said = false;
+    if (!said) { said = true; std::fprintf(stderr, "gpu: prompt runs layer by layer over spans of up to %d tokens\n", super_); }
+    {
+        const GTensor* te = c.gt("tok_embd");
+        const uint64_t rb = qrow_bytes(te->type, te->ne[0]);
+        float* Hs = HS_.as<float>();
+        float* cs0 = CSS_.as<float>();
+        for (int t = 0; t < n; ++t) {
+            float* h = Hs + (size_t)t * nd;
+            dequant_row(te->type, file_.tensor_data(*te) + (uint64_t)toks[t] * rb, h, d);
+            for (int r = 1; r < hn; ++r) {
+                if (c.hc_init_copy) std::memcpy(h + (size_t)r * d, h, (size_t)d * 4);
+                else std::memset(h + (size_t)r * d, 0, (size_t)d * 4);
+            }
+            if (rd >= 2) {
+                float* cs = cs0 + (size_t)t * rd;
+                for (int i = 0; i < rd / 2; ++i) {
+                    double th = (pos0 + t) * std::pow((double)c.rope_base, -2.0 * i / rd);
+                    cs[i] = (float)std::cos(th);
+                    cs[rd / 2 + i] = (float)std::sin(th);
+                }
+            }
+            if (dev_eg_) engram_gather(pos0 + t, toks[t], EGS_.as<float>() + (size_t)t * engram_dim());
+        }
+    }
+    const int nch = (n + P - 1) / P;
+    for (int ch = 0; ch < nch; ++ch) {
+        GDS_.as<uint32_t>()[ch * 4 + 0] = 0;
+        GDS_.as<uint32_t>()[ch * 4 + 1] = (uint32_t)std::min(P, n - ch * P);
+    }
+    const DBuf sPH = PH_, sPCS = PCS_, sPEGE = PEGE_, sGD = GD_;
+    for (int il = 0; il < c.n_layer; ++il)
+        for (int ch = 0; ch < nch; ++ch) {
+            const int t0 = ch * P, nt = std::min(P, n - t0);
+            PH_ = view_of(HS_, (uint64_t)t0 * nd * 4, (size_t)nt * nd * 4);
+            PCS_ = view_of(CSS_, (uint64_t)t0 * std::max(rd, 1) * 4, (size_t)nt * rdc * 4);
+            if (dev_eg_) PEGE_ = view_of(EGS_, (uint64_t)t0 * engram_dim() * 4, (size_t)nt * engram_dim() * 4);
+            GD_ = view_of(GDS_, (uint64_t)ch * 16, 16);
+            prefill_layer(il, toks + t0, nt, pos0 + t0);
+            gr_flush_post();  // a deferred residual step belongs to this chunk's streams
+        }
+    PH_ = sPH; PCS_ = sPCS; PEGE_ = sPEGE; GD_ = sGD;
+    flush();
+    tile_ok_ = false;
+    stats.tokens += (uint64_t)n;
 }
 
 void GpuModel::forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) {
@@ -1411,7 +1483,6 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
         }
     GD_.as<uint32_t>()[0] = 0;
     GD_.as<uint32_t>()[1] = (uint32_t)nt;
-    const int nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v, nv = c.ssm_nv, dv = c.ssm_dv;
     const int hn = c.hc_n;
     if (dev_gr_) {  // every token's streams start as its embedding (or embedding, zeros, ...)
         const float* X = PX_.as<float>();
@@ -1425,72 +1496,7 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
         if (dev_eg_)
             for (int t = 0; t < nt; ++t) engram_gather(pos0 + t, toks[t], PEGE_.as<float>() + (size_t)t * engram_dim());
     }
-    for (int il = 0; il < c.n_layer; ++il) {
-        const LayerDesc& L = c.layers[il];
-        const LayerW& w = lw_[il];
-        if (dev_gr_) {
-            if (c.eg_before && engram_at(il)) host_engram_rows(il, toks, pos0, nt);
-            gr_pre_dev(w.gr_attn, PA_, true, nt);
-        } else {
-            norm_rows(PX_, 0, w.attn_norm, PA_, 0, d, nt, d, c.norm_plus_one);
-        }
-        if (L.kind == LayerKind::FULL_ATTN) {
-            const uint32_t qrow = (uint32_t)w.wq.rows;
-            gemm(w.wq, PA_, d, PQ_, 0, qrow, nt);
-            gemm(w.wk, PA_, d, PK_, 0, nkv * hd, nt);
-            gemm(w.wv, PA_, d, PV_, 0, nkv * hdv, nt);
-            if (!attn_seq(il, pos0, nt, qrow)) {
-                for (int t = 0; t < nt; ++t)
-                    attn_mid(il, pos0 + t, {&PQ_, (uint64_t)t * qrow * 4}, {&PK_, (uint64_t)t * nkv * hd * 4},
-                             {&PV_, (uint64_t)t * nkv * hdv * 4}, {&PO_, (uint64_t)t * nh * hdv * 4},
-                             {&PCS_, (uint64_t)t * std::max(rd, 1) * 4});
-            }
-            gemm(w.wo, PO_, nh * hdv, PT_, 0, d, nt);
-        } else {
-            const uint32_t prow = (uint32_t)(w.qkvz ? w.qkvz.rows : w.qkv.rows);
-            if (w.qkvz) gemm(w.qkvz, PA_, d, PPROJ_, 0, prow, nt);
-            else if (w.qkvz_flat) {
-                // [q|k|v|z]: the conv channels come first in each row; copy the z block out for the gate
-                gemm(w.qkv, PA_, d, PPROJ_, 0, prow, nt);
-                const uint32_t zoff = (uint32_t)(2 * c.ssm_nk * c.ssm_dk + nv * dv);
-                Launch l;
-                l.fn = "copy_rows";
-                const uint32_t ca[2] = {(uint32_t)(nv * dv), prow};
-                l.args = {B(PPROJ_, (uint64_t)zoff * 4), B(PZ_), V(ca)};
-                l.grid[0] = ca[0];
-                l.grid[1] = (uint32_t)nt;
-                l.tg[0] = 256;
-                l.by_threads = true;
-                dev_->launch(l);
-            } else {
-                gemm(w.qkv, PA_, d, PPROJ_, 0, prow, nt);
-                gemm(w.z, PA_, d, PZ_, 0, nv * dv, nt);
-            }
-            if (w.ba) gemm(w.ba, PA_, d, PBA_, 0, 2 * nv, nt);
-            else {
-                gemm(w.beta, PA_, d, PBA_, 0, 2 * nv, nt);
-                gemm(w.alpha, PA_, d, PBA_, (uint64_t)nv * 4, 2 * nv, nt);
-            }
-            if (!delta_seq(il, nt, prow)) {
-                for (int t = 0; t < nt; ++t)
-                    delta_mid(il, {&PPROJ_, (uint64_t)t * prow * 4}, {&PZ_, (uint64_t)t * nv * dv * 4},
-                              {&PBA_, (uint64_t)t * 2 * nv * 4}, {&PO2_, (uint64_t)t * nv * dv * 4});
-            }
-            gemm(w.ssm_out, PO2_, nv * dv, PT_, 0, d, nt);
-        }
-        if (dev_gr_) {
-            gr_post_dev(PT_, nt);
-            gr_pre_dev(w.gr_ffn, PB_, true, nt);
-            moe_batch(il, nt);
-            gr_post_dev(PT_, nt);
-            if (!c.eg_before && engram_at(il)) host_engram_rows(il, toks, pos0, nt);
-            continue;
-        }
-        add(PX_, PT_, nt * d);
-        norm_rows(PX_, 0, w.ffn_norm, PB_, 0, d, nt, d, c.norm_plus_one);
-        moe_batch(il, nt);
-        add(PX_, PT_, nt * d);
-    }
+    for (int il = 0; il < c.n_layer; ++il) prefill_layer(il, toks, nt, pos0);
     const uint32_t nvoc = (uint32_t)output_.rows;
     if (want_logits) {
         if (dev_gr_) gr_pre_dev(gr_out_, PA_, false, nt);
@@ -1511,6 +1517,78 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
         }
         logits_.assign(lg + (size_t)(nt - 1) * nvoc, lg + (size_t)nt * nvoc);
     }
+}
+
+// one layer of a prompt chunk (rows in the P* buffers; streams in PH_ on the gated-residual path)
+void GpuModel::prefill_layer(int il, const int32_t* toks, int nt, int pos0) {
+    const ArchConfig& c = cfg_;
+    const int d = c.n_embd;
+    const int rd = std::min(c.rope_dims, c.hd_k);
+    const int nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v, nv = c.ssm_nv, dv = c.ssm_dv;
+    const LayerDesc& L = c.layers[il];
+    const LayerW& w = lw_[il];
+    if (dev_gr_) {
+        if (c.eg_before && engram_at(il)) host_engram_rows(il, toks, pos0, nt);
+        gr_pre_dev(w.gr_attn, PA_, true, nt);
+    } else {
+        norm_rows(PX_, 0, w.attn_norm, PA_, 0, d, nt, d, c.norm_plus_one);
+    }
+    if (L.kind == LayerKind::FULL_ATTN) {
+        const uint32_t qrow = (uint32_t)w.wq.rows;
+        gemm(w.wq, PA_, d, PQ_, 0, qrow, nt);
+        gemm(w.wk, PA_, d, PK_, 0, nkv * hd, nt);
+        gemm(w.wv, PA_, d, PV_, 0, nkv * hdv, nt);
+        if (!attn_seq(il, pos0, nt, qrow)) {
+            for (int t = 0; t < nt; ++t)
+                attn_mid(il, pos0 + t, {&PQ_, (uint64_t)t * qrow * 4}, {&PK_, (uint64_t)t * nkv * hd * 4},
+                         {&PV_, (uint64_t)t * nkv * hdv * 4}, {&PO_, (uint64_t)t * nh * hdv * 4},
+                         {&PCS_, (uint64_t)t * std::max(rd, 1) * 4});
+        }
+        gemm(w.wo, PO_, nh * hdv, PT_, 0, d, nt);
+    } else {
+        const uint32_t prow = (uint32_t)(w.qkvz ? w.qkvz.rows : w.qkv.rows);
+        if (w.qkvz) gemm(w.qkvz, PA_, d, PPROJ_, 0, prow, nt);
+        else if (w.qkvz_flat) {
+            // [q|k|v|z]: the conv channels come first in each row; copy the z block out for the gate
+            gemm(w.qkv, PA_, d, PPROJ_, 0, prow, nt);
+            const uint32_t zoff = (uint32_t)(2 * c.ssm_nk * c.ssm_dk + nv * dv);
+            Launch l;
+            l.fn = "copy_rows";
+            const uint32_t ca[2] = {(uint32_t)(nv * dv), prow};
+            l.args = {B(PPROJ_, (uint64_t)zoff * 4), B(PZ_), V(ca)};
+            l.grid[0] = ca[0];
+            l.grid[1] = (uint32_t)nt;
+            l.tg[0] = 256;
+            l.by_threads = true;
+            dev_->launch(l);
+        } else {
+            gemm(w.qkv, PA_, d, PPROJ_, 0, prow, nt);
+            gemm(w.z, PA_, d, PZ_, 0, nv * dv, nt);
+        }
+        if (w.ba) gemm(w.ba, PA_, d, PBA_, 0, 2 * nv, nt);
+        else {
+            gemm(w.beta, PA_, d, PBA_, 0, 2 * nv, nt);
+            gemm(w.alpha, PA_, d, PBA_, (uint64_t)nv * 4, 2 * nv, nt);
+        }
+        if (!delta_seq(il, nt, prow)) {
+            for (int t = 0; t < nt; ++t)
+                delta_mid(il, {&PPROJ_, (uint64_t)t * prow * 4}, {&PZ_, (uint64_t)t * nv * dv * 4},
+                          {&PBA_, (uint64_t)t * 2 * nv * 4}, {&PO2_, (uint64_t)t * nv * dv * 4});
+        }
+        gemm(w.ssm_out, PO2_, nv * dv, PT_, 0, d, nt);
+    }
+    if (dev_gr_) {
+        gr_post_dev(PT_, nt);
+        gr_pre_dev(w.gr_ffn, PB_, true, nt);
+        moe_batch(il, nt);
+        gr_post_dev(PT_, nt);
+        if (!c.eg_before && engram_at(il)) host_engram_rows(il, toks, pos0, nt);
+        return;
+    }
+    add(PX_, PT_, nt * d);
+    norm_rows(PX_, 0, w.ffn_norm, PB_, 0, d, nt, d, c.norm_plus_one);
+    moe_batch(il, nt);
+    add(PX_, PT_, nt * d);
 }
 
 // feed-forward of a prompt chunk: PB_ (normed input rows) -> PT_
@@ -1710,7 +1788,11 @@ double GpuModel::extra_workspace_bytes() const {
     // gated residual on the device: streams, normed streams and gate logits per token (3 n d), plus down/rank rows
     double gr = c.hc_n > 1 ? 3.0 * c.hc_n * c.n_embd + 2.0 * (c.hc_rank + c.hc_n) + c.hc_n : 0;
     if (c.engram()) gr += (double)(c.ple_ngram - 1) * c.ple_heads * c.ple_dim + (c.hc_n + 1.0) * c.n_embd;  // n-gram rows, keys, value
-    return P < 2 ? 0 : P * 4 * (K * (4 * ff + c.n_embd) + 20.0 * c.n_embd + c.n_expert + 4 * K + gr);
+    double sup = 0;  // super-chunk spans: streams plus rope and n-gram rows for every token of the span
+    if (P >= 2 && c.hc_n > 1 && gopt_.super_chunk > P)
+        sup = std::floor(gopt_.super_chunk / P) * P * 4.0 * (c.hc_n * c.n_embd + std::max(1, c.rope_dims) +
+                                                            (c.engram() ? (c.ple_ngram - 1.0) * c.ple_heads * c.ple_dim : 0.0));
+    return P < 2 ? 0 : P * 4 * (K * (4 * ff + c.n_embd) + 20.0 * c.n_embd + c.n_expert + 4 * K + gr) + sup;
 }
 
 bool GpuModel::fake_past(int n, int32_t tok) {

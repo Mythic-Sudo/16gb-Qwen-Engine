@@ -26,6 +26,8 @@ struct GpuOptions {
     bool dn_reg = true;       // prompt-chunk delta-net scan with the state in registers (false: threadgroup-memory dn_scan)
     int mma_attn = 8;         // prompt-chunk attention on the matrix units, query tokens per threadgroup (4 or 8; 0: off)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
+    int super_chunk = 8192;   // prompt tokens run layer by layer through all their chunks (each layer's experts
+                              // then load once for the whole span; 0: one chunk at a time)
     bool event_moe = false;   // decode: one hand-over per token; the GPU stops at each MoE router on an event
                               // while the host picks the experts (false: a full round trip per MoE layer)
 };
@@ -89,6 +91,10 @@ private:
     void gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt = 0);
     void gr_post_dev(const DBuf& out, int nt = 0);
     void gr_flush_post();                 // launch a deferred gr_post (fuse_gr) on its own
+    void prefill_layer(int il, const int32_t* toks, int nt, int pos0);
+    void prefill_super(const int32_t* toks, int n, int pos0);
+    DBuf HS_, CSS_, EGS_, GDS_;           // super-chunk prefill: streams, rope rows, n-gram rows, chunk sizes
+    int super_ = 0;                       // tokens per layer-major super-chunk (0: off)
     // event_moe: a MoE layer whose router the host still has to read (device event values)
     struct MoePend { int il, nl; uint64_t sig, wa, wb; };
     std::vector<MoePend> moe_pend_;

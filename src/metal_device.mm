@@ -72,7 +72,7 @@ public:
         [enc_ setComputePipelineState:p];
         for (size_t i = 0; i < l.args.size(); ++i) {
             const KArg& a = l.args[i];
-            if (a.buf) [enc_ setBuffer:(__bridge id<MTLBuffer>)a.buf->native offset:a.off atIndex:i];
+            if (a.buf) [enc_ setBuffer:(__bridge id<MTLBuffer>)a.buf->native offset:a.buf->base + a.off atIndex:i];
             else [enc_ setBytes:a.bytes.data() length:a.bytes.size() atIndex:i];
         }
         if (l.tg_mem) [enc_ setThreadgroupMemoryLength:(l.tg_mem + 15) / 16 * 16 atIndex:0];
