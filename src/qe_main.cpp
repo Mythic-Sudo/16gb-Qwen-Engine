@@ -39,7 +39,7 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3 | --ids-file f] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm -1|0|N] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--follow-new N]   (agent turn: prompt + reply + N new tokens, prints time to first token)\n"
+        "      [--follow-new N[,M..]]   (agent turns: prompt + reply + N new tokens each, prints time to first token)\n"
         "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..9] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
@@ -673,6 +673,7 @@ static int cmd_run(int argc, char** argv) {
     std::fprintf(stderr, "prefill %d tok (reused %d) in %.2fs (%.1f t/s), decode %zu tok (%.2f t/s), expert hits %llu misses %llu\n",
                  ps.prompt_tokens - ps.reused_tokens, ps.reused_tokens, tpf, pf, out.size(), dc, (unsigned long long)M.stats.expert_hits,
                  (unsigned long long)M.stats.expert_misses);
+    auto print_prefill = [&](const PrefillStats& ps, double tpf) {
     if (D && ps.prompt_tokens - ps.reused_tokens > 0) {
         const double np = ps.prompt_tokens - ps.reused_tokens;
         std::fprintf(stderr,
@@ -692,6 +693,8 @@ static int cmd_run(int argc, char** argv) {
             std::fprintf(stderr, "  %-28s %9.2f\n", "total", tot * 1e6 / np);
         }
     }
+    };
+    print_prefill(ps, tpf);
     const double ntok = std::max<double>(1, (double)out.size() - 1);
     double dms_tok = 0, gms_tok = 0, wms_tok = 0, ioms_tok = 0, hms_tok = 0, launch_tok = 0, sync_tok = 0;
     if (D && out.size() > 1) {
@@ -744,20 +747,33 @@ static int cmd_run(int argc, char** argv) {
     }
     // --follow-new N: an agent's next turn. The follow-up prompt is this prompt, the reply, then N
     // new tokens (taken from the start of the prompt); only the new part should need prefill.
-    const int follow_new = std::atoi(arg_after(argc, argv, "--follow-new", "0").c_str());
+    // A list (--follow-new 300,2000) runs one turn after another, each on top of the last.
     double f_ttft = 0, f_tps = 0;
     int f_reused = 0, f_run = 0;
-    if (follow_new > 0 && fake == 0) {
-        std::vector<int32_t> fp = ids, o2;
-        fp.insert(fp.end(), out.begin(), out.end());
-        for (int i = 0; i < follow_new; ++i) fp.push_back(ids[(size_t)i % ids.size()]);
-        PrefillStats ps2;
-        double a = 0, b = 0;
-        generate(fp, o2, ps2, a, b);
-        f_ttft = a; f_reused = ps2.reused_tokens; f_run = ps2.prompt_tokens - ps2.reused_tokens;
-        f_tps = o2.size() > 1 ? (o2.size() - 1) / std::max(1e-9, b) : 0;
-        std::fprintf(stderr, "follow-up turn: prompt %d tok, reused %d, ran %d, time to first token %.3fs, decode %.2f t/s\n",
-                     ps2.prompt_tokens, f_reused, f_run, f_ttft, f_tps);
+    std::string f_json;
+    if (fake == 0) {
+        std::vector<int32_t> fp = ids, last_out = out;
+        size_t src = 0;
+        for (int nn : parse_ids(arg_after(argc, argv, "--follow-new", ""))) {
+            if (nn <= 0) continue;
+            std::vector<int32_t> o2;
+            fp.insert(fp.end(), last_out.begin(), last_out.end());
+            for (int i = 0; i < nn; ++i) fp.push_back(ids[src++ % ids.size()]);
+            if ((int)fp.size() + n > o.n_ctx) { std::fprintf(stderr, "follow-up turn: %zu tokens would pass the context, stopped\n", fp.size()); break; }
+            PrefillStats ps2;
+            double a = 0, b = 0;
+            generate(fp, o2, ps2, a, b);
+            f_ttft = a; f_reused = ps2.reused_tokens; f_run = ps2.prompt_tokens - ps2.reused_tokens;
+            f_tps = o2.size() > 1 ? (o2.size() - 1) / std::max(1e-9, b) : 0;
+            std::fprintf(stderr, "follow-up turn: prompt %d tok, reused %d, ran %d, time to first token %.3fs, decode %.2f t/s\n",
+                         ps2.prompt_tokens, f_reused, f_run, f_ttft, f_tps);
+            print_prefill(ps2, a);
+            char b2[200];
+            std::snprintf(b2, sizeof b2, "%s{\"new\":%d,\"prompt\":%d,\"reused\":%d,\"ran\":%d,\"ttft_s\":%.4f,\"decode_tps\":%.3f}",
+                          f_json.empty() ? "" : ",", nn, ps2.prompt_tokens, f_reused, f_run, f_ttft, f_tps);
+            f_json += b2;
+            last_out = o2;
+        }
     }
     if (lf) std::fclose(lf);
     std::string jp = arg_after(argc, argv, "--json", "");
@@ -783,13 +799,13 @@ static int cmd_run(int argc, char** argv) {
                              "\"spec_k\":%d,\"spec_passes\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,\"spec_reruns\":%llu,"
                              "\"decode_ms_per_token\":%.3f,\"device_wait_ms_per_token\":%.3f,\"device_busy_ms_per_token\":%.3f,"
                              "\"expert_io_ms_per_token\":%.3f,\"host_ms_per_token\":%.3f,\"launches_per_token\":%.1f,\"decode_syncs_per_token\":%.2f,"
-                             "\"follow_ttft_s\":%.4f,\"follow_reused\":%d,\"follow_ran\":%d,\"follow_decode_tps\":%.3f}\n",
+                             "\"follow_ttft_s\":%.4f,\"follow_reused\":%d,\"follow_ran\":%d,\"follow_decode_tps\":%.3f,\"follow\":[%s]}\n",
                          pf, dc, rec_k, rec_k4, moe_layers, M.arch().n_expert, M.arch().n_expert_used, rss_gb, M.name().c_str(),
                          use_gpu || use_shim ? (double)((GpuModel&)M).syncs / std::max<uint64_t>(1, M.stats.tokens) : 0.0,
                          fake, ps.prompt_tokens - ps.reused_tokens, tpf, tdc, o.spec_k, (unsigned long long)M.stats.spec_passes,
                          (unsigned long long)M.stats.spec_drafted, (unsigned long long)M.stats.spec_accepted,
                          (unsigned long long)M.stats.spec_reruns, dms_tok, wms_tok, gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok,
-                         f_ttft, f_reused, f_run, f_tps);
+                         f_ttft, f_reused, f_run, f_tps, f_json.c_str());
             std::fclose(jf);
         }
     }
