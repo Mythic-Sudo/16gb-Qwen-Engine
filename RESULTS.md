@@ -445,7 +445,11 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   matrix whose offset is ~0, so the two passes need no new grid sizes. Shim toy models (flat and
   real, with and without the tiny cache, with and without overlap): same logits as the default.
   Estimate: removes up to 39 of 40 command-buffer round trips per token. Unmeasured.
-- 83 (kept): `run_round13.sh` writes one summary file with every number and any failed step.
+- 83 (kept): `run_round13.sh` writes one summary file with every number and any failed step, and
+  a TARGETS block (decode over 30 t/s, 15k prompt at 600 t/s or more, 64k context decode, peak RSS
+  under 10 GB). The 15k prompt is now part of the short run.
+- 84 (kept): full unrolling on the register-array loops of attn_mma and dn_scan_reg (the Mac session
+  found that without it, per-thread arrays spill to memory). Shim tests unchanged.
 
 ## Failures and fixes so far
 

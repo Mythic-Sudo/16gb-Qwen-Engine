@@ -114,6 +114,8 @@ step "longer decode (256 tokens, the expert cache warms up), and at 2000 tokens 
 dec decode_long 900 256 "$STORY"
 dec decode_long_ev 900 256 "$STORY" --event-moe; same decode_long decode_long_ev "long decode, event hand-over vs round trips"
 dec decode_2000_ev 600 $GEN "$P0" --fake-past 2000 --event-moe
+step "64k context: decode at 64000 tokens of context (target: works, over 30 t/s, under 10 GB)"
+dec decode_64k 900 32 "$P0" --fake-past 64000
 step "device time by kernel during decode (one command buffer per kernel, so only the shares count)"
 limit 600 "$M/decode_profile.txt" ./build/qe run "$MODEL" -p "$P0" -n 16 --spec 0 $G --profile-kernels --json "$M/decode_profile.json"
 grep -A40 "decode time per token" "$M/decode_profile.txt.err" | tee -a "$LOG"
@@ -131,14 +133,13 @@ pre prefill_mma4 900 --mma-attn 4
 pre prefill_nomma 900 --mma-attn 0
 pre prefill_tile0 900 --tile-shape 0
 
-if [ "${LONG:-0}" = 1 ] || [ "${FULL:-0}" = 1 ]; then
-  step "LONG: a 15k-token prompt with 1024- and 4096-token chunks"
-  PROMPT15=$(python3 -c "import sys; t=open(sys.argv[1], errors='replace').read(); print((t * 4)[:60000])" "$OUT/long_prompt.txt")
-  for C in 1024 4096; do
-    limit 2400 "$M/prefill_15k_c$C.txt" ./build/qe run "$MODEL" -p "$PROMPT15" -n 16 --spec 0 $G --prefill-chunk $C --profile-prefill --json "$M/prefill_15k_c$C.json"
-    grep -E "^prefill|^decode time" "$M/prefill_15k_c$C.txt.err" | tail -3 | tee -a "$LOG"
-  done
-fi
+step "a 15k-token prompt (target over 600 t/s); LONG=1 also runs 4096-token chunks"
+PROMPT15=$(python3 -c "import sys; t=open(sys.argv[1], errors='replace').read(); print((t * 4)[:60000])" "$OUT/long_prompt.txt")
+CHUNKS=1024; { [ "${LONG:-0}" = 1 ] || [ "${FULL:-0}" = 1 ]; } && CHUNKS="1024 4096"
+for C in $CHUNKS; do
+  limit 1500 "$M/prefill_15k_c$C.txt" ./build/qe run "$MODEL" -p "$PROMPT15" -n 16 --spec 0 $G --prefill-chunk $C --profile-prefill --json "$M/prefill_15k_c$C.json"
+  grep -E "^prefill|^decode time" "$M/prefill_15k_c$C.txt.err" | tail -3 | tee -a "$LOG"
+done
 
 if [ "${FULL:-0}" = 1 ]; then
   step "FULL: the same prompt token by token, decode at 15000 tokens of context, variant search"
@@ -165,6 +166,19 @@ def rss(p):
     except OSError: pass
     return None
 print("round 10 on the Mac: decode 18.0 t/s, prompt 120 t/s at 3.2k tokens, peak 8.3 GB; best reading nll 1.357")
+def jget(n):
+    try: return json.load(open(os.path.join(m, n + ".json")))
+    except Exception: return None
+dec = [(jget(n) or {}).get("decode_tps", 0) for n in ("decode_long", "decode_long_ev", "decode_0", "decode_0_ev")]
+p15 = [(jget(n) or {}).get("prefill_tps", 0) for n in ("prefill_15k_c1024", "prefill_15k_c4096")]
+p25 = (jget("prefill_real") or {}).get("prefill_tps", 0)
+d64 = jget("decode_64k")
+rs = [r for r in (rss(os.path.join(m, n)) for n in os.listdir(m) if n.endswith(".txt") and os.path.exists(os.path.join(m, n + ".err"))) if r]
+print("TARGETS")
+print("  decode over 30 t/s:          best %.1f t/s  %s" % (max(dec), "MET" if max(dec) > 30 else "not yet"))
+print("  prompt at least 600 t/s:     15k %.0f t/s, 2.5k %.0f t/s  %s" % (max(p15), p25, "MET" if max(p15) >= 600 else "not yet"))
+print("  64k context works:           %s" % ("yes, decode %.1f t/s at 64000" % d64["decode_tps"] if d64 else "NO RESULT"))
+print("  peak RSS under 10 GB:        worst %.2f GB  %s" % (max(rs) if rs else 0, "MET" if rs and max(rs) < 10 else "check"))
 for n in ("ppl_gpu", "ppl_cpu"):
     d = first_json(os.path.join(m, n + ".txt"))
     print("%-8s %s" % (n, "%d tokens: mean nll %.4f, ppl %.2f, top1 %.3f" % (d["scored"], d["mean_nll"], d["ppl"], d["top1"]) if d else "no result"))
@@ -173,7 +187,7 @@ for n in ("gen_chat_s0", "gen_chat_s4"):
     except OSError: print("%s: no result" % n)
 try: print(open(os.path.join(m, "variant_search.txt"), errors="replace").read().strip().splitlines()[-1])
 except Exception: pass
-for n in ("decode_0", "decode_0_ev", "decode_0_r11", "decode_long", "decode_long_ev", "decode_2000_ev", "decode_15000",
+for n in ("decode_0", "decode_0_ev", "decode_0_r11", "decode_long", "decode_long_ev", "decode_2000_ev", "decode_64k", "decode_15000",
           "prefill_real", "prefill_r11", "prefill_mma4", "prefill_nomma", "prefill_tile0",
           "prefill_real_tbt", "prefill_15k_c1024", "prefill_15k_c4096"):
     try:

@@ -262,6 +262,8 @@ struct IQ1_MT { static constant constexpr int BYTES = 56; static constant conste
         }
         return acc; } };
 
+#define QE_UNROLL _Pragma("clang loop unroll(full)")  // keep per-thread arrays in registers
+
 struct GemvArgs {
     uint nrows;      // output rows
     uint ncols;      // input length (multiple of 32)
@@ -1235,6 +1237,7 @@ kernel void dn_scan_reg(device const float* y [[buffer(0)]], device const float*
     device float* Sh = S + ulong(h) * DK * a.dv;
     const uint i0 = qd * R;
     float st[R];
+    QE_UNROLL
     for (uint r = 0; r < R; ++r) st[r] = Sh[ulong(i0 + r) * a.dv + jc];
     for (uint t = 0; t < s.nt; ++t) {
         device const float* yt = y + ulong(t) * s.x_stride;
@@ -1255,11 +1258,13 @@ kernel void dn_scan_reg(device const float* y [[buffer(0)]], device const float*
         device const float* kv = yt + ulong(a.nk + kh) * DK + i0;
         const float v = yt[2 * a.nk * DK + ulong(h) * a.dv + jc];
         float p = 0.0f;
+        QE_UNROLL
         for (uint r = 0; r < R; ++r) p += st[r] * kv[r];
         p += simd_shuffle_xor(p, 1);
         p += simd_shuffle_xor(p, 2);
         const float delta = beta * (v - eg * p);
         float acc = 0.0f;
+        QE_UNROLL
         for (uint r = 0; r < R; ++r) {
             st[r] = st[r] * eg + kv[r] * delta;
             acc += st[r] * qv[r];
@@ -1269,6 +1274,7 @@ kernel void dn_scan_reg(device const float* y [[buffer(0)]], device const float*
         if (act && qd == 0) o[ulong(t) * s.y_stride + ulong(h) * a.dv + j] = acc;
     }
     if (act)
+        QE_UNROLL
         for (uint r = 0; r < R; ++r) Sh[ulong(i0 + r) * a.dv + j] = st[r];
 }
 #define QE_DN_SCAN_REG(DK) \
@@ -1494,6 +1500,7 @@ kernel void attn_mma(device const float* q [[buffer(0)]], device const char* kc 
     device const float* qt = q + ulong(tokc) * s.x_stride;
     simdgroup_float8x8 Q[NB], O[NBV];
     const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    QE_UNROLL
     for (uint b = 0; b < NB; ++b) {
         for (uint e = lane; e < 64; e += 32) {
             const uint r = e / 8, cc = e % 8;
@@ -1503,6 +1510,7 @@ kernel void attn_mma(device const float* q [[buffer(0)]], device const char* kc 
         simdgroup_load(Q[b], my, 8);
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+    QE_UNROLL
     for (uint b = 0; b < NBV; ++b) O[b] = zero;
     for (uint e = lane; e < 64; e += 32) my[256 + e] = 0.0f;
     float m = -INFINITY, l = 0.0f;
@@ -1515,6 +1523,7 @@ kernel void attn_mma(device const float* q [[buffer(0)]], device const char* kc 
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 S0 = zero, S1 = zero;
+        QE_UNROLL
         for (uint b = 0; b < NB; ++b) {
             simdgroup_float8x8 k0, k1;
             simdgroup_load(k0, tile + b * 8, HD, ulong2(0, 0), true);
@@ -1555,6 +1564,7 @@ kernel void attn_mma(device const float* q [[buffer(0)]], device const char* kc 
         if (resc) {
             simdgroup_float8x8 D;
             simdgroup_load(D, my + 256, 8);
+            QE_UNROLL
             for (uint b = 0; b < NBV; ++b) simdgroup_multiply_accumulate(O[b], D, O[b], zero);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);  // everyone is done with the K tile
@@ -1564,6 +1574,7 @@ kernel void attn_mma(device const float* q [[buffer(0)]], device const char* kc 
             tile[e] = t < tend ? float(vc[row * HDV + d]) * vs[row] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        QE_UNROLL
         for (uint b = 0; b < NBV; ++b) {
             simdgroup_float8x8 v0, v1;
             simdgroup_load(v0, tile + b * 8, HDV);
@@ -1577,8 +1588,10 @@ kernel void attn_mma(device const float* q [[buffer(0)]], device const char* kc 
     device float* pot = po + ulong(tok) * a.nh * nchs * HDV;
     device float* pmlt = pml + ulong(tok) * a.nh * nchs * 2;
     if (G == 8) {
+        QE_UNROLL
         for (uint b = 0; b < NBV; ++b) simdgroup_store(O[b], pot + (ulong(kh) * 8 * nchs + c) * HDV + b * 8, ulong(nchs) * HDV);
     } else {
+        QE_UNROLL
         for (uint b = 0; b < NBV; ++b) {
             simdgroup_store(O[b], my, 8);
             simdgroup_barrier(mem_flags::mem_threadgroup);
