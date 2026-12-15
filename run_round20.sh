@@ -163,11 +163,15 @@ PROMPT=$(python3 -c "import sys; print(open(sys.argv[1], errors='replace').read(
 pre() { local n=$1 s=$2; shift 2
   limit $s "$M/$n.txt" ./build/qe run "$MODEL" -p "$PROMPT" -n 128 --spec 0 $G "$@" --json "$M/$n.json" --live "$LIVE" --live-title "$n"
   grep -E "^prefill|^decode time" "$M/$n.txt.err" | tail -4 | tee -a "$LOG"; }
-pre prefill_real 900 --profile-prefill
+pre prefill_real 900
 pre prefill_nodemote 900 --no-prefill-demote; same prefill_real prefill_nodemote "prompt then decode, prompt experts demoted vs kept"
-grep -A30 "device time by kernel during prefill" "$M/prefill_real.txt.err" | head -24 | tee -a "$LOG"
-pre prefill_tattn 900 --tensor-attn --profile-prefill; same prefill_real prefill_tattn "prompt, tensor-op attention vs matrix-unit attention (half precision, small differences possible)"
-grep -A30 "device time by kernel during prefill" "$M/prefill_tattn.txt.err" | head -24 | tee -a "$LOG"
+pre prefill_tattn 900 --tensor-attn; same prefill_real prefill_tattn "prompt, tensor-op attention vs matrix-unit attention (half precision, small differences possible)"
+# kernel tables come from separate runs: profile mode puts every kernel in its own command buffer,
+# which adds host time (about 10 s of 84 s at 21k tokens in round 17, an estimate)
+pre prefill_real_prof 900 --profile-prefill
+grep -A30 "device time by kernel during prefill" "$M/prefill_real_prof.txt.err" | head -24 | tee -a "$LOG"
+pre prefill_tattn_prof 900 --tensor-attn --profile-prefill
+grep -A30 "device time by kernel during prefill" "$M/prefill_tattn_prof.txt.err" | head -24 | tee -a "$LOG"
 pre prefill_tgs0 900 --attn-tgs 0; same prefill_real prefill_tgs0 "prompt, long key chunks vs round 19 chunks"
 pre prefill_simd 900 --no-tensor-gemm; same prefill_real prefill_simd "prompt, tensor-op GEMM vs simdgroup tiles (half precision, small differences possible)"
 pre prefill_moe0 900 --moe-span 0; same prefill_real prefill_moe0 "prompt, MoE over 4096 tokens vs per chunk"
@@ -178,14 +182,16 @@ PROMPT15=$(python3 -c "import sys; t=open(sys.argv[1], errors='replace').read();
 V15="tattn:--tensor-attn"; [ "${LONG:-0}" = 1 ] && V15="tattn:--tensor-attn tgs0:--attn-tgs_0 moe2k:--moe-span_2048 simd:--no-tensor-gemm"
 for V in $V15; do
   N=${V%%:*}; A=${V#*:}; A=${A//_/ }
-  limit 1500 "$M/prefill_15k_$N.txt" ./build/qe run "$MODEL" -p "$PROMPT15" -n 16 --spec 0 $G $A --profile-prefill --json "$M/prefill_15k_$N.json" --live "$LIVE" --live-title "prefill_15k_$N"
+  limit 1500 "$M/prefill_15k_$N.txt" ./build/qe run "$MODEL" -p "$PROMPT15" -n 16 --spec 0 $G $A --json "$M/prefill_15k_$N.json" --live "$LIVE" --live-title "prefill_15k_$N"
   grep -E "^prefill|^decode time" "$M/prefill_15k_$N.txt.err" | tail -3 | tee -a "$LOG"
 done
 CHUNKS=1024; { [ "${LONG:-0}" = 1 ] || [ "${FULL:-0}" = 1 ]; } && CHUNKS="1024 4096"
 for C in $CHUNKS; do
-  limit 1500 "$M/prefill_15k_c$C.txt" ./build/qe run "$MODEL" -p "$PROMPT15" -n 16 --spec 0 $G --prefill-chunk $C --profile-prefill --json "$M/prefill_15k_c$C.json" --live "$LIVE" --live-title "prefill_15k_c$C"
+  limit 1500 "$M/prefill_15k_c$C.txt" ./build/qe run "$MODEL" -p "$PROMPT15" -n 16 --spec 0 $G --prefill-chunk $C --json "$M/prefill_15k_c$C.json" --live "$LIVE" --live-title "prefill_15k_c$C"
   grep -E "^prefill|^decode time" "$M/prefill_15k_c$C.txt.err" | tail -3 | tee -a "$LOG"
 done
+limit 1500 "$M/prefill_15k_prof.txt" ./build/qe run "$MODEL" -p "$PROMPT15" -n 4 --spec 0 $G --tensor-attn --profile-prefill --json "$M/prefill_15k_prof.json"
+grep -A30 "device time by kernel during prefill" "$M/prefill_15k_prof.txt.err" | head -24 | tee -a "$LOG"
 
 if [ "${SKIP64:-0}" != 1 ]; then
   step "a real 64k prompt: about 60000 tokens, then 64 tokens of decode on that cache (targets: prompt 600 t/s, decode 30 t/s)"
@@ -193,12 +199,10 @@ if [ "${SKIP64:-0}" != 1 ]; then
   ./build/qe tokenize "$MODEL" - <"$OUT/prompt64.txt" >"$OUT/prompt64_ids_all.txt" 2>"$OUT/prompt64_tok.err"
   python3 -c "import json, sys; ids = json.load(open(sys.argv[1])); n = min(len(ids), 60000); open(sys.argv[2], 'w').write(','.join(map(str, ids[:n]))); print('  64k prompt: %d tokens' % n)" "$OUT/prompt64_ids_all.txt" "$OUT/prompt64_ids.txt" | tee -a "$LOG"
   p64() { local n=$1; shift
-    limit 3000 "$M/$n.txt" ./build/qe run "$MODEL" --ids-file "$OUT/prompt64_ids.txt" -n 64 --spec 0 $G "$@" --profile-prefill --json "$M/$n.json" --live "$LIVE" --live-title "$n"
+    limit 3000 "$M/$n.txt" ./build/qe run "$MODEL" --ids-file "$OUT/prompt64_ids.txt" -n 64 --spec 0 $G "$@" --json "$M/$n.json" --live "$LIVE" --live-title "$n"
     grep -E "^prefill|^decode time" "$M/$n.txt.err" | tail -4 | tee -a "$LOG"; }
   p64 prefill_64k_tattn --tensor-attn
-  grep -A30 "device time by kernel during prefill" "$M/prefill_64k_tattn.txt.err" | head -24 | tee -a "$LOG"
   p64 prefill_64k
-  grep -A30 "device time by kernel during prefill" "$M/prefill_64k.txt.err" | head -24 | tee -a "$LOG"
   if [ "${LONG:-0}" = 1 ] || [ "${FULL:-0}" = 1 ]; then p64 prefill_64k_tgs0 --attn-tgs 0; p64 prefill_64k_mma --dec-splits 0; fi
 fi
 
@@ -275,7 +279,7 @@ except Exception: pass
 for n in P64N + d64n + ("decode_15k", "decode_15k_mma",
           "decode_0", "decode_0_conc", "decode_0_narrow", "decode_long", "decode_long_conc", "decode_15000",
           "prefill_real", "prefill_nodemote", "prefill_tattn", "prefill_tgs0", "prefill_simd", "prefill_conc", "prefill_moe0",
-          "prefill_real_tbt") + P15N:
+          "prefill_real_tbt", "prefill_real_prof", "prefill_tattn_prof", "prefill_15k_prof") + P15N:
     try:
         d = json.load(open(os.path.join(m, n + ".json")))
         r = rss(os.path.join(m, n + ".txt"))
@@ -286,9 +290,9 @@ for n in P64N + d64n + ("decode_15k", "decode_15k_mma",
                 "", d["decode_ms_per_token"], d["device_wait_ms_per_token"], d["device_busy_ms_per_token"], d["expert_io_ms_per_token"],
                 d["host_ms_per_token"], d["launches_per_token"], d["decode_syncs_per_token"]))
     except Exception: print("%-20s no result" % n)
-for f, key in (("decode_profile.txt.err", "device time by kernel during decode"), ("prefill_64k.txt.err", "device time by kernel during prefill"),
-               ("prefill_real.txt.err", "device time by kernel during prefill"),
-               ("prefill_tattn.txt.err", "device time by kernel during prefill"), ("prefill_64k_tattn.txt.err", "device time by kernel during prefill")):
+for f, key in (("decode_profile.txt.err", "device time by kernel during decode"), ("prefill_15k_prof.txt.err", "device time by kernel during prefill"),
+               ("prefill_real_prof.txt.err", "device time by kernel during prefill"),
+               ("prefill_tattn_prof.txt.err", "device time by kernel during prefill")):
     try:
         t = open(os.path.join(m, f), errors="replace").read(); i = t.find(key)
         print("\n".join(t[i:].splitlines()[:14]) if i >= 0 else key + ": no result")
