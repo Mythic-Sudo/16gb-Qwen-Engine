@@ -511,6 +511,25 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
     330 MB, shared experts 134 MB, routers 86 MB. At the GPU test's 131 GB/s that is about 17 ms a
     token (an estimate), so 30 t/s needs the device at about 20 ms and the expert reads hidden.
 
+### Round 13 measured on the Mac (Claude Code session, IQ3_XXS model)
+
+- Decode 19.48 t/s cold (51.3 ms: device wait 34.9, busy 29.9, expert reads 14.3, host 2.2; 1333 launches, 42 syncs).
+  Event hand-over (--event-moe) 18.84, slower (device busy 52.5). Round 11 decode kernels 19.86.
+- Prompt at 3184 tokens: default (64x64 tiles) 71.85 t/s, 32x32 tiles 221.68 (best), round 11 kernels 132.17,
+  4 key heads per matrix 73.14, no matrix-unit attention 60.21. 15k prompt: 65 t/s (318 s), decode after it 8.71.
+- 64k context works: decode 5.6 t/s at 64000 (179.8 ms: device busy 142.1, expert reads 28.2). Peak 7.89 GB.
+- Decode after a 3k prompt about 15 t/s, expert reads 25 ms against 14 cold. All id checks same ids.
+
+### Iteration 94 (round 18, unmeasured on Metal)
+
+- 32x32 prompt tiles are the default again (--tile-shape 0): 222 t/s against 72 measured in round 13.
+- After a prompt of 64+ new tokens the expert cache caps every entry's score at a quarter access
+  (--no-prefill-demote turns it off). Reason (a guess from the cache rules, not measured): prompt
+  experts gather many accesses, and a next-layer guess in decode only takes a slot ranked below half
+  an access, so after a prompt the guesses found no slot and the reads went one by one.
+- run_round18.sh drops the measured event hand-over and round 11 kernel runs, and decodes 128 tokens
+  after each prompt to show the effect.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

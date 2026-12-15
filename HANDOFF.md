@@ -1,10 +1,13 @@
 # HANDOFF
 
-State after round 17 (2026-12-15, iterations 0 to 93). Code lives in the private GitHub repo
+State after round 18 (2026-12-15, iterations 0 to 94). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
 ### What changed since round 11, and what is untested
+
+- Round 18: 32x32 prompt tiles default (round 13 Mac: 222 t/s), prompt experts demoted in the
+  cache after a prompt (--no-prefill-demote). Unmeasured.
 
 - Round 17: `qe mtp-test` (MTP draft block readings, CPU draft with the main model on Metal) and a
   traced 256-token decode for the real next-layer expert guess recall. Nothing else changed.

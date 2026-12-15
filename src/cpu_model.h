@@ -21,6 +21,7 @@ struct CpuOptions {
     double expert_cache_gb = 0;   // 0: experts read through mmap; >0: own slot cache with pread; <0: size it from mem_budget_gb
     double mem_budget_gb = 10;    // peak RSS target used by the automatic cache size
     bool prefetch = true;         // with the slot cache: predict next layer's experts
+    bool prefill_demote = true;   // after a prompt, let decode guesses displace the experts the prompt loaded
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
     int spec_k = 0;               // greedy decode: up to this many draft tokens from prompt lookup (0 = off)
 };

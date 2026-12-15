@@ -1023,6 +1023,9 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
         }
         forward_batch(tokens.data() + i0, (int)(last - i0), (int)i0);
         cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + last);
+        // round 13 Mac: decode after a 3k prompt read experts for 25 ms a token against 14 cold, the
+        // prompt's many-times-used experts kept the next-layer guesses from finding a slot
+        if (ecache_ && opt_.prefill_demote && last - (size_t)ps.reused_tokens >= 64) ecache_->demote(0.25);
     }
     // checkpoint the recurrent state just before the last prompt token: a repeated prompt and
     // the next chat turn (which diverges at or after the end of this prompt) both resume here

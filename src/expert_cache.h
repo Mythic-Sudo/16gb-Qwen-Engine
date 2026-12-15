@@ -43,6 +43,7 @@ public:
     int nslots() const { return (int)slots_.size(); }
     int used() const { return (int)map_.size(); }
     double score(int slot) const;  // current decayed score (reporting)
+    void demote(double s);         // cap every resident score at s, as if accessed now
     struct Slot { uint64_t key = ~0ull; double score = 0; uint64_t last = 0; int pins = 0; double rank = 0; };
 private:
     double rank(const Slot& x) const;
@@ -78,6 +79,9 @@ public:
     // prefill: queue loads (not guesses) for experts the next layer will need, without waiting
     void load_ahead(int layer, const std::vector<int>& experts);
     void step() { std::lock_guard<std::mutex> g(m_); pol_.tick(); }
+    // after a prompt: cap every resident entry's score at s accesses, so next-layer guesses in decode
+    // can displace prompt-loaded experts at once (they had many accesses and blocked the guesses)
+    void demote(double s) { std::lock_guard<std::mutex> g(m_); pol_.demote(s); }
     uint64_t slot_bytes() const { return slot_bytes_; }
     int nslots() const { return pol_.nslots(); }
     // offsets of each part inside a slot

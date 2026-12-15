@@ -50,6 +50,20 @@ void CachePolicy::touch(int s, double w) {
     if (in) evictable_.insert({x.rank, s});
 }
 
+void CachePolicy::demote(double cap) {
+    for (int s = 0; s < (int)slots_.size(); ++s) {
+        Slot& x = slots_[s];
+        if (x.key == ~0ull) continue;
+        const bool in = x.pins == 0;
+        if (in) evictable_.erase({x.rank, s});
+        double cur = kind_ == LRFU ? x.score * std::pow(2.0, -lambda_ * (double)(now_ - x.last)) : x.score;
+        x.score = std::min(cur, cap);
+        if (kind_ == LRFU || kind_ == LRU) x.last = now_;
+        x.rank = rank(x);
+        if (in) evictable_.insert({x.rank, s});
+    }
+}
+
 void CachePolicy::pin(int s) {
     Slot& x = slots_[s];
     if (x.pins++ == 0 && x.key != ~0ull) evictable_.erase({x.rank, s});

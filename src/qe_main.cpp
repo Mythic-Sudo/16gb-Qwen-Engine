@@ -37,7 +37,7 @@ static void usage() {
         "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [run flags]   teacher-forced perplexity\n"
         "  mtp-test <model.gguf> [-p text | --file f] [-n 96] [--variant name] [run flags]   MTP draft agreement per variant\n"
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
-        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
+        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--no-prefill-demote] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
         "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--tensor-gemm] [--tensor-gemm-min 16] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--super-chunk 8192] [--moe-span 2048] [--no-mma-decode] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
@@ -429,6 +429,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         o.mem_budget_gb = std::atof(arg_after(argc, argv, "--mem-budget-gb", "10").c_str());
     }
     o.prefetch = !has_flag(argc, argv, "--no-prefetch");
+    o.prefill_demote = !has_flag(argc, argv, "--no-prefill-demote");
     o.n_ctx = std::atoi(arg_after(argc, argv, "--ctx", "65536").c_str());
     // --spec K: prompt-lookup drafts verified in one pass (greedy output unchanged); off with --logits,
     // which needs the logits of every step
@@ -459,7 +460,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.wide_norm = !has_flag(argc, argv, "--no-wide-norm");
         go.moe_span = std::atoi(arg_after(argc, argv, "--moe-span", "2048").c_str());
         go.fast_q8 = !has_flag(argc, argv, "--no-fast-q8");
-        go.tile_shape = std::atoi(arg_after(argc, argv, "--tile-shape", "1").c_str());
+        go.tile_shape = std::atoi(arg_after(argc, argv, "--tile-shape", "0").c_str());
         go.dn_reg = !has_flag(argc, argv, "--no-dn-reg");
         go.mma_attn = std::atoi(arg_after(argc, argv, "--mma-attn", "8").c_str());
         go.tile_gemm = !has_flag(argc, argv, "--no-tile-gemm");

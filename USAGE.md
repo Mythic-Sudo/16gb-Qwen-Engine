@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 18 run (supersedes rounds 2 to 17)
+
+    git pull && ./run_round18.sh /path/to/model-00001-of-00002.gguf
+
+Everything from round 17 with the measured event hand-over and round 11 kernel runs removed, 32x32
+prompt tiles as the default (`--tile-shape 1` compared), and 128 decode tokens after each prompt with
+and without `--no-prefill-demote`.
+
 ## Round 17 run (one command, short by default, supersedes rounds 2 to 16)
 
     git pull && ./run_round17.sh /path/to/model-00001-of-00002.gguf

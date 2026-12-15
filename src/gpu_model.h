@@ -16,7 +16,7 @@ struct GpuOptions {
     bool tile_gemm = true;    // tiled simdgroup-matrix GEMM for prompt chunks where the format has one
     bool tensor_gemm = false; // prompt GEMMs on Metal 4 tensor operations (kernels_mpp.metal) where they compile
     int tensor_gemm_min = 16; // ... for groups that average at least this many tokens
-    int tile_shape = 1;       // 0: 32x32 tiles; 1: 64 rows x 32 tokens (default: round 12 Mac, 161 t/s vs 66 for 2); 2: 64x64 when a group averages 48+ tokens
+    int tile_shape = 0;       // 0: 32x32 tiles (default: round 13 Mac, 222 t/s at 3.2k vs 72 for 2; round 12: 161 for 1); 1: 64 rows x 32 tokens; 2: 64x64 when a group averages 48+ tokens
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
     bool dev_gr = true;       // gated-residual (hyper-connection) math on the device (false: on the CPU between device steps)
     bool fast_q8 = true;      // Q8_0-specific GEMV (8 lanes per block, split-K over simdgroups for short wide matrices)
