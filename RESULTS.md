@@ -637,6 +637,27 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 107 (round 27, unmeasured on Metal)
+
+- 107: pipelined MoE hand-over in decode (--pipe-moe 1|2, off by default). Each MoE layer's experts
+  and the work up to the next router are encoded before the host reads this router; the experts read
+  their offsets and order from buffers the host fills later. At each router the host now only waits,
+  fills offsets and commits, with no encoding in the GPU's idle gap. 2 spins on a device event the
+  commit signals instead of waiting for completion. Missing experts are waited for before the hand-over
+  (the cached-first overlap is dropped in this mode; expert math is about 60 us a layer).
+  Shim test: same ids for 1 and 2, with and without the expert cache; a deliberately wrong order
+  (commit before filling) fails it with 17 mismatches, so the test sees a late fill.
+  Estimate: round 23 had about 7.6 ms a token of host time between device steps at 64k (40 round
+  trips); this could remove a few ms of it. Unmeasured. With 2, the host is released right after
+  each router (an event mid-buffer), so it fills offsets while the shared expert still runs.
+- 107b: --tail-warm 0|N. After a prompt (where demote runs), the experts the last 256 prompt tokens
+  chose per layer keep a rank above the other prompt experts (0.25 to 2 accesses by how often they
+  were chosen); N > 0 also reads up to N missing ones per layer from a separate warm queue that the
+  I/O threads serve only when no demand or guess read waits (a token that needs one moves it to the
+  front). Manual check on the toy model with a 150-token prompt: same 12 ids with off, 0, 4 and 6,
+  with 153 and with 15 cache slots, and with --pipe-moe. Round 23: decode right after the real 60k
+  prompt read experts for 34.7 ms a token against 12.2 warm; how much this recovers is unmeasured.
+
 ## Iteration 106 (round 26, unmeasured on Metal)
 
 - 106: decode attention on Metal 4 tensor operations (attn_dmpp in kernels_mpp_dec.metal). The

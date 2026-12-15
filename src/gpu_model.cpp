@@ -701,9 +701,76 @@ void GpuModel::moe_service_all() {
     }
 }
 
+// pipe_moe: the GPU has (or will have, once wait_sent returns) the router of layer il; its experts
+// are already encoded behind work the host has not handed over, reading the offsets and the order
+// written here when they run
+void GpuModel::pipe_fill(int il, int nl) {
+    const LayerW& w = lw_[il];
+    const int topk = cfg_.n_expert_used;
+    const std::vector<int> idv = moe_route_host(il, nl);
+    std::vector<const uint8_t*> slots;
+    if (ecache_) {
+        uint64_t hits = 0;
+        const double t0 = now_sec();
+        slots = ecache_->acquire_many(il, idv, &hits, nullptr);  // waits for missing experts
+        io_s += now_sec() - t0;
+        stats.expert_hits += hits;
+        stats.expert_misses += (uint64_t)topk - hits;
+    }
+    uint64_t* eo = eoffs_.as<uint64_t>() + (size_t)il * 3 * topk;
+    uint32_t* perm = rperm_.as<uint32_t>() + (size_t)il * topk;
+    for (int j = 0; j < topk; ++j) {
+        const int e = idv[(size_t)j];
+        perm[j] = (uint32_t)j;
+        if (ecache_) {
+            held_.push_back({il, e});
+            const auto& po = ecache_->part_offsets(il);
+            const uint64_t base = (uint64_t)(slots[(size_t)j] - ecache_mem_);
+            if (w.fused_gu) { eo[j] = base + po[0]; eo[2 * topk + j] = base + po[1]; }
+            else { eo[j] = base + po[0]; eo[topk + j] = base + po[1]; eo[2 * topk + j] = base + po[2]; }
+        } else {
+            if (w.fused_gu) eo[j] = w.exp_arena_off[2] + (uint64_t)e * w.exp_stride[2];
+            else {
+                eo[j] = w.exp_arena_off[0] + (uint64_t)e * w.exp_stride[0];
+                eo[topk + j] = w.exp_arena_off[1] + (uint64_t)e * w.exp_stride[1];
+            }
+            eo[2 * topk + j] = w.exp_arena_off[3] + (uint64_t)e * w.exp_stride[3];
+        }
+    }
+    if (ecache_) ecache_->step();
+    ++pipe_fills;
+}
+
+// pipe_moe: launches stay with the host until each MoE hand-over (see ffn_layer) for one token
+void GpuModel::pipe_begin() {
+    pipe_on_ = gopt_.pipe_moe > 0 && !event_moe() && !dev_->per_kernel;
+    dev_->hold = pipe_on_;
+    dev_->spin_wait = pipe_on_ && gopt_.pipe_moe == 2;
+    static bool said = false;
+    if (pipe_on_ && !said) {
+        said = true;
+        std::fprintf(stderr, "gpu: pipelined MoE hand-over in decode (--pipe-moe %d)\n", gopt_.pipe_moe);
+    }
+}
+
+void GpuModel::pipe_end() {
+    pipe_on_ = false;
+    dev_->hold = false;
+    dev_->spin_wait = false;
+}
+
+void GpuModel::pipe_drain() {
+    if (pipe_il_ < 0) return;
+    dev_->wait_sent();
+    const int il = pipe_il_, nl = pipe_nl_;
+    pipe_il_ = pipe_nl_ = -1;
+    pipe_fill(il, nl);
+}
+
 void GpuModel::flush() {
     gr_flush_post();
     moe_service_all();
+    pipe_drain();
     dev_->flush();
     ++syncs;
     if (ecache_)
@@ -1200,15 +1267,18 @@ void GpuModel::ffn_layer(int il) {
             l.args = {B(pred_logits_), B(rids_, (uint64_t)il * topk * 4), B(rwts_, (uint64_t)il * topk * 4), V(ta)};
             dev_->launch(l);
         }
+        // pipe_moe 2: the host may read this router while the shared expert below still runs
+        if (pipe_on_ && !event_moe()) dev_->mark();
         // event_moe: no round trip here; the GPU signals the router, runs the shared expert, then
         // waits for the host's offsets twice (cached experts, then the ones still loading)
         const bool ev = event_moe();
+        const bool pipe = pipe_on_ && !ev;
         std::vector<int> idv;
         MoePend pend{il, nl, 0, 0, 0};
         if (ev) {
             pend.sig = ++ev_val_; pend.wa = ++ev_val_; pend.wb = ++ev_val_;
             dev_->gpu_signal(pend.sig);
-        } else {
+        } else if (!pipe) {
             flush();
             idv = moe_route_host(il, nl);
         }
@@ -1216,7 +1286,7 @@ void GpuModel::ffn_layer(int il) {
         int nready = topk;
         std::vector<int> ord;
         std::vector<const uint8_t*> slots;
-        if (!ev) {
+        if (!ev && !pipe) {
             uint64_t* eo = eoffs_.as<uint64_t>() + (size_t)il * 3 * topk;
             // overlap: experts already in the cache (and the shared expert) go to the GPU while the
             // missing ones are read; the misses follow in a second launch. All misses of the layer are
@@ -1305,9 +1375,18 @@ void GpuModel::ffn_layer(int il) {
             dev_->gpu_wait(pend.wb);
             experts(0, topk, eoffs2_);  // the rest; swiglu recomputes the first pass's rows unchanged
             moe_pend_.push_back(pend);
+        } else if (pipe) {
+            // fill the previous MoE layer's offsets (its router ran in the work handed over last),
+            // hand over everything up to this router and shared expert, then encode this layer's
+            // experts; they run only after the next hand-over, once pipe_fill has written their offsets
+            pipe_drain();
+            dev_->commit();
+            experts(0, topk, eoffs_);
+            pipe_il_ = il;
+            pipe_nl_ = nl;
         } else
             experts(0, nready, eoffs_);
-        if (!ev && nready < topk) {
+        if (!ev && !pipe && nready < topk) {
             dev_->commit();  // the GPU works on these while the reads finish
             std::vector<const uint8_t*> wait;
             for (int q = nready; q < topk; ++q) wait.push_back(slots[(size_t)ord[(size_t)q]]);
@@ -1358,6 +1437,7 @@ void GpuModel::ffn_layer(int il) {
         swiglu(hg_, 0, hu_, 0, ff, ff, 1);
         gemv(w.ffn_down, hs_, 0, t_, 0);
     } else {
+        if (pipe_on_) flush();  // held launches of the last MoE layer write t_
         std::memset(t_.host, 0, (size_t)d * 4);  // no feed-forward: nothing queued reads t_ yet
     }
 }
@@ -1424,6 +1504,7 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
             else std::memset(&Hd[(size_t)r * d], 0, (size_t)d * 4);
         }
         if (dev_eg_) engram_gather(pos, tok, EGE_.as<float>());  // device idle: host write is safe
+        pipe_begin();
         std::vector<float> Hh;
         auto host_engram = [&](int il) {
             gr_flush_post();
@@ -1451,6 +1532,7 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
             gemv(output_, a_, 0, logits_buf_, 0);
         }
         flush();
+        pipe_end();
         ++stats.tokens;
         if (keep_streams) last_H_.assign(Hd, Hd + (size_t)n * d);  // MTP draft input
         if (want_logits) {
@@ -1462,6 +1544,7 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
     if (ple) ple_begin(tok, x_.as<float>());
     std::vector<float> H;
     HcCoef co;
+    pipe_begin();  // every host access below follows a flush(), which hands over the pending layer
     if (n > 1) {
         H.assign((size_t)n * d, 0.f);
         for (int r = 0; r < n; ++r)
@@ -1511,6 +1594,7 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
         gemv(output_, a_, 0, logits_buf_, 0);
     }
     flush();
+    pipe_end();
     ++stats.tokens;
     if (want_logits) {
         logits_.resize((size_t)output_.rows);
@@ -1822,6 +1906,7 @@ void GpuModel::moe_batch(int il, int nt) {
         flush();
         // group the chunk's (token, expert) pairs by expert
         const int* ids = PIDS_.as<int>();
+        if (opt_.tail_warm >= 0) note_tail(il, ids, nt, topk);
         std::vector<std::vector<uint32_t>> by_e((size_t)E);
         for (int p = 0; p < nt * topk; ++p) {
             QE_CHECK(ids[p] >= 0 && ids[p] < E, "router returned expert %d", ids[p]);

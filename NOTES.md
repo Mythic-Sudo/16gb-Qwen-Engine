@@ -134,6 +134,10 @@ library. Python is used for tooling and tests only.
   (grouped-query attention as a small GEMM): general practice for GQA decode, own kernel.
 - Splitting each expert read into pieces queued over many threads to raise SSD queue depth: general
   storage practice (NVMe throughput grows with requests in flight), own reasoning from round 22.
+- Encoding GPU work ahead and filling its indirect arguments (expert offsets) just before submit, so
+  the CPU does no encoding while the GPU idles: general GPU command-buffer practice, own code.
+- Warming an expert cache from the routing of the last prompt tokens: own reasoning from round 23
+  (decode right after a long prompt read 3x more expert bytes), general cache-warming practice.
 - Decoding each weight once for all tokens of a small batch (verify passes): the general idea of
   batched GEMV in speculative decoding, from the speculative decoding papers (Leviathan et al. 2023).
 

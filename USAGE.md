@@ -39,6 +39,16 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 27 run (supersedes rounds 2 to 26)
+
+    git pull && ./run_round27.sh /path/to/model-00001-of-00002.gguf
+
+Round 26's run, plus the pipelined MoE hand-over (`--pipe-moe 1` or `2`) at 64k and at short
+context. The fastest hand-over and attention kernel then run together (`decode_64k_256_best`) and
+for the decode after the real 60k prompt. Two more 2.5k-prompt runs compare `--tail-warm 0` and
+`16` (warm the expert cache from the prompt's last tokens); the better one runs the 60k prompt.
+About 15 to 18 minutes, an estimate.
+
 ## Round 26 run (supersedes rounds 2 to 25)
 
     git pull && ./run_round26.sh /path/to/model-00001-of-00002.gguf

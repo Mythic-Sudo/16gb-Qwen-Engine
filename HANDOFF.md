@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 26 (2026-12-15, iterations 0 to 106). Code lives in the private GitHub repo
+State after round 27 (2026-12-15, iterations 0 to 107). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
@@ -8,6 +8,11 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
 
 - Targets are now at 64k context (user, 2026-12-15): decode over 30 t/s, prompt over 600 t/s.
 - Bar from the user: MoEShift decodes about 20 t/s at 64k on the same Mac.
+- Round 27: pipelined MoE hand-over in decode (--pipe-moe 1|2, off; Device::hold, wait_sent,
+  spin_wait; GpuModel::pipe_fill / pipe_drain). The script picks the faster of off/1/2 at 64k and
+  uses it with the fastest attention kernel for _best and the decode after the 60k prompt. Also
+  --tail-warm 0|N (CpuModel::warm_from_tail, ExpertCache::warm with its own warm read queue), chosen
+  from three 2.5k-prompt runs for the 60k prompt. Unmeasured.
 - Round 26: tensor-op decode attention (--dec-kernel 5/6/7, kernels_mpp_dec.metal, one library per
   variant); the run script picks the fastest correct one from qe-gpu test. Unmeasured.
 - Round 25: expert reads split into 256 KB pieces over the I/O threads (--io-piece-kb 0 = old,

@@ -106,6 +106,7 @@ ExpertCache::ExpertCache(const FileSet* files, std::vector<std::vector<std::vect
     st_.assign(nslots, EMPTY);
     was_prefetch_.assign(nslots, 0);
     pending_.assign(nslots, 0);
+    in_qw_.assign(nslots, 0);
     slot_key_.assign(nslots, 0);
     part_off_.resize(parts_.size());
     for (size_t l = 0; l < parts_.size(); ++l) {
@@ -135,10 +136,11 @@ void ExpertCache::io_loop() {
         uint64_t k;
         {
             std::unique_lock<std::mutex> lk(m_);
-            io_cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
+            io_cv_.wait(lk, [&] { return stop_ || !q_.empty() || !qw_.empty(); });
             if (stop_) return;
-            job = q_.front();
-            q_.pop_front();
+            std::deque<Job>& q = q_.empty() ? qw_ : q_;  // warm-up reads only when nothing else waits
+            job = q.front();
+            q.pop_front();
             k = slot_key_[job.slot];
         }
         const int layer = (int)(k >> 32), e = (int)(k & 0xffffffffu);
@@ -151,6 +153,7 @@ void ExpertCache::io_loop() {
             bytes_read += job.len;
             done = --pending_[job.slot] == 0;
             if (done) {
+                in_qw_[job.slot] = 0;
                 st_[job.slot] = READY;
                 pol_.unpin(job.slot);  // the loader's pin
             }
@@ -196,6 +199,7 @@ const uint8_t* ExpertCache::acquire(int layer, int expert, bool* hit) {
     int s = pol_.find(k);
     *hit = s >= 0;
     if (s >= 0 && was_prefetch_[s]) { ++prefetch_hits; was_prefetch_[s] = 0; }
+    if (s >= 0) promote_warm(s);
     if (s < 0) {
         while ((s = start_load(k, false)) < 0) cv_.wait(lk);  // every slot pinned: wait for one to free
         // demand loads jump the queue ahead of prefetches
@@ -238,6 +242,7 @@ std::vector<const uint8_t*> ExpertCache::acquire_many(int layer, const std::vect
         if (s >= 0) {
             ++*hits;
             if (was_prefetch_[s]) { ++prefetch_hits; was_prefetch_[s] = 0; }
+            promote_warm(s);
         } else {
             while ((s = start_load(k, false)) < 0) cv_.wait(lk);  // all pinned: wait for a slot
             demand = true;
@@ -266,6 +271,49 @@ void ExpertCache::wait_slots(const std::vector<const uint8_t*>& slots) {
         const int s = (int)((uint64_t)(p - base_) / slot_bytes_);
         cv_.wait(lk, [&] { return st_[s] == READY; });
     }
+}
+
+// m_ held: a warm-up read that a token now needs moves from the warm queue to the front of the
+// demand queue (its pieces keep their order)
+void ExpertCache::promote_warm(int s) {
+    if (!in_qw_[s]) return;
+    in_qw_[s] = 0;
+    std::vector<Job> mine;
+    for (auto it = qw_.begin(); it != qw_.end();) {
+        if (it->slot == s) { mine.push_back(*it); it = qw_.erase(it); }
+        else ++it;
+    }
+    q_.insert(q_.begin(), mine.begin(), mine.end());
+}
+
+void ExpertCache::warm(int layer, int expert, double w, bool load) {
+    std::lock_guard<std::mutex> g(m_);
+    const uint64_t k = CachePolicy::key(layer, expert);
+    int s = pol_.find(k);
+    if (s >= 0) { pol_.touch(s, w); return; }
+    if (!load) return;
+    s = pol_.place_if_below(k, pol_.rank_of_new(w));
+    if (s < 0) return;
+    pol_.touch(s, w);
+    st_[s] = LOADING;
+    was_prefetch_[s] = 1;
+    pol_.pin(s);
+    slot_key_[s] = k;
+    const auto& ps = parts_[layer][expert];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < (uint32_t)ps.size(); ++i) {
+        const uint64_t step = piece_bytes > 0 ? std::max<uint64_t>(piece_bytes, 1024) : ps[i].bytes;
+        for (uint64_t o = 0; o < ps[i].bytes; o += step) {
+            qw_.push_back(Job{s, i, o, std::min(step, ps[i].bytes - o), n == 0});
+            ++n;
+        }
+    }
+    if (n == 0) { st_[s] = READY; pol_.unpin(s); }
+    pending_[s] = n;
+    in_qw_[s] = n > 0;
+    ++loads;
+    ++prefetches_issued;
+    io_cv_.notify_all();
 }
 
 void ExpertCache::load_ahead(int layer, const std::vector<int>& experts) {

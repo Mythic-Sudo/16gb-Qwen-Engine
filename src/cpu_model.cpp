@@ -1010,6 +1010,7 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     // drop snapshots that no longer describe a prefix of the new token list
     snaps_.erase(std::remove_if(snaps_.begin(), snaps_.end(), [&](const Snapshot& s) { return (size_t)s.pos > lcp; }), snaps_.end());
     ps.reused_tokens = (int)cur_.size();
+    tail_ids_.clear();
     const size_t last = tokens.size() - 1;
     if (cur_.size() < last) {
         size_t i0 = cur_.size();
@@ -1029,7 +1030,10 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
         cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + last);
         // round 13 Mac: decode after a 3k prompt read experts for 25 ms a token against 14 cold, the
         // prompt's many-times-used experts kept the next-layer guesses from finding a slot
-        if (ecache_ && opt_.prefill_demote && last - (size_t)ps.reused_tokens >= 64) ecache_->demote(0.25);
+        if (ecache_ && opt_.prefill_demote && last - (size_t)ps.reused_tokens >= 64) {
+            ecache_->demote(0.25);
+            if (opt_.tail_warm >= 0) warm_from_tail();
+        }
     }
     // checkpoint the recurrent state just before the last prompt token: a repeated prompt and
     // the next chat turn (which diverges at or after the end of this prompt) both resume here
@@ -1172,6 +1176,49 @@ int32_t CpuModel::sample(const SampleParams& p) {
         if (r <= 0) return idx[i];
     }
     return idx[cut - 1];
+}
+
+// keep the router ids of the last 256 prompt tokens of layer il (chunks arrive in token order)
+void CpuModel::note_tail(int il, const int* ids, int nt, int topk) {
+    const size_t keep = (size_t)256 * topk;
+    if (tail_ids_.size() <= (size_t)il) tail_ids_.resize((size_t)il + 1);
+    auto& v = tail_ids_[(size_t)il];
+    const size_t n = (size_t)nt * topk, take = std::min(n, keep);
+    v.insert(v.end(), ids + (n - take), ids + n);
+    if (v.size() > keep) v.erase(v.begin(), v.begin() + (long)(v.size() - keep));
+}
+
+// after a prompt: the experts its last tokens chose are the best guess for the first decode tokens,
+// so they keep a rank above the other prompt experts (demoted to 0.25 accesses); tail_warm N > 0 also
+// reads up to N of the most chosen missing ones per layer, behind demand reads
+void CpuModel::warm_from_tail() {
+    const int E = cfg_.n_expert;
+    int nl = 0, nw = 0;
+    for (size_t il = 0; il < tail_ids_.size(); ++il) {
+        const auto& v = tail_ids_[il];
+        if (v.empty()) continue;
+        std::vector<int> cnt((size_t)E, 0);
+        for (int e : v) if (e >= 0 && e < E) ++cnt[(size_t)e];
+        std::vector<int> ord;
+        for (int e = 0; e < E; ++e) if (cnt[(size_t)e] >= 2) ord.push_back(e);
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) { return cnt[(size_t)a] > cnt[(size_t)b]; });
+        const double ntok = (double)v.size() / std::max(1, cfg_.n_expert_used);
+        int loads = 0;
+        for (int e : ord) {
+            const double w = std::min(2.0, 0.25 + 8.0 * cnt[(size_t)e] / ntok);
+            const bool load = loads < opt_.tail_warm;
+            ecache_->warm((int)il, e, w, load);
+            loads += load;
+            ++nw;
+        }
+        ++nl;
+    }
+    static bool said = false;
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "expert cache: warmed %d experts over %d layers from the prompt's last tokens (--tail-warm %d)\n", nw, nl,
+                     opt_.tail_warm);
+    }
 }
 
 }  // namespace qe

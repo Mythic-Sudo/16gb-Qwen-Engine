@@ -82,6 +82,9 @@ public:
     // after a prompt: cap every resident entry's score at s accesses, so next-layer guesses in decode
     // can displace prompt-loaded experts at once (they had many accesses and blocked the guesses)
     void demote(double s) { std::lock_guard<std::mutex> g(m_); pol_.demote(s); }
+    // after a prompt: credit a resident expert with w accesses; a missing one is read in the
+    // background (behind demand reads) when load is set and a slot ranked below w is free to take
+    void warm(int layer, int expert, double w, bool load);
     uint64_t slot_bytes() const { return slot_bytes_; }
     int nslots() const { return pol_.nslots(); }
     // offsets of each part inside a slot
@@ -108,6 +111,9 @@ private:
     std::condition_variable cv_, io_cv_;
     struct Job { int slot; uint32_t part; uint64_t off, len; bool first; };  // one piece of one part
     std::deque<Job> q_;
+    std::deque<Job> qw_;              // warm-up reads after a prompt, served when q_ is empty
+    std::vector<uint8_t> in_qw_;      // slot has pieces in qw_
+    void promote_warm(int s);
     std::vector<uint32_t> pending_;  // pieces still to land, per slot
     std::vector<uint64_t> slot_key_;  // the key being loaded into each slot
     std::vector<std::thread> io_;

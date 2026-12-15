@@ -401,6 +401,7 @@ public:
         for (size_t i = g.size(); i-- > 0;) launch0(g[i]);
     }
     void launch0(const Launch& l) {
+        if (hold) { held_.push_back(l); return; }
         if (q_.empty()) run(l);
         else q_.push_back({0, 0, l});
     }
@@ -423,8 +424,19 @@ public:
         QE_CHECK(dev_v_ >= v, "shim device: host waits for %llu, device stopped at %llu", (unsigned long long)v,
                  (unsigned long long)dev_v_);
     }
-    void flush() override {
+    // hold: launches wait here until commit, so a host write before the commit is seen by them
+    void commit() override {
         release();
+        std::vector<Launch> h;
+        h.swap(held_);
+        for (const Launch& l : h) {
+            if (q_.empty()) run(l);
+            else q_.push_back({0, 0, l});
+        }
+    }
+    void wait_sent() override { drain(); }
+    void flush() override {
+        commit();
         drain();
         QE_CHECK(q_.empty(), "shim device: flush while the device waits for the host");
     }
@@ -433,6 +445,7 @@ public:
     uint64_t launches = 0;
 
 private:
+    std::vector<Launch> held_;  // hold: launches not handed over yet
     std::vector<Launch> grp_;  // concurrent mode: the launches since the last barrier
     struct Item { int kind; uint64_t v; Launch l; };  // kind 0 launch, 1 signal, 2 wait
     void drain() {

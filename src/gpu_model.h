@@ -41,6 +41,10 @@ struct GpuOptions {
                               // then load once for the whole span; 0: one chunk at a time)
     bool event_moe = false;   // decode: one hand-over per token; the GPU stops at each MoE router on an event
                               // while the host picks the experts (false: a full round trip per MoE layer)
+    int pipe_moe = 0;         // decode: 1 = each MoE layer's experts and everything up to the next router are
+                              // encoded before the host reads this router; the host then only fills the offsets
+                              // and hands the work over (no encoding in the GPU's idle gap); 2 = same, waiting on
+                              // a device event instead of a completion wait; 0 = off (round trip per MoE layer)
 };
 
 class GpuModel : public CpuModel {
@@ -54,6 +58,7 @@ public:
     bool fake_past(int n, int32_t tok) override;
     double extra_workspace_bytes() const override;
     uint64_t syncs = 0;  // device round trips (flushes) so far
+    uint64_t pipe_fills = 0;  // pipe_moe: MoE layers whose offsets were filled after their work was encoded
     uint64_t ev_services = 0;  // event_moe: MoE layers served by the host without a round trip
     double ev_wait_s = 0;      // event_moe: host time spent waiting for the GPU to reach a router
     double io_s = 0;     // host time blocked in the expert cache waiting for expert loads
@@ -120,6 +125,13 @@ private:
     std::vector<int> moe_route_host(int il, int nl);  // read the router, trace, prefetch the next layer's guess
     void moe_service(const MoePend& p);
     void moe_service_all();
+    // pipe_moe: the MoE layer whose experts are encoded but whose offsets the host has not filled yet
+    int pipe_il_ = -1, pipe_nl_ = -1;
+    bool pipe_on_ = false;
+    void pipe_fill(int il, int nl);  // read the router of layer il, load its experts, write offsets and order
+    void pipe_begin();
+    void pipe_end();
+    void pipe_drain();               // wait for the handed-over work, then pipe_fill the pending layer
     const DBuf* post_pend_ = nullptr;     // deferred gr_post: sublayer output, token count
     int post_nt_ = 0;
     void host_engram_rows(int il, const int32_t* toks, int pos0, int nt);

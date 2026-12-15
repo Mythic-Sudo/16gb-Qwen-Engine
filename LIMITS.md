@@ -154,6 +154,21 @@ uses a different recipe, run `./run_round1.sh` on it and the real numbers replac
   At an assumed 120 GB/s that is about 1 ms per token (3% of the budget at 30 t/s). Keeping it
   in f32 is required for token-exact output.
 
+## Decode budget at 64k context (30 t/s = 33 ms a token)
+
+All figures are estimates from the round 9 tensor dump and round 23 Mac timings, with about
+128 GB/s usable memory bandwidth assumed.
+
+- Weights read per token: about 2.25 GB (LM head 0.42, projections 0.84, gated-residual 0.36,
+  routed experts 0.33, shared experts 0.13, routers 0.09). At 128 GB/s: about 17 ms.
+- 8-bit KV at 64k: 10 layers x 64k x 2 kv heads x 512 bytes = 655 MB, about 5 ms.
+- Floor with everything resident and no gaps: about 22 ms (45 t/s).
+- Round 23 measured 67.5 ms: attention 22, other device work 25.7, expert reads 12.2 (34.7 right
+  after a real 60k prompt), host gaps about 7.6.
+- To reach 33 ms: attention to about 6 (round 26), other device work to about 19, reads and host
+  gaps together under 3 (rounds 25 and 27). Beyond the floor, verifying 2 tokens per weight pass
+  with the model's draft head (45% agreement in round 17) is the remaining lever.
+
 ## Decode attention at 15k context
 
 - 10 full-attention layers x 15k tokens x 2 kv heads x (256 + 256) bytes = 154 MB of 8-bit K/V

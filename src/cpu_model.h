@@ -28,6 +28,9 @@ struct CpuOptions {
     bool page_cache = true;       // slot cache reads go through the OS file cache (reclaimable, not process
                                   // memory), so a re-read of an evicted expert often skips the SSD; false: F_NOCACHE
     bool prefill_demote = true;   // after a prompt, let decode guesses displace the experts the prompt loaded
+    int tail_warm = -1;           // after a prompt (with demote): -1 off; 0 = keep the experts the prompt's last
+                                  // 256 tokens used ranked above the rest; N > 0 = also read up to N of the
+                                  // most used missing ones per layer in the background
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
     int spec_k = 0;               // greedy decode: up to this many draft tokens from prompt lookup (0 = off)
 };
@@ -170,6 +173,10 @@ protected:
     uint64_t rng_seed_ = ~0ull;
     FileSet files_;  // declared before the cache, which reads through it
     std::unique_ptr<ExpertCache> ecache_;
+    // routing of the last prompt tokens per layer (router ids, topk per token), for tail_warm
+    std::vector<std::vector<int>> tail_ids_;
+    void note_tail(int il, const int* ids, int nt, int topk);
+    void warm_from_tail();
     uint8_t* ecache_mem_ = nullptr;
     size_t ecache_bytes_ = 0;
     int pred_layer_ = -1;

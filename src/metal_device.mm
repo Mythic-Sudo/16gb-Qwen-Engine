@@ -18,6 +18,7 @@ public:
         if (!m_.init(err)) return false;
         page_ = (size_t)getpagesize();
         ev_ = [m_.dev newSharedEvent];
+        ev2_ = [m_.dev newSharedEvent];
         return true;
     }
     ~MetalDevice() override {
@@ -86,7 +87,7 @@ public:
         else [enc_ dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         ++queued_;
         ++launches_total;
-        if (!per_kernel && commit_every > 0 && queued_ >= commit_every) {
+        if (!per_kernel && !hold && commit_every > 0 && queued_ >= commit_every) {
             // command buffers of one queue run in order, and buffers are hazard-tracked, so a
             // later buffer sees this one's writes
             @autoreleasepool {
@@ -140,6 +141,9 @@ public:
         if (!cb_ || per_kernel) return;
         @autoreleasepool {
             end_encoder();
+            if (spin_wait && !marked_) [cb_ encodeSignalEvent:ev2_ value:++sv_];
+            sent_v_ = sv_;
+            marked_ = false;
             [cb_ commit];
             sent_.push_back(cb_);
         }
@@ -148,12 +152,53 @@ public:
         queued_ = 0;
     }
 
+    // spin_wait: signal here, so the host may go on while the rest of this buffer runs
+    void mark() override {
+        if (!spin_wait || per_kernel) return;
+        open_cb();
+        end_encoder();
+        [cb_ encodeSignalEvent:ev2_ value:++sv_];
+        marked_ = true;
+    }
+
+    // wait for the committed buffers only; with spin_wait the host spins on the event the last commit
+    // signals and leaves the buffers' timing to flush()
+    void wait_sent() override {
+        if (sent_.empty() || per_kernel) return;
+        const double t0 = now_sec();
+        if (spin_wait && sent_v_ > 0) {
+            uint64_t spins = 0;
+            while (ev2_.signaledValue < sent_v_) {
+                if ((++spins & 1023) == 0) {
+                    for (id<MTLCommandBuffer> b : sent_)
+                        if (b.status == MTLCommandBufferStatusError)
+                            QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
+                    QE_CHECK(now_sec() - t0 < 60.0, "GPU did not finish handed-over work in 60 s");
+                }
+            }
+            wait_s += now_sec() - t0;
+            return;
+        }
+        @autoreleasepool {
+            for (id<MTLCommandBuffer> b : sent_) [b waitUntilCompleted];
+            wait_s += now_sec() - t0;
+            for (id<MTLCommandBuffer> b : sent_) {
+                if (b.status == MTLCommandBufferStatusError)
+                    QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
+                const double g = b.GPUEndTime - b.GPUStartTime;
+                if (g > 0) gpu_s += g;
+            }
+            sent_.clear();
+        }
+    }
+
     void flush() override {
         if (!cb_ && sent_.empty()) return;
         @autoreleasepool {
             const double t0 = now_sec();
             if (cb_) {
                 end_encoder();
+                marked_ = false;
                 [cb_ commit];
                 sent_.push_back(cb_);
             }
@@ -190,6 +235,9 @@ private:
     }
     MetalCtx m_;
     id<MTLSharedEvent> ev_ = nil;
+    id<MTLSharedEvent> ev2_ = nil;  // pipelined decode: end of handed-over work (spin_wait)
+    uint64_t sv_ = 0, sent_v_ = 0;  // last value encoded; value the last handed-over buffer reaches
+    bool marked_ = false;            // the open buffer has a mark (commit adds no end signal)
     size_t page_ = 16384;
     std::vector<id<MTLBuffer>> held_;
     std::vector<std::pair<void*, size_t>> maps_;

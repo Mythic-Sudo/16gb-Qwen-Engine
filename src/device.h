@@ -51,6 +51,8 @@ public:
     virtual void launch(const Launch& l) = 0;               // queued in order
     virtual void flush() = 0;                               // run everything queued, wait
     virtual void commit() {}                                // hand queued work to the device without waiting
+    virtual void wait_sent() {}                             // wait for the work handed over by commit(); queued launches stay queued
+    virtual void mark() {}                                  // spin_wait: wait_sent() returns once the device passes this point
     // events: the device can stop at a point in the queue until the host lets it go on, so one step
     // can be handed over before the host knows everything it needs (values only ever grow)
     virtual bool has_events() const { return false; }
@@ -77,6 +79,12 @@ public:
     // launch() clears overlap_next. Devices without concurrency ignore both.
     bool concurrent = false;
     bool overlap_next = false;
+    // pipelined decode: while hold is set, launches stay with the host until commit() or flush() (no
+    // commit_every hand-over), so the host may still write data they read when they run
+    bool hold = false;
+    // commit() ends the handed-over work with a device event and wait_sent() spins on it (lower
+    // latency than a completion wait); Metal only
+    bool spin_wait = false;
     std::map<std::string, std::pair<double, uint64_t>> kernel_s;
 };
 
