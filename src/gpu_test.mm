@@ -577,6 +577,100 @@ static int test_router_topk(MetalCtx& m, std::mt19937& rng) {
     return fails;
 }
 
+// Prompt GEMM kernels (one dense group of ntok tokens): gemmt_ / gemmt64_ / gemmtw_ simdgroup tiles
+// and the optional gemmm_ tensor-op tile. Returns GPU seconds per dispatch, or -1 if the kernel is missing.
+static double run_gemm_k(MetalCtx& m, const std::string& kname, uint32_t TR, uint32_t TC, uint32_t tg_mem, uint32_t type,
+                         id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t nrows, uint32_t ncols, uint32_t ntok,
+                         int reps) {
+    id<MTLComputePipelineState> p = m.pipe(kname);
+    if (p == nil) return -1;
+    GemvArgsHost a{nrows, ncols, qrow_bytes(type, ncols), 0, ncols, nrows};
+    uint64_t off0 = 0;
+    uint32_t grp[2] = {0, ntok};
+    id<MTLBuffer> idx = m.buffer(4ull * ntok);
+    for (uint32_t i = 0; i < ntok; ++i) ((uint32_t*)idx.contents)[i] = i;
+    id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:p];
+    [e setBuffer:w offset:0 atIndex:0];
+    [e setBuffer:x offset:0 atIndex:1];
+    [e setBuffer:y offset:0 atIndex:2];
+    [e setBytes:&a length:sizeof a atIndex:3];
+    [e setBytes:&off0 length:8 atIndex:4];
+    [e setBytes:grp length:8 atIndex:5];
+    [e setBuffer:idx offset:0 atIndex:6];
+    [e setBuffer:idx offset:0 atIndex:7];
+    [e setThreadgroupMemoryLength:tg_mem atIndex:0];
+    for (int r = 0; r < reps; ++r)
+        [e dispatchThreadgroups:MTLSizeMake((nrows + TR - 1) / TR, (ntok + TC - 1) / TC, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    QE_CHECK(cb.status == MTLCommandBufferStatusCompleted, "command buffer failed: %s",
+             cb.error ? cb.error.localizedDescription.UTF8String : "?");
+    return (cb.GPUEndTime - cb.GPUStartTime) / reps;
+}
+
+static int test_prompt_gemm(MetalCtx& m, std::mt19937& rng, std::string* js) {
+    std::printf("\n== prompt GEMM tiles: simdgroup tiles vs Metal 4 tensor ops (gemmm_) ==\n");
+    int fails = 0;
+    *js += ", \"prompt_gemm\": [";
+    bool first = true;
+    struct K { const char* pre; uint32_t TR, TC, mem; };
+    const K ks[] = {{"gemmt_", 32, 32, 32 * 32 * 4 * 2}, {"gemmtw_", 64, 64, 64 * 64 * 4}, {"gemmm_", 64, 64, 64 * 64 * 4}};
+    const uint32_t types[] = {T_Q8_0, T_Q6_K, T_IQ3_S, T_IQ3_XXS, T_IQ4_XS};
+    for (uint32_t t : types) {
+        // correctness: 200 rows x 2048 inputs x 300 tokens (neither a multiple of 64)
+        const uint32_t nr = 200, nc = 2048, nt = 300;
+        uint64_t rb = qrow_bytes(t, nc);
+        id<MTLBuffer> w = m.buffer(rb * nr), x = m.buffer(4ull * nc * nt), y = m.buffer(4ull * nr * nt);
+        uint8_t* wp = (uint8_t*)w.contents;
+        for (uint32_t r = 0; r < nr; ++r) fill_random_row(t, wp + rb * r, rb, rng);
+        float* xp = (float*)x.contents;
+        for (uint32_t i = 0; i < nc * nt; ++i) xp[i] = (int)(rng() % 2001 - 1000) * 1e-3f;
+        // CPU reference on a sample of 600 (token, row) pairs
+        std::vector<std::pair<uint32_t, uint32_t>> smp;
+        for (int i = 0; i < 600; ++i) smp.push_back({(uint32_t)(rng() % nt), (uint32_t)(rng() % nr)});
+        std::vector<float> ref, got;
+        for (auto& pr : smp) ref.push_back(dot_row_ref(t, wp + rb * pr.second, xp + (size_t)pr.first * nc, nc));
+        // speed: 2048 rows x 2048 inputs x 1024 tokens (an attention-sized projection over one prompt chunk)
+        const uint32_t br = 2048, bt = 1024;
+        id<MTLBuffer> wb = m.buffer(rb * br), xb = m.buffer(4ull * nc * bt), yb = m.buffer(4ull * br * bt);
+        uint8_t* bp = (uint8_t*)wb.contents;
+        for (uint32_t r = 0; r < 64; ++r) fill_random_row(t, bp + rb * r, rb, rng);
+        for (uint32_t r = 64; r < br; ++r) std::memcpy(bp + rb * r, bp + rb * (r % 64), rb);
+        std::memcpy(xb.contents, xp, 4ull * nc * nt);
+        for (const K& k : ks) {
+            std::string kn = std::string(k.pre) + gemv_kernel_name(t).substr(5);
+            std::memset(y.contents, 0, 4ull * nr * nt);
+            if (run_gemm_k(m, kn, k.TR, k.TC, k.mem, t, w, x, y, nr, nc, nt, 1) < 0) {
+                std::printf("skip %-9s %-8s not available%s%s\n", k.pre, qname(t), m.opt_err.empty() ? "" : ": ",
+                            m.opt_err.empty() ? "" : "see the metal: line above");
+                continue;
+            }
+            got.clear();
+            for (auto& pr : smp) got.push_back(((float*)y.contents)[(size_t)pr.first * nr + pr.second]);
+            double e = max_rel_err(got.data(), ref.data(), ref.size());
+            const double tol = k.pre[4] == 'm' ? 1e-2 : 1e-4;  // the tensor-op tile works in half precision
+            bool ok = e < tol;
+            fails += !ok;
+            run_gemm_k(m, kn, k.TR, k.TC, k.mem, t, wb, xb, yb, br, nc, bt, 1);  // warm
+            double sec = run_gemm_k(m, kn, k.TR, k.TC, k.mem, t, wb, xb, yb, br, nc, bt, 5);
+            double tf = 2.0 * br * nc * bt / sec / 1e12;
+            std::printf("%s %-9s %-8s rel err %.2e   %7.3f ms  %5.2f TFLOP/s (2048x2048 x 1024 tokens)\n", ok ? "ok  " : "FAIL",
+                        k.pre, qname(t), e, sec * 1e3, tf);
+            char b[256];
+            std::snprintf(b, sizeof b, "%s{\"kernel\": \"%s\", \"ok\": %s, \"rel_err\": %.3e, \"ms\": %.4f, \"TFLOPs\": %.3f}",
+                          first ? "" : ", ", kn.c_str(), ok ? "true" : "false", e, sec * 1e3, tf);
+            *js += b;
+            first = false;
+        }
+    }
+    *js += "]";
+    return fails;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2 || std::strcmp(argv[1], "test") != 0) {
@@ -667,6 +761,7 @@ int main(int argc, char** argv) {
             fails += er < 1e-5 ? 0 : 1;
         }
 
+        fails += test_prompt_gemm(m, rng, &js);
         fails += bench_iq4xs_variants(m, rng, &js);
         fails += bench_decode_variants(m, rng, &js);
 

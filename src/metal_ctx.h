@@ -12,6 +12,12 @@ struct MetalCtx {
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
     std::map<std::string, id<MTLComputePipelineState>> pipes;
+    // optional second library: kernels.metal plus kernels_mpp.metal (Metal 4 tensor operations),
+    // compiled on the first request for a "gemmm_" kernel; nil (and opt_err set) if it fails
+    id<MTLLibrary> lib_opt = nil;
+    bool opt_tried = false;
+    std::string opt_err;
+    bool load_optional();
 
     bool init(std::string* err);
     id<MTLComputePipelineState> pipe(const std::string& name);  // nil if missing

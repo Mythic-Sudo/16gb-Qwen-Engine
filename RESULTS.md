@@ -462,6 +462,17 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - 86 (kept): `--live FILE` writes generated text token by token; run scripts point every step at
   `results/<round>/live.txt` (link `results/live.txt`).
 
+## Round 15 (prompt GEMMs on Metal 4 tensor operations; not measured on the Mac)
+
+- 87 (kept, off by default): `--tensor-gemm`. Prompt GEMMs with a group of at least 16 tokens
+  (`--tensor-gemm-min`) run `gemmm_<type>`: 64 weight rows x 64 tokens per threadgroup, weights and
+  activations dequantized to half in threadgroup memory, one matmul2d per 64 inputs into a float
+  cooperative tensor. Lives in kernels_mpp.metal, compiled as a second library (Metal 4.0) on first
+  use; a failed compile prints `metal: optional tensor-op kernels unavailable: <error>` and the old
+  tiles run. The Claude Code session's round 10 experiment with this API measured about 340 t/s
+  for 3.2k-token prompts (vs 120 t/s); this kernel is unmeasured. The shim cannot run it, so the
+  GPU test now compares gemmt_, gemmtw_ and gemmm_ against the CPU reference and times them.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

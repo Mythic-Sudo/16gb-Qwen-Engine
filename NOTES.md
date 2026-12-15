@@ -61,6 +61,10 @@ library. Python is used for tooling and tests only.
   update into the next norm: general GPU tuning practice. Own code.
 - Keep the GPU queue fed across a host decision with events instead of ending the command buffer
   (GPU waits on a host-signalled event): general Metal practice (MTLSharedEvent). Own code.
+- Prompt GEMMs on the GPU's matrix units through Metal 4 tensor operations (matmul2d from
+  MetalPerformancePrimitives, part of the Metal framework): Apple's Metal Performance Primitives
+  Programming Guide for the API, and the Claude Code session's own round 10 experiment on this Mac
+  (multiply_accumulate mode, half inputs) for the usage. The kernel in kernels_mpp.metal is my own.
 - Run a long prompt layer by layer across chunks so each layer's offloaded experts load once: the
   layer-major prefill idea already credited above (MoE offloading practice), extended past one chunk.
 - One-row GEMV for small matrices and wider loads for Q6_K: general GPU tuning practice (memory

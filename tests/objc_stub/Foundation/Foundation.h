@@ -20,6 +20,8 @@ __attribute__((objc_root_class))
 + (instancetype)stringWithUTF8String:(const char*)s;
 @property(readonly) const char* UTF8String;
 @end
+@interface NSException : NSObject
+@end
 @interface NSError : NSObject
 @property(readonly) NSString* localizedDescription;
 @end

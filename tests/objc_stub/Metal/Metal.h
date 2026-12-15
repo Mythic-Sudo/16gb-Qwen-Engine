@@ -13,6 +13,11 @@ enum { MTLDispatchTypeSerial = 0, MTLDispatchTypeConcurrent = 1 };
 typedef NSUInteger MTLCommandBufferStatus;
 enum { MTLCommandBufferStatusCompleted = 4, MTLCommandBufferStatusError = 5 };
 typedef struct { NSUInteger location, length; } NSRange;
+typedef NSUInteger MTLLanguageVersion;
+@interface MTLCompileOptions : NSObject
+@property MTLLanguageVersion languageVersion;
++ (instancetype)new;
+@end
 @protocol MTLFunction <NSObject>
 @end
 @protocol MTLLibrary <NSObject>

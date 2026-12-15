@@ -14,6 +14,8 @@ struct GpuOptions {
     int gemv_sg = 4;          // simdgroups per GEMV threadgroup
     int prefill_chunk = 1024; // prompt tokens per layer-major prefill chunk (0: token by token)
     bool tile_gemm = true;    // tiled simdgroup-matrix GEMM for prompt chunks where the format has one
+    bool tensor_gemm = false; // prompt GEMMs on Metal 4 tensor operations (kernels_mpp.metal) where they compile
+    int tensor_gemm_min = 16; // ... for groups that average at least this many tokens
     int tile_shape = 2;       // 0: 32x32 tiles; 1: 64 rows x 32 tokens; 2: 64x32 for small groups (experts), 64x64 when a group averages 48+ tokens
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
     bool dev_gr = true;       // gated-residual (hyper-connection) math on the device (false: on the CPU between device steps)

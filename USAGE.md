@@ -39,6 +39,16 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 15 run (one command, short by default, supersedes rounds 2 to 14)
+
+    git pull && ./run_round15.sh /path/to/model-00001-of-00002.gguf
+    tail -F results/live.txt      # generated text, word by word, in another terminal
+
+Adds `--tensor-gemm` (prompt GEMMs on Metal 4 tensor operations, off by default) and
+`--tensor-gemm-min N` (smallest average tokens per group that uses it, default 16) to qe run, qe ppl
+and qe-server. Compares it with the default in the GPU test, perplexity, a 2.5k and a 15k prompt.
+Paste back `results/round15_*/summary.txt`.
+
 ## Round 14 run (one command, short by default, supersedes rounds 2 to 13)
 
     git pull && ./run_round14.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf

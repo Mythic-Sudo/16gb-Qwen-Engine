@@ -1,10 +1,14 @@
 # HANDOFF
 
-State after round 14 (2026-12-15, iterations 0 to 86). Code lives in the private GitHub repo
+State after round 15 (2026-12-15, iterations 0 to 87). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
 ### What changed since round 11, and what is untested
+
+- Round 15: `--tensor-gemm` (off by default), Metal 4 tensor-op prompt GEMM in kernels_mpp.metal,
+  compiled apart on first use (`QE_NO_TENSOR_OPS=1` skips it). Entirely untested: compile, results,
+  speed. Make it the default once the GPU test passes and the 15k prompt is faster.
 
 - Round 14: `--super-chunk` spans (on by default) and `--live`. Untested on Metal: buffer views
   (`setBuffer` offset = view base + argument offset), real expert-read savings at 15k.
