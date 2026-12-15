@@ -637,6 +637,18 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 117 (round 37, unmeasured on Metal)
+
+- Reading of round 34's 64k decode (51.4 ms per token): device busy 37.7, waiting beyond busy 4.6,
+  host work 1.9, expert reads 7.2. Each MoE layer ends a command buffer and the host waits with
+  waitUntilCompleted, then routes and encodes the whole next layer before the GPU starts it.
+- 117: --sync-mode 1: decode syncs spin on a device event (MetalDevice::signal_mark / spin_until;
+  GPU times collected once each buffer completes), and every layer is handed over right after it is
+  encoded. --sync-mode 2: also queues the shared expert before the sync, so it runs while the host
+  waits for the router and routes (GpuModel::sync_to waits for the mark after router_topk only).
+  Same kernels, same order of arithmetic; shim ids identical in modes 0, 1, 2. Off by default
+  until measured.
+
 ## Iteration 116 (round 36, unmeasured on Metal)
 
 - Round 34 on the Mac: kernel 10 passed the 16k gate (nll -0.00003, 0 of 513 choices changed;

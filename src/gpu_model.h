@@ -33,6 +33,9 @@ struct GpuOptions {
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
     int dec_splits = 256;     // long-context decode attention (attn_dec): about this many key chunks per kv head, 0 = off
     bool few_gemm = true;     // gemmn_* for groups of 2+ tokens below the tile sizes (verify passes); false: gemm_grp
+    // round 37 decode sync: 0 = completion waits; 1 = spin on a device event at each sync and hand each
+    // layer's work over as soon as it is encoded; 2 = 1 and the shared expert runs while the host routes
+    int sync_mode = 0;
     int attm = 1;             // round 35: prompt attention kernel, 1 = attm_256 (32 keys per step), 2 = attm2_256 (64)
     int eg_readers = 32;      // round 34: prompt n-gram rows read ahead on this many threads (0 = off)
     int eg_parallel = 1;      // round 33: prompt n-gram gate and conv on all host threads (0 = token by token)
@@ -146,6 +149,7 @@ private:
                   uint64_t name_rows = 0);  // name_rows: rows that pick the kernel (0: nrows * nmat)
     void norm_rows(const DBuf& x, uint64_t xoff, const W& w, const DBuf& y, uint64_t yoff, int n, int nrows, int stride, bool plus_one);
     void add(const DBuf& x, const DBuf& y, int n, float s = 1.0f);
+    void sync_to(uint64_t mk);
     void flush();
     void attn_layer(int il, int pos);
     void delta_layer(int il);

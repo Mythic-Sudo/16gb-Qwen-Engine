@@ -161,6 +161,46 @@ public:
         marked_ = true;
     }
 
+    uint64_t signal_mark() override {
+        if (per_kernel || ev2_ == nil) return 0;
+        open_cb();
+        end_encoder();
+        [cb_ encodeSignalEvent:ev2_ value:++sv_];
+        return sv_;
+    }
+    void spin_until(uint64_t v) override {
+        if (per_kernel || ev2_ == nil || v == 0) { flush(); return; }
+        commit();
+        const double t0 = now_sec();
+        uint64_t spins = 0;
+        while (ev2_.signaledValue < v) {
+            if ((++spins & 1023) == 0) {
+                for (id<MTLCommandBuffer> b : sent_)
+                    if (b.status == MTLCommandBufferStatusError)
+                        QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
+                QE_CHECK(now_sec() - t0 < 60.0, "GPU did not reach mark %llu in 60 s", (unsigned long long)v);
+            }
+        }
+        wait_s += now_sec() - t0;
+        harvest();
+    }
+    // GPU time of the handed-over buffers that have completed; the others stay for later
+    void harvest() {
+        @autoreleasepool {
+            std::vector<id<MTLCommandBuffer>> keep;
+            for (id<MTLCommandBuffer> b : sent_) {
+                const MTLCommandBufferStatus st = b.status;
+                if (st == MTLCommandBufferStatusError)
+                    QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
+                if (st == MTLCommandBufferStatusCompleted) {
+                    const double g = b.GPUEndTime - b.GPUStartTime;
+                    if (g > 0) gpu_s += g;
+                } else keep.push_back(b);
+            }
+            sent_.swap(keep);
+        }
+    }
+
     // wait for the committed buffers only; with spin_wait the host spins on the event the last commit
     // signals and leaves the buffers' timing to flush()
     void wait_sent() override {
@@ -194,6 +234,15 @@ public:
 
     void flush() override {
         if (!cb_ && sent_.empty()) return;
+        if (spin_flush && !per_kernel && ev2_ != nil && !spin_wait) {
+            // round 37: an end-of-work event and a spin instead of waitUntilCompleted (wake-up latency)
+            if (cb_) {
+                const uint64_t v = signal_mark();
+                spin_until(v);
+                return;
+            }
+            // nothing queued: wait for what is still running
+        }
         @autoreleasepool {
             const double t0 = now_sec();
             if (cb_) {

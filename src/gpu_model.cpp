@@ -770,6 +770,13 @@ void GpuModel::pipe_begin() {
     pipe_on_ = gopt_.pipe_moe > 0 && !event_moe() && !dev_->per_kernel;
     dev_->hold = pipe_on_;
     dev_->spin_wait = pipe_on_ && gopt_.pipe_moe == 2;
+    dev_->spin_flush = !pipe_on_ && !event_moe() && !dev_->per_kernel && gopt_.sync_mode >= 1;
+    static bool said_sync = false;
+    if (dev_->spin_flush && !said_sync) {
+        said_sync = true;
+        std::fprintf(stderr, "gpu: decode sync mode %d (event spins, each layer handed over when encoded%s)\n", gopt_.sync_mode,
+                     gopt_.sync_mode >= 2 ? ", shared expert beside the host's routing" : "");
+    }
     static bool said = false;
     if (pipe_on_ && !said) {
         said = true;
@@ -781,6 +788,7 @@ void GpuModel::pipe_end() {
     pipe_on_ = false;
     dev_->hold = false;
     dev_->spin_wait = false;
+    dev_->spin_flush = false;
 }
 
 void GpuModel::pipe_drain() {
@@ -789,6 +797,19 @@ void GpuModel::pipe_drain() {
     const int il = pipe_il_, nl = pipe_nl_;
     pipe_il_ = pipe_nl_ = -1;
     pipe_fill(il, nl);
+}
+
+// round 37: as flush(), but waits only until the device passes mark mk (signal_mark); work queued
+// after the mark may still run. Slots held by earlier layers are released: their work precedes the mark.
+void GpuModel::sync_to(uint64_t mk) {
+    gr_flush_post();
+    moe_service_all();
+    pipe_drain();
+    dev_->spin_until(mk);
+    ++syncs;
+    if (ecache_)
+        for (auto& h : held_) ecache_->release(h.first, h.second);
+    held_.clear();
 }
 
 void GpuModel::flush() {
@@ -1283,6 +1304,19 @@ void GpuModel::ffn_layer(int il) {
     if (L.moe()) {
         const int E = c.n_expert, topk = c.n_expert_used;
         const uint32_t mode = c.router == "sigmoid_norm" ? 2u : c.router == "softmax" ? 1u : 0u;
+        const uint64_t yo = (uint64_t)topk * d * 4;
+        bool sh_done = false;
+        auto shared_expert = [&]() {
+            const uint32_t sff = (uint32_t)w.sh_gate.rows;
+            const uint64_t go = (uint64_t)topk * 2 * max_ff_ * 4, uo = (uint64_t)topk * max_ff_ * 4;
+            gemv(w.sh_gate, b_, 0, hg_, go);
+            ov(); gemv(w.sh_up, b_, 0, hu_, uo);
+            swiglu(hg_, go, hu_, uo, sff, sff, 1, uo);
+            gemv(w.sh_down, hs_, uo, ys_, yo);
+            if (w.sh_gate_inp) ov();  // reads b_, writes sgl_ only
+            if (w.sh_gate_inp)
+                gemv_raw(T_F32, arena_, offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8, 1, 1, (uint32_t)d, (uint64_t)d * 4, 0, 0, b_, 0, sgl_, 0);
+        };
         gemv(w.router, b_, 0, pred_logits_, 0);
         // next MoE layer's router on this input: a guess at its experts (prefetch, recall stats);
         // it writes the second half of pred_logits_, so it may run beside this layer's router
@@ -1310,7 +1344,15 @@ void GpuModel::ffn_layer(int il) {
             pend.sig = ++ev_val_; pend.wa = ++ev_val_; pend.wb = ++ev_val_;
             dev_->gpu_signal(pend.sig);
         } else if (!pipe) {
-            flush();
+            if (dev_->spin_flush && gopt_.sync_mode >= 2 && w.sh_gate) {
+                // round 37: the shared expert needs no routing, so it runs while the host waits for the
+                // router and routes; the host waits only for the mark after router_topk
+                const uint64_t mk = dev_->signal_mark();
+                shared_expert();
+                sh_done = true;
+                sync_to(mk);
+            } else
+                flush();
             idv = moe_route_host(il, nl);
         }
         // slot offsets of the chosen experts: gate (or gate_up), up, down
@@ -1363,18 +1405,7 @@ void GpuModel::ffn_layer(int il) {
         const GTensor* tin = L.get(w.fused_gu ? "exp_gate_up" : "exp_gate");
         const uint32_t ff = (uint32_t)(w.fused_gu ? tin->ne[1] / 2 : tin->ne[1]);
         // the shared expert first: it needs nothing from the cache (scratch row topk of hg_/hu_/hs_)
-        const uint64_t yo = (uint64_t)topk * d * 4;
-        if (w.sh_gate) {
-            const uint32_t sff = (uint32_t)w.sh_gate.rows;
-            const uint64_t go = (uint64_t)topk * 2 * max_ff_ * 4, uo = (uint64_t)topk * max_ff_ * 4;
-            gemv(w.sh_gate, b_, 0, hg_, go);
-            ov(); gemv(w.sh_up, b_, 0, hu_, uo);
-            swiglu(hg_, go, hu_, uo, sff, sff, 1, uo);
-            gemv(w.sh_down, hs_, uo, ys_, yo);
-            if (w.sh_gate_inp) ov();  // reads b_, writes sgl_ only
-            if (w.sh_gate_inp)
-                gemv_raw(T_F32, arena_, offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8, 1, 1, (uint32_t)d, (uint64_t)d * 4, 0, 0, b_, 0, sgl_, 0);
-        }
+        if (w.sh_gate && !sh_done) shared_expert();
         // routed experts in launch rows [a, b); the kernel choice follows all topk rows, as before
         auto experts = [&](int a, int bq, const DBuf& tab) {
             const int n = bq - a;
@@ -1556,6 +1587,7 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
             gr_pre_dev(w.gr_ffn, b_, true);
             ffn_layer(il);
             gr_post_dev(t_);
+            if (dev_->spin_flush) dev_->commit();  // round 37: the GPU starts on this layer while the host encodes the next
             if (!c.eg_before && engram_at(il)) host_engram(il);
         }
         if (want_logits) {
@@ -1611,6 +1643,7 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
         } else {
             add(x_, t_, d);
             if (ple) { flush(); ple_apply(il, x_.as<float>(), 1); }
+            else if (dev_->spin_flush) dev_->commit();
         }
     }
     if (gr) {

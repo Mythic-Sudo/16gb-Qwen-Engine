@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 37 run (supersedes rounds 2 to 36)
+
+    git pull && ./run_round37.sh /path/to/model-00001-of-00002.gguf
+
+Decode sync modes (`--sync-mode 0|1|2`: event spins, per-layer hand-over, shared expert beside the
+routing) at 64k and short context, plus everything from rounds 35 and 36. About 22 to 26 minutes,
+an estimate.
+
 ## Round 36 run (supersedes rounds 2 to 35)
 
     git pull && ./run_round36.sh /path/to/model-00001-of-00002.gguf

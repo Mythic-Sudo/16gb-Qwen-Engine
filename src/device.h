@@ -53,6 +53,11 @@ public:
     virtual void commit() {}                                // hand queued work to the device without waiting
     virtual void wait_sent() {}                             // wait for the work handed over by commit(); queued launches stay queued
     virtual void mark() {}                                  // spin_wait: wait_sent() returns once the device passes this point
+    // round 37 decode sync: signal_mark() queues a point the host can wait for; spin_until(v) hands the
+    // queued work over and spins until the device passes point v (work queued after v may still run).
+    // Defaults: no marks, wait for everything.
+    virtual uint64_t signal_mark() { return 0; }
+    virtual void spin_until(uint64_t v) { (void)v; flush(); }
     // events: the device can stop at a point in the queue until the host lets it go on, so one step
     // can be handed over before the host knows everything it needs (values only ever grow)
     virtual bool has_events() const { return false; }
@@ -85,6 +90,8 @@ public:
     // commit() ends the handed-over work with a device event and wait_sent() spins on it (lower
     // latency than a completion wait); Metal only
     bool spin_wait = false;
+    // flush() spins on a device event instead of a completion wait (round 37, decode only)
+    bool spin_flush = false;
     std::map<std::string, std::pair<double, uint64_t>> kernel_s;
 };
 
