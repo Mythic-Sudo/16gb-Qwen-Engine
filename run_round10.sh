@@ -14,13 +14,14 @@
 #
 # Takes about 1 hour (estimate). Optional environment:
 #   SKIP_CHECK=1      skip make check (about 5 minutes)
+#   FULL=1            also time decode at 15000 tokens of context, new and old attention
 #   SKIP_15K=1        skip the 15k-token prompt (up to 40 minutes if it is still slow)
 #   RUN_SEARCH=1      run the short variant search of the CPU engine (about 30 minutes)
 #   BUDGET_GB=10      peak RSS target used for the automatic expert cache size
 # Output: results/round10_<host>_<time>.tar.gz (send that file back) and a summary at the end.
 set -u
 cd "$(dirname "$0")"
-if [ $# -lt 1 ]; then sed -n 2,22p "$0"; exit 1; fi
+if [ $# -lt 1 ]; then sed -n 2,23p "$0"; exit 1; fi
 TS=$(date +%Y%m%d_%H%M%S)
 HOST=$(hostname -s 2>/dev/null || echo mac)
 OUT="results/round10_${HOST}_${TS}"
@@ -124,11 +125,13 @@ step "device time by kernel during decode (one command buffer per kernel, so onl
 limit 1200 "$M/decode_profile.txt" ./build/qe run "$MODEL" -p "$P0" -n 16 --spec 0 $G --profile-kernels --json "$M/decode_profile.json"
 grep -A40 "decode time per token" "$M/decode_profile.txt.err" | tee -a "$LOG"
 
-step "decode speed at depth 2000 and 15000 (random past), new and old attention"
+step "decode speed at depth 2000 (random past); depth 15000, new and old attention, with FULL=1"
 dec decode_2000 1200 --fake-past 2000
-dec decode_15000 1800 --fake-past 15000
-dec decode_15000_oldattn 1800 --fake-past 15000 --no-flash-attn
-same decode_15000 decode_15000_oldattn "decode at 15000, new attention vs old"
+if [ "${FULL:-0}" = 1 ]; then
+  dec decode_15000 1800 --fake-past 15000
+  dec decode_15000_oldattn 1800 --fake-past 15000 --no-flash-attn
+  same decode_15000 decode_15000_oldattn "decode at 15000, new attention vs old"
+fi
 
 step "a real ${PF_TOKENS}-token prompt: new path, old attention, token by token (ids must match), then the prefill split"
 cat src/cpu_model.cpp HANDOFF.md NOTES.md 2>/dev/null | head -c 200000 >"$OUT/long_prompt.txt"

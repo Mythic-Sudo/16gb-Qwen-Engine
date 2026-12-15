@@ -43,7 +43,7 @@ table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 mi
 
     ./run_round10.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
 
-About 1 hour (estimate). Send back `results/round10_<host>_<time>.tar.gz`. Optional:
+About 1 hour (estimate); about 30 to 40 minutes with `SKIP_CHECK=1 SKIP_15K=1` (estimate). Send back `results/round10_<host>_<time>.tar.gz`. Optional: `FULL=1` (decode at 15000 tokens of context),
 `SKIP_CHECK=1`, `SKIP_15K=1` (skip the 15k-token prompt), `RUN_SEARCH=1` (short variant search).
 New flags for `qe run` and `qe-server`:
 - `--no-fast-q6k`: the old Q6_K GEMV.
