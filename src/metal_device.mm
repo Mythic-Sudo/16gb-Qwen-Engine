@@ -17,6 +17,7 @@ public:
     bool init(std::string* err) {
         if (!m_.init(err)) return false;
         page_ = (size_t)getpagesize();
+        ev_ = [m_.dev newSharedEvent];
         return true;
     }
     ~MetalDevice() override {
@@ -67,12 +68,7 @@ public:
     void launch(const Launch& l) override {
         id<MTLComputePipelineState> p = m_.pipe(l.fn);
         QE_CHECK(p != nil, "no Metal kernel %s", l.fn.c_str());
-        if (!cb_) {
-            @autoreleasepool {
-                cb_ = [m_.queue commandBufferWithUnretainedReferences];
-                enc_ = [cb_ computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-            }
-        }
+        open_encoder();
         [enc_ setComputePipelineState:p];
         for (size_t i = 0; i < l.args.size(); ++i) {
             const KArg& a = l.args[i];
@@ -107,10 +103,39 @@ public:
         }
     }
 
+    // events: signal and wait sit between compute encoders of a command buffer; the host spins on
+    // the event's value (lower latency than a completion wait) and sets it to release the GPU
+    bool has_events() const override { return ev_ != nil && !per_kernel; }
+    void gpu_signal(uint64_t v) override {
+        open_cb();
+        end_encoder();
+        [cb_ encodeSignalEvent:ev_ value:v];
+    }
+    void gpu_wait(uint64_t v) override {
+        open_cb();
+        end_encoder();
+        [cb_ encodeWaitForEvent:ev_ value:v];
+    }
+    void host_signal(uint64_t v) override { ev_.signaledValue = v; }
+    void host_wait(uint64_t v) override {
+        commit();
+        const double t0 = now_sec();
+        uint64_t spins = 0;
+        while (ev_.signaledValue < v) {
+            if ((++spins & 1023) == 0) {
+                for (id<MTLCommandBuffer> b : sent_)
+                    if (b.status == MTLCommandBufferStatusError)
+                        QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
+                QE_CHECK(now_sec() - t0 < 60.0, "GPU did not reach event %llu in 60 s", (unsigned long long)v);
+            }
+        }
+        wait_s += now_sec() - t0;
+    }
+
     void commit() override {
         if (!cb_ || per_kernel) return;
         @autoreleasepool {
-            [enc_ endEncoding];
+            end_encoder();
             [cb_ commit];
             sent_.push_back(cb_);
         }
@@ -124,7 +149,7 @@ public:
         @autoreleasepool {
             const double t0 = now_sec();
             if (cb_) {
-                [enc_ endEncoding];
+                end_encoder();
                 [cb_ commit];
                 sent_.push_back(cb_);
             }
@@ -144,7 +169,19 @@ public:
     }
 
 private:
+    void open_cb() {
+        if (!cb_) @autoreleasepool { cb_ = [m_.queue commandBufferWithUnretainedReferences]; }
+    }
+    void open_encoder() {
+        open_cb();
+        if (!enc_) @autoreleasepool { enc_ = [cb_ computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial]; }
+    }
+    void end_encoder() {
+        if (enc_) [enc_ endEncoding];
+        enc_ = nil;
+    }
     MetalCtx m_;
+    id<MTLSharedEvent> ev_ = nil;
     size_t page_ = 16384;
     std::vector<id<MTLBuffer>> held_;
     std::vector<std::pair<void*, size_t>> maps_;

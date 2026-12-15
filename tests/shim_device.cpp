@@ -6,6 +6,8 @@
 #define QE_SHIM_THREADS 1
 #include "qe_msl_shim.cpp"
 #include <cstdlib>
+#include <algorithm>
+#include <deque>
 #include <functional>
 #include <map>
 
@@ -332,11 +334,11 @@ public:
         return b;
     }
     DBuf wrap(const void* p, size_t bytes) override { DBuf b; b.host = (void*)p; b.bytes = bytes; return b; }
-    void launch(const Launch& l) override {
+    void run(const Launch& l) {
         auto it = table().find(l.fn);
         QE_CHECK(it != table().end(), "shim device: no adapter for kernel %s", l.fn.c_str());
         const double t0 = per_kernel ? now_sec() : 0;
-        it->second(l);  // runs immediately: in-order execution is all a queue guarantees
+        it->second(l);  // runs as soon as nothing queued before it waits: in-order execution is all a queue guarantees
         ++launches;
         ++launches_total;
         if (per_kernel) {
@@ -345,12 +347,47 @@ public:
             e.second += 1;
         }
     }
-    void flush() override {}
+    void launch(const Launch& l) override {
+        if (q_.empty()) run(l);
+        else q_.push_back({0, 0, l});
+    }
+    // events: launches queue up behind a wait the host has not signalled yet
+    bool has_events() const override { return true; }
+    void gpu_signal(uint64_t v) override {
+        if (q_.empty()) dev_v_ = std::max(dev_v_, v);
+        else q_.push_back({1, v, Launch()});
+    }
+    void gpu_wait(uint64_t v) override {
+        if (q_.empty() && host_v_ >= v) return;
+        q_.push_back({2, v, Launch()});
+    }
+    void host_signal(uint64_t v) override { host_v_ = std::max(host_v_, v); drain(); }
+    void host_wait(uint64_t v) override {
+        drain();
+        QE_CHECK(dev_v_ >= v, "shim device: host waits for %llu, device stopped at %llu", (unsigned long long)v,
+                 (unsigned long long)dev_v_);
+    }
+    void flush() override {
+        drain();
+        QE_CHECK(q_.empty(), "shim device: flush while the device waits for the host");
+    }
     bool has_kernel(const std::string& k) const override { return table().count(k) != 0; }
     ~ShimDevice() override { for (void* p : owned_) std::free(p); }
     uint64_t launches = 0;
 
 private:
+    struct Item { int kind; uint64_t v; Launch l; };  // kind 0 launch, 1 signal, 2 wait
+    void drain() {
+        while (!q_.empty()) {
+            Item& it = q_.front();
+            if (it.kind == 2 && host_v_ < it.v) return;
+            if (it.kind == 1) dev_v_ = std::max(dev_v_, it.v);
+            if (it.kind == 0) { Launch l = std::move(it.l); q_.pop_front(); run(l); continue; }
+            q_.pop_front();
+        }
+    }
+    std::deque<Item> q_;
+    uint64_t host_v_ = 0, dev_v_ = 0;
     std::vector<void*> owned_;
 };
 

@@ -1,10 +1,14 @@
 # HANDOFF
 
-State after round 12 (2026-12-15, iterations 0 to 81). Code lives in the private GitHub repo
+State after round 13 (2026-12-15, iterations 0 to 83). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
 ### What changed since round 11, and what is untested
+
+- Round 13: `--event-moe` (off by default). Untested on Metal: shared-event waits inside a command
+  buffer, the host spin wait (60 s timeout aborts with a message), and whether the GPU time per
+  command buffer now includes the time spent waiting on the host (it likely does).
 
 - Prompt attention on the matrix units (`--mma-attn`), register-state delta-net scan (`--no-dn-reg`),
   64-wide prompt GEMM tiles (`--tile-shape`), faster decode Q8_0 GEMV (`--no-fast-q8`), fused

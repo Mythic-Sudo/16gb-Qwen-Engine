@@ -38,7 +38,7 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 2|1|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 2|1|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
 }
@@ -451,6 +451,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.flash_attn = !has_flag(argc, argv, "--no-flash-attn");
         go.flash_chunk = std::atoi(arg_after(argc, argv, "--flash-chunk", "2048").c_str());
         go.fuse_gr = !has_flag(argc, argv, "--no-fuse-gr");
+        if (has_flag(argc, argv, "--event-moe")) go.event_moe = true;
         go.fast_q8 = !has_flag(argc, argv, "--no-fast-q8");
         go.tile_shape = std::atoi(arg_after(argc, argv, "--tile-shape", "2").c_str());
         go.dn_reg = !has_flag(argc, argv, "--no-dn-reg");

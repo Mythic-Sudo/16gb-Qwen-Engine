@@ -281,7 +281,7 @@ kernel void gemv(device const uchar* w [[buffer(0)]], device const float* x [[bu
                  uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
     const uint z = tg.z;
     const uint row0 = (tg.x * sgs + sg_id) * NR;
-    if (row0 >= a.nrows) return;
+    if (row0 >= a.nrows || offs[z] == ~0ul) return;  // ~0: matrix skipped (decode MoE pass)
     device const uchar* wz = w + offs[z];
     device const float* xz = x + z * a.x_stride;
     const uint nsub = a.ncols / 32;
@@ -448,7 +448,7 @@ kernel void gemv_iq4xs_fast(device const uchar* w [[buffer(0)]], device const fl
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint z = tg.z;
     const uint row0 = (tg.x * sgs + sg_id) * NR;
-    if (row0 >= a.nrows) return;
+    if (row0 >= a.nrows || offs[z] == ~0ul) return;  // ~0: matrix skipped (decode MoE pass)
     float acc[NR];
     for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
     iq4xs_lane<NR>(w + offs[z], x + z * a.x_stride, row0, a.nrows, a.row_bytes, a.ncols, lane, kv, acc);
@@ -512,7 +512,7 @@ kernel void gemv_q6k_fast(device const uchar* w [[buffer(0)]], device const floa
                           uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
     const uint z = tg.z;
     const uint row0 = (tg.x * sgs + sg_id) * NR;
-    if (row0 >= a.nrows) return;
+    if (row0 >= a.nrows || offs[z] == ~0ul) return;  // ~0: matrix skipped (decode MoE pass)
     float acc[NR];
     for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
     q6k_lane<NR>(w + offs[z], x + z * a.x_stride, row0, a.nrows, a.row_bytes, a.ncols, lane, acc);
@@ -544,7 +544,7 @@ kernel void gemv_q8_0_fast(device const uchar* w [[buffer(0)]], device const flo
                            uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]],
                            threadgroup float* part [[threadgroup(0)]]) {
     const uint z = tg.z, row0 = tg.x * NR;
-    if (row0 >= a.nrows) return;  // uniform over the threadgroup
+    if (row0 >= a.nrows || offs[z] == ~0ul) return;  // uniform over the threadgroup; ~0: skipped
     device const uchar* wz = w + offs[z];
     device const float* xz = x + z * a.x_stride;
     const uint nblk = a.ncols / 32, bs = lane / 8, l4 = (lane % 8) * 4;

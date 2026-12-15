@@ -26,6 +26,8 @@ struct GpuOptions {
     bool dn_reg = true;       // prompt-chunk delta-net scan with the state in registers (false: threadgroup-memory dn_scan)
     int mma_attn = 8;         // prompt-chunk attention on the matrix units, query tokens per threadgroup (4 or 8; 0: off)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
+    bool event_moe = false;   // decode: one hand-over per token; the GPU stops at each MoE router on an event
+                              // while the host picks the experts (false: a full round trip per MoE layer)
 };
 
 class GpuModel : public CpuModel {
@@ -39,6 +41,8 @@ public:
     bool fake_past(int n, int32_t tok) override;
     double extra_workspace_bytes() const override;
     uint64_t syncs = 0;  // device round trips (flushes) so far
+    uint64_t ev_services = 0;  // event_moe: MoE layers served by the host without a round trip
+    double ev_wait_s = 0;      // event_moe: host time spent waiting for the GPU to reach a router
     double io_s = 0;     // host time blocked in the expert cache waiting for expert loads
 
 protected:
@@ -85,6 +89,15 @@ private:
     void gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt = 0);
     void gr_post_dev(const DBuf& out, int nt = 0);
     void gr_flush_post();                 // launch a deferred gr_post (fuse_gr) on its own
+    // event_moe: a MoE layer whose router the host still has to read (device event values)
+    struct MoePend { int il, nl; uint64_t sig, wa, wb; };
+    std::vector<MoePend> moe_pend_;
+    uint64_t ev_val_ = 0;
+    DBuf eoffs2_;                         // second-pass expert offsets (experts still loading)
+    bool event_moe() const;
+    std::vector<int> moe_route_host(int il, int nl);  // read the router, trace, prefetch the next layer's guess
+    void moe_service(const MoePend& p);
+    void moe_service_all();
     const DBuf* post_pend_ = nullptr;     // deferred gr_post: sublayer output, token count
     int post_nt_ = 0;
     void host_engram_rows(int il, const int32_t* toks, int pos0, int nt);

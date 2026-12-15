@@ -436,6 +436,17 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   per attention threadgroup, then to the old kernel, if a pipeline cannot run 256 threads.
 - 81 (kept): `run_round12.sh` compares each change against its flag-off path.
 
+## Round 13 (decode without per-layer round trips; not measured on the Mac)
+
+- 82 (kept): device events (`Device::gpu_signal/gpu_wait/host_wait/host_signal`; Metal shared
+  event, spin wait on the host). With `--event-moe` a decode token is encoded one layer ahead and
+  handed over as it goes; the only full wait is the token's end. Each MoE layer: router, signal,
+  shared expert, wait, cached experts, wait, experts that were still loading. Expert GEMVs skip a
+  matrix whose offset is ~0, so the two passes need no new grid sizes. Shim toy models (flat and
+  real, with and without the tiny cache, with and without overlap): same logits as the default.
+  Estimate: removes up to 39 of 40 command-buffer round trips per token. Unmeasured.
+- 83 (kept): `run_round13.sh` writes one summary file with every number and any failed step.
+
 ## Failures and fixes so far
 
 - The table splice marker also matched a comment and duplicated the tables. Fixed the marker.

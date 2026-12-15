@@ -41,6 +41,13 @@ public:
     virtual void launch(const Launch& l) = 0;               // queued in order
     virtual void flush() = 0;                               // run everything queued, wait
     virtual void commit() {}                                // hand queued work to the device without waiting
+    // events: the device can stop at a point in the queue until the host lets it go on, so one step
+    // can be handed over before the host knows everything it needs (values only ever grow)
+    virtual bool has_events() const { return false; }
+    virtual void gpu_signal(uint64_t v) { (void)v; }  // queued: the device reports reaching here as v
+    virtual void gpu_wait(uint64_t v) { (void)v; }    // queued: the device waits here until the host signals v
+    virtual void host_wait(uint64_t v) { (void)v; }   // host: hand queued work over, wait for the device's v
+    virtual void host_signal(uint64_t v) { (void)v; } // host: let the device past its waits up to v
     virtual bool has_kernel(const std::string& k) const = 0;
     // most threads one threadgroup of this kernel can have (Metal lowers it for register-heavy kernels)
     virtual uint32_t max_threads(const std::string& k) const { (void)k; return 1024; }

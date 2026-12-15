@@ -39,6 +39,16 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 13 run (one command, short by default, supersedes rounds 2 to 12)
+
+    git pull && ./run_round13.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf
+
+About 10 to 15 minutes (estimate). Paste back `results/round13_<host>_<time>/summary.txt`; it holds
+every number, the flag comparisons, the time splits, a chat sample and any failed step.
+New flag for `qe run` and `qe-server`: `--event-moe` (off by default until measured): decode hands
+the GPU the whole token at once; the GPU pauses at each MoE router on a shared event while the host
+picks the experts and writes their offsets, then runs the cached experts, then the ones still loading.
+
 ## Round 12 run (one command, short by default, supersedes rounds 2 to 11)
 
     git pull && ./run_round12.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf

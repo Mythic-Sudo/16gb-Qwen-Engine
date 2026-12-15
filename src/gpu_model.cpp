@@ -298,6 +298,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     rids_ = dev_->alloc((size_t)c.n_layer * topk * 4); rwts_ = dev_->alloc((size_t)c.n_layer * topk * 4);
     pred_logits_ = dev_->alloc((size_t)2 * E * 4);
     eoffs_ = dev_->alloc((size_t)c.n_layer * 3 * topk * 8);
+    eoffs2_ = dev_->alloc((size_t)c.n_layer * 3 * topk * 8);
     // one row more than the routed experts: the shared expert's own scratch (it runs alongside them)
     hg_ = dev_->alloc((size_t)(topk + 1) * 2 * max_ff * 4); hu_ = dev_->alloc((size_t)(topk + 1) * max_ff * 4);
     hs_ = dev_->alloc((size_t)(topk + 1) * max_ff * 4); max_ff_ = (uint32_t)max_ff;
@@ -579,8 +580,83 @@ void GpuModel::host_engram_rows(int il, const int32_t* toks, int pos0, int nt) {
     }
 }
 
+bool GpuModel::event_moe() const {
+    return gopt_.event_moe && dev_->has_events() && !dev_->per_kernel;
+}
+
+// event_moe: the GPU has stopped after layer p.il's router (and shared expert); pick the experts,
+// write both offset tables, let it run the cached ones, then the rest once they are read
+void GpuModel::moe_service(const MoePend& p) {
+    const ArchConfig& c = cfg_;
+    const LayerW& w = lw_[p.il];
+    const int topk = c.n_expert_used;
+    {
+        const double t0 = now_sec();
+        dev_->host_wait(p.sig);
+        ev_wait_s += now_sec() - t0;
+    }
+    const std::vector<int> idv = moe_route_host(p.il, p.nl);
+    uint64_t* e1 = eoffs_.as<uint64_t>() + (size_t)p.il * 3 * topk;
+    uint64_t* e2 = eoffs2_.as<uint64_t>() + (size_t)p.il * 3 * topk;
+    std::vector<const uint8_t*> slots;
+    std::vector<char> ready((size_t)topk, 1);
+    if (ecache_) {
+        uint64_t hits = 0;
+        const double t0 = now_sec();
+        slots = ecache_->acquire_many(p.il, idv, &hits, gopt_.overlap_io ? &ready : nullptr);
+        io_s += now_sec() - t0;
+        stats.expert_hits += hits;
+        stats.expert_misses += (uint64_t)topk - hits;
+    }
+    bool missing = false;
+    for (int j = 0; j < topk; ++j) {
+        const int e = idv[(size_t)j];
+        uint64_t o[3] = {~0ull, ~0ull, ~0ull};
+        if (ecache_) {
+            held_.push_back({p.il, e});
+            const auto& po = ecache_->part_offsets(p.il);
+            const uint64_t base = (uint64_t)(slots[(size_t)j] - ecache_mem_);
+            if (w.fused_gu) { o[0] = base + po[0]; o[2] = base + po[1]; }
+            else { o[0] = base + po[0]; o[1] = base + po[1]; o[2] = base + po[2]; }
+        } else {
+            if (w.fused_gu) o[0] = w.exp_arena_off[2] + (uint64_t)e * w.exp_stride[2];
+            else {
+                o[0] = w.exp_arena_off[0] + (uint64_t)e * w.exp_stride[0];
+                o[1] = w.exp_arena_off[1] + (uint64_t)e * w.exp_stride[1];
+            }
+            o[2] = w.exp_arena_off[3] + (uint64_t)e * w.exp_stride[3];
+        }
+        const bool r = ready[(size_t)j] != 0;
+        missing |= !r;
+        for (int k = 0; k < 3; ++k) {
+            e1[(size_t)k * topk + j] = r ? o[k] : ~0ull;
+            e2[(size_t)k * topk + j] = r ? ~0ull : o[k];
+        }
+    }
+    if (ecache_) ecache_->step();
+    dev_->host_signal(p.wa);
+    if (missing) {
+        std::vector<const uint8_t*> wait;
+        for (int j = 0; j < topk; ++j) if (!ready[(size_t)j]) wait.push_back(slots[(size_t)j]);
+        const double t0 = now_sec();
+        ecache_->wait_slots(wait);
+        io_s += now_sec() - t0;
+    }
+    dev_->host_signal(p.wb);
+    ++ev_services;
+}
+
+void GpuModel::moe_service_all() {
+    while (!moe_pend_.empty()) {
+        const MoePend p0 = moe_pend_.front();
+        moe_pend_.erase(moe_pend_.begin());
+        moe_service(p0);
+    }
+}
+
 void GpuModel::flush() {
     gr_flush_post();
+    moe_service_all();
     dev_->flush();
     ++syncs;
     if (ecache_)
@@ -974,72 +1050,63 @@ void GpuModel::ffn_layer(int il) {
             for (int j = il + 1; j < c.n_layer; ++j)
                 if (c.layers[j].moe()) { nl = j; break; }
         if (nl >= 0) gemv(lw_[nl].router, b_, 0, pred_logits_, (uint64_t)E * 4);
-        flush();
-        const int* ids = rids_.as<int>() + (size_t)il * topk;
-        if (trace_routing) {
-            routing_trace.emplace_back(ids, ids + topk);
-            if (pred_layer_ == il) {
-                for (int j = 0; j < topk; ++j)
-                    for (size_t g = 0; g < pred_ids_.size(); ++g)
-                        if (pred_ids_[g] == ids[j]) { stats.pred_hit_k += g < (size_t)topk; stats.pred_hit_k12 += g < (size_t)topk + 4; }
-                stats.pred_total += topk;
-            }
-            pred_layer_ = -1;
-        }
-        if (nl >= 0) {
-            const float* rn = pred_logits_.as<float>() + E;
-            std::vector<int> ni((size_t)E);
-            std::iota(ni.begin(), ni.end(), 0);
-            const int keep = std::min(E, topk + 4);
-            std::partial_sort(ni.begin(), ni.begin() + keep, ni.end(), [&](int x, int y) { return rn[x] > rn[y]; });
-            if (ecache_ && opt_.prefetch)
-                for (int j = 0; j < topk; ++j) ecache_->prefetch(nl, ni[j]);
-            if (trace_routing) { pred_layer_ = nl; pred_ids_.assign(ni.begin(), ni.begin() + keep); }
+        // event_moe: no round trip here; the GPU signals the router, runs the shared expert, then
+        // waits for the host's offsets twice (cached experts, then the ones still loading)
+        const bool ev = event_moe();
+        std::vector<int> idv;
+        MoePend pend{il, nl, 0, 0, 0};
+        if (ev) {
+            pend.sig = ++ev_val_; pend.wa = ++ev_val_; pend.wb = ++ev_val_;
+            dev_->gpu_signal(pend.sig);
+        } else {
+            flush();
+            idv = moe_route_host(il, nl);
         }
         // slot offsets of the chosen experts: gate (or gate_up), up, down
-        uint64_t* eo = eoffs_.as<uint64_t>() + (size_t)il * 3 * topk;
-        const std::vector<int> idv(ids, ids + topk);
-        for (int j = 0; j < topk; ++j) QE_CHECK(idv[j] >= 0 && idv[j] < E, "router returned expert %d", idv[j]);
-        // overlap: experts already in the cache (and the shared expert) go to the GPU while the
-        // missing ones are read; the misses follow in a second launch. All misses of the layer are
-        // queued before waiting on any, so the I/O threads read them in parallel.
-        const bool ovl = ecache_ && gopt_.overlap_io;
-        std::vector<const uint8_t*> slots;
-        std::vector<char> ready;
-        if (ecache_) {
-            uint64_t hits = 0;
-            const double t0 = now_sec();
-            slots = ecache_->acquire_many(il, idv, &hits, ovl ? &ready : nullptr);
-            io_s += now_sec() - t0;
-            stats.expert_hits += hits;
-            stats.expert_misses += (uint64_t)topk - hits;
-        }
-        // launch order: resident experts first, then the ones still loading (router order otherwise)
+        int nready = topk;
         std::vector<int> ord;
-        for (int j = 0; j < topk; ++j) if (!ovl || ready[(size_t)j]) ord.push_back(j);
-        const int nready = (int)ord.size();
-        for (int j = 0; j < topk; ++j) if (ovl && !ready[(size_t)j]) ord.push_back(j);
-        uint32_t* perm = rperm_.as<uint32_t>() + (size_t)il * topk;  // router position -> launch row
-        for (int q = 0; q < topk; ++q) {
-            const int j = ord[(size_t)q], e = idv[(size_t)j];
-            perm[j] = (uint32_t)q;
+        std::vector<const uint8_t*> slots;
+        if (!ev) {
+            uint64_t* eo = eoffs_.as<uint64_t>() + (size_t)il * 3 * topk;
+            // overlap: experts already in the cache (and the shared expert) go to the GPU while the
+            // missing ones are read; the misses follow in a second launch. All misses of the layer are
+            // queued before waiting on any, so the I/O threads read them in parallel.
+            const bool ovl = ecache_ && gopt_.overlap_io;
+            std::vector<char> ready;
             if (ecache_) {
-                const uint8_t* sp = slots[(size_t)j];
-                held_.push_back({il, e});
-                const auto& po = ecache_->part_offsets(il);
-                const uint64_t base = (uint64_t)(sp - ecache_mem_);
-                if (w.fused_gu) { eo[q] = base + po[0]; eo[2 * topk + q] = base + po[1]; }
-                else { eo[q] = base + po[0]; eo[topk + q] = base + po[1]; eo[2 * topk + q] = base + po[2]; }
-            } else {
-                if (w.fused_gu) eo[q] = w.exp_arena_off[2] + (uint64_t)e * w.exp_stride[2];
-                else {
-                    eo[q] = w.exp_arena_off[0] + (uint64_t)e * w.exp_stride[0];
-                    eo[topk + q] = w.exp_arena_off[1] + (uint64_t)e * w.exp_stride[1];
-                }
-                eo[2 * topk + q] = w.exp_arena_off[3] + (uint64_t)e * w.exp_stride[3];
+                uint64_t hits = 0;
+                const double t0 = now_sec();
+                slots = ecache_->acquire_many(il, idv, &hits, ovl ? &ready : nullptr);
+                io_s += now_sec() - t0;
+                stats.expert_hits += hits;
+                stats.expert_misses += (uint64_t)topk - hits;
             }
+            // launch order: resident experts first, then the ones still loading (router order otherwise)
+            for (int j = 0; j < topk; ++j) if (!ovl || ready[(size_t)j]) ord.push_back(j);
+            nready = (int)ord.size();
+            for (int j = 0; j < topk; ++j) if (ovl && !ready[(size_t)j]) ord.push_back(j);
+            uint32_t* perm = rperm_.as<uint32_t>() + (size_t)il * topk;  // router position -> launch row
+            for (int q = 0; q < topk; ++q) {
+                const int j = ord[(size_t)q], e = idv[(size_t)j];
+                perm[j] = (uint32_t)q;
+                if (ecache_) {
+                    const uint8_t* sp = slots[(size_t)j];
+                    held_.push_back({il, e});
+                    const auto& po = ecache_->part_offsets(il);
+                    const uint64_t base = (uint64_t)(sp - ecache_mem_);
+                    if (w.fused_gu) { eo[q] = base + po[0]; eo[2 * topk + q] = base + po[1]; }
+                    else { eo[q] = base + po[0]; eo[topk + q] = base + po[1]; eo[2 * topk + q] = base + po[2]; }
+                } else {
+                    if (w.fused_gu) eo[q] = w.exp_arena_off[2] + (uint64_t)e * w.exp_stride[2];
+                    else {
+                        eo[q] = w.exp_arena_off[0] + (uint64_t)e * w.exp_stride[0];
+                        eo[topk + q] = w.exp_arena_off[1] + (uint64_t)e * w.exp_stride[1];
+                    }
+                    eo[2 * topk + q] = w.exp_arena_off[3] + (uint64_t)e * w.exp_stride[3];
+                }
+            }
+            if (ecache_) ecache_->step();
         }
-        if (ecache_) ecache_->step();
         const DBuf& wb = ecache_ ? ecache_buf_ : arena_;
         const uint64_t eo_at = (uint64_t)il * 3 * topk * 8;
         const GTensor* tin = L.get(w.fused_gu ? "exp_gate_up" : "exp_gate");
@@ -1057,33 +1124,42 @@ void GpuModel::ffn_layer(int il) {
                 gemv_raw(T_F32, arena_, offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8, 1, 1, (uint32_t)d, (uint64_t)d * 4, 0, 0, b_, 0, sgl_, 0);
         }
         // routed experts in launch rows [a, b); the kernel choice follows all topk rows, as before
-        auto experts = [&](int a, int bq) {
+        auto experts = [&](int a, int bq, const DBuf& tab) {
             const int n = bq - a;
             if (n <= 0) return;
             const uint64_t A = (uint64_t)a;
             if (w.fused_gu) {
-                gemv_raw(w.eg_type, wb, eoffs_, eo_at + A * 8, n, 2 * ff, (uint32_t)d, w.eg_rb, 0, 2 * ff, b_, 0, hg_, A * 2 * ff * 4,
+                gemv_raw(w.eg_type, wb, tab, eo_at + A * 8, n, 2 * ff, (uint32_t)d, w.eg_rb, 0, 2 * ff, b_, 0, hg_, A * 2 * ff * 4,
                          (uint64_t)topk * 2 * ff);
                 swiglu(hg_, A * 2 * ff * 4, hg_, A * 2 * ff * 4 + (uint64_t)ff * 4, ff, 2 * ff, (uint32_t)n, A * ff * 4);
             } else {
-                gemv_raw(w.eg_type, wb, eoffs_, eo_at + A * 8, n, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hg_, A * ff * 4,
+                gemv_raw(w.eg_type, wb, tab, eo_at + A * 8, n, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hg_, A * ff * 4,
                          (uint64_t)topk * ff);
-                gemv_raw(w.eu_type, wb, eoffs_, eo_at + ((uint64_t)topk + A) * 8, n, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hu_,
+                gemv_raw(w.eu_type, wb, tab, eo_at + ((uint64_t)topk + A) * 8, n, ff, (uint32_t)d, w.eg_rb, 0, ff, b_, 0, hu_,
                          A * ff * 4, (uint64_t)topk * ff);
                 swiglu(hg_, A * ff * 4, hu_, A * ff * 4, ff, ff, (uint32_t)n, A * ff * 4);
             }
-            gemv_raw(w.ed_type, wb, eoffs_, eo_at + ((uint64_t)2 * topk + A) * 8, n, (uint32_t)d, ff, w.ed_rb, ff, (uint32_t)d, hs_,
+            gemv_raw(w.ed_type, wb, tab, eo_at + ((uint64_t)2 * topk + A) * 8, n, (uint32_t)d, ff, w.ed_rb, ff, (uint32_t)d, hs_,
                      A * ff * 4, ys_, A * d * 4, (uint64_t)topk * d);
         };
-        experts(0, nready);
-        if (nready < topk) {
+        if (ev) {
+            uint32_t* perm = rperm_.as<uint32_t>() + (size_t)il * topk;  // rows stay in router order
+            for (int j = 0; j < topk; ++j) perm[j] = (uint32_t)j;
+            dev_->gpu_wait(pend.wa);
+            experts(0, topk, eoffs_);   // rows of experts still loading are skipped (offset ~0)
+            dev_->gpu_wait(pend.wb);
+            experts(0, topk, eoffs2_);  // the rest; swiglu recomputes the first pass's rows unchanged
+            moe_pend_.push_back(pend);
+        } else
+            experts(0, nready, eoffs_);
+        if (!ev && nready < topk) {
             dev_->commit();  // the GPU works on these while the reads finish
             std::vector<const uint8_t*> wait;
             for (int q = nready; q < topk; ++q) wait.push_back(slots[(size_t)ord[(size_t)q]]);
             const double t0 = now_sec();
             ecache_->wait_slots(wait);
             io_s += now_sec() - t0;
-            experts(nready, topk);
+            experts(nready, topk, eoffs_);
         }
         {
             // experts summed in router order whatever the launch order (same sums as before)
@@ -1110,6 +1186,16 @@ void GpuModel::ffn_layer(int il) {
             l.by_threads = true;
             dev_->launch(l);
         }
+        if (ev) {
+            // hand this layer to the GPU, then serve the previous one: the host encodes one layer
+            // ahead while the GPU runs, and reads a router only once the GPU has reached it
+            dev_->commit();
+            while (moe_pend_.size() > 1) {
+                const MoePend p0 = moe_pend_.front();
+                moe_pend_.erase(moe_pend_.begin());
+                moe_service(p0);
+            }
+        }
     } else if (w.ffn_gate) {
         const uint32_t ff = (uint32_t)w.ffn_gate.rows;
         gemv(w.ffn_gate, b_, 0, hg_, 0);
@@ -1119,6 +1205,37 @@ void GpuModel::ffn_layer(int il) {
     } else {
         std::memset(t_.host, 0, (size_t)d * 4);  // no feed-forward: nothing queued reads t_ yet
     }
+}
+
+// read the router's choice for layer il (the device must have finished it), record the routing
+// trace, and queue the guessed experts of the next MoE layer nl for loading
+std::vector<int> GpuModel::moe_route_host(int il, int nl) {
+    const ArchConfig& c = cfg_;
+    const int E = c.n_expert, topk = c.n_expert_used;
+    const int* ids = rids_.as<int>() + (size_t)il * topk;
+    if (trace_routing) {
+        routing_trace.emplace_back(ids, ids + topk);
+        if (pred_layer_ == il) {
+            for (int j = 0; j < topk; ++j)
+                for (size_t g = 0; g < pred_ids_.size(); ++g)
+                    if (pred_ids_[g] == ids[j]) { stats.pred_hit_k += g < (size_t)topk; stats.pred_hit_k12 += g < (size_t)topk + 4; }
+            stats.pred_total += topk;
+        }
+        pred_layer_ = -1;
+    }
+    if (nl >= 0) {
+        const float* rn = pred_logits_.as<float>() + E;
+        std::vector<int> ni((size_t)E);
+        std::iota(ni.begin(), ni.end(), 0);
+        const int keep = std::min(E, topk + 4);
+        std::partial_sort(ni.begin(), ni.begin() + keep, ni.end(), [&](int x, int y) { return rn[x] > rn[y]; });
+        if (ecache_ && opt_.prefetch)
+            for (int j = 0; j < topk; ++j) ecache_->prefetch(nl, ni[j]);
+        if (trace_routing) { pred_layer_ = nl; pred_ids_.assign(ni.begin(), ni.begin() + keep); }
+    }
+    const std::vector<int> idv(ids, ids + topk);
+    for (int j = 0; j < topk; ++j) QE_CHECK(idv[j] >= 0 && idv[j] < E, "router returned expert %d", idv[j]);
+    return idv;
 }
 
 // ---------------------------------------------------------------- token
