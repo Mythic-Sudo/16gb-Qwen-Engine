@@ -63,6 +63,33 @@ static std::map<std::string, Fn>& table() {
     GEMV(IQ2_XST, "iq2_xs") GEMV(IQ2_ST, "iq2_s") GEMV(IQ3_XXST, "iq3_xxs") GEMV(IQ3_ST, "iq3_s")
     GEMV(IQ4_XST, "iq4_xs") GEMV(IQ1_ST, "iq1_s") GEMV(IQ1_MT, "iq1_m")
 #undef GEMV
+#define GEMV1(T, name)                                                                                             \
+    t["gemv1_" name] = [](const Launch& l) {                                                                       \
+        const uint sgs = l.tg[0] / 32;                                                                             \
+        run(l, [&](uint3 g, uint, uint lane, uint sg, uint3) {                                                     \
+            gemv<T, 1>(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GemvArgs>(l, 3), P<ulong>(l, 4), g, sg, \
+                       lane, sgs);                                                                                 \
+        });                                                                                                        \
+    };
+    GEMV1(F32T, "f32") GEMV1(F16T, "f16") GEMV1(BF16T, "bf16") GEMV1(Q8_0T, "q8_0") GEMV1(Q4_KT, "q4_k")
+    GEMV1(Q5_KT, "q5_k") GEMV1(Q6_KT, "q6_k") GEMV1(IQ4_XST, "iq4_xs") GEMV1(IQ4_NLT, "iq4_nl")
+#undef GEMV1
+#define Q6KF(NR)                                                                                                   \
+    t["gemv_q6_k_fast_r" #NR] = [](const Launch& l) {                                                              \
+        const uint sgs = l.tg[0] / 32;                                                                             \
+        run(l, [&](uint3 g, uint, uint lane, uint sg, uint3) {                                                     \
+            gemv_q6k_fast<NR>(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GemvArgs>(l, 3), P<ulong>(l, 4), \
+                              g, sg, lane, sgs);                                                                   \
+        });                                                                                                        \
+    };
+    Q6KF(2) Q6KF(4)
+#undef Q6KF
+    t["attn_flash"] = [](const Launch& l) {
+        run(l, [&](uint3 g, uint, uint lane, uint sg, uint3) {
+            attn_flash(P<float>(l, 0), P<char>(l, 1), P<float>(l, 2), P<char>(l, 3), P<float>(l, 4), P<float>(l, 5),
+                       P<float>(l, 6), *P<AttnArgs>(l, 7), *P<SeqArgs>(l, 8), *P<FlashArgs>(l, 9), g, sg, lane);
+        });
+    };
 #define GEMM(T, name)                                                                                              \
     t["gemm_" name] = [](const Launch& l) {                                                                        \
         const uint sgs = l.tg[0] / 32;                                                                             \

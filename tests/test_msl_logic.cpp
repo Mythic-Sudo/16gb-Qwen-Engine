@@ -3,6 +3,8 @@
 // kernels without a GPU. Original code.
 #include "qe_msl_shim.cpp"
 #include "quant.h"
+#include "random_blocks.h"
+#include <cstring>
 #include <random>
 #include <vector>
 #include <cstdio>
@@ -103,6 +105,34 @@ static int check_iq4xs_fast(std::mt19937& rng) {
     return fails ? 1 : 0;
 }
 
+template <int NR>
+static int check_q6k_fast(std::mt19937& rng) {
+    int fails = 0;
+    for (uint ncols : {256u, 512u, 2048u, 4096u}) {
+        const uint nrows = 7;
+        const size_t rb = qe::qrow_bytes(qe::T_Q6_K, ncols);
+        std::vector<uint8_t> w(rb * nrows);
+        for (uint r = 0; r < nrows; ++r) qe::fill_random_row(qe::T_Q6_K, &w[rb * r], rb, rng);
+        std::vector<float> x(ncols);
+        for (auto& v : x) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+        for (uint row0 = 0; row0 < nrows; row0 += NR) {
+            float tot[NR] = {};
+            for (uint lane = 0; lane < 32; ++lane) {
+                float acc[NR] = {};
+                q6k_lane<NR>(w.data(), x.data(), row0, nrows, rb, ncols, lane, acc);
+                for (int r = 0; r < NR; ++r) tot[r] += acc[r];
+            }
+            for (int r = 0; r < NR && row0 + r < nrows; ++r) {
+                double ref = qe::dot_row_ref(qe::T_Q6_K, w.data() + rb * (row0 + r), x.data(), (int)ncols);
+                double e = std::fabs(tot[r] - ref) / std::max(std::fabs(ref), 0.1);
+                if (!(e < 1e-4)) { if (fails < 5) std::printf("FAIL q6_k_fast r%d ncols %u row %u: %g vs %g\n", NR, ncols, row0 + r, tot[r], ref); ++fails; }
+            }
+        }
+    }
+    std::printf("%s Q6_K fast kernel NR=%d\n", fails ? "FAIL" : "ok  ", NR);
+    return fails ? 1 : 0;
+}
+
 int main() {
     std::mt19937 rng(11);
     int f = 0;
@@ -130,6 +160,8 @@ int main() {
     f += check<IQ1_MT>(qe::T_IQ1_M, "IQ1_M", rng);
     f += check_iq4xs_fast<4>(rng);
     f += check_iq4xs_fast<8>(rng);
+    f += check_q6k_fast<2>(rng);
+    f += check_q6k_fast<4>(rng);
     std::printf(f ? "test_msl_logic: %d FAILURES\n" : "test_msl_logic: ok\n", f);
     return f ? 1 : 0;
 }

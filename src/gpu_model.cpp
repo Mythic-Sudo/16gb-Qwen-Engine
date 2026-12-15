@@ -30,6 +30,7 @@ struct SwArgsH { uint32_t ff, gstride, n; };
 struct MixArgsH { uint32_t d, k, accumulate; };
 struct SeqArgsH { uint32_t nt, x_stride, y_stride, pos0; };
 struct CombSeqH { uint32_t nt, T0, chunk, nchs, gate_tok_stride, out_tok_stride; };
+struct FlashArgsH { uint32_t mode, nsg; };
 static_assert(sizeof(GemvArgsH) == 32, "GemvArgs layout");
 static_assert(sizeof(DnArgsH) == 40, "DnArgs layout");
 
@@ -38,12 +39,27 @@ GpuModel::~GpuModel() {
     if (arena_host_) munmap(arena_host_, arena_bytes_);
 }
 
-std::string GpuModel::gemv_name(uint32_t type, uint32_t ncols) const {
+// the register-resident attention kernel holds up to 8 heads x 256 dims per lane set
+bool GpuModel::flash_ok() const {
+    const ArchConfig& c = cfg_;
+    const int nkv = std::max(1, c.n_head_kv);
+    return gopt_.flash_attn && c.n_head % nkv == 0 && c.n_head / nkv <= 8 && c.hd_k <= 256 && c.hd_v <= 256 &&
+           dev_->has_kernel("attn_flash");
+}
+
+// rows = output rows of all matrices in the launch together
+std::string GpuModel::gemv_name(uint32_t type, uint32_t ncols, uint64_t rows) const {
+    const bool few = gopt_.gemv1_rows > 0 && rows < (uint64_t)gopt_.gemv1_rows;
     if (type == T_IQ4_XS && gopt_.fast_iq4xs && ncols % 256 == 0 && dev_->has_kernel("gemv_iq4_xs_fast_r4"))
         return "gemv_iq4_xs_fast_r4";
-    std::string s = "gemv_";
-    for (const char* p = qname(type); *p; ++p) s += (char)std::tolower((unsigned char)*p);
-    return s;
+    if (type == T_Q6_K && gopt_.fast_q6k && ncols % 256 == 0) {
+        const char* k = few ? "gemv_q6_k_fast_r2" : "gemv_q6_k_fast_r4";
+        if (dev_->has_kernel(k)) return k;
+    }
+    std::string tn;
+    for (const char* p = qname(type); *p; ++p) tn += (char)std::tolower((unsigned char)*p);
+    if (few && dev_->has_kernel("gemv1_" + tn)) return "gemv1_" + tn;
+    return "gemv_" + tn;
 }
 
 GpuModel::W GpuModel::add_weight(const GTensor* t, bool as_vec) {
@@ -293,7 +309,8 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         if (g.seq_kernels) {
             if (conv_dim > 0) PDX_ = dev_->alloc(P * (size_t)conv_dim * 4 + 4);
             if (nh > 0 && hdv > 0) {
-                const size_t maxch = (size_t)(nctx + seq_chunk_ - 1) / seq_chunk_;
+                const int ach = g.flash_attn && g.flash_chunk > 0 ? std::min(seq_chunk_, g.flash_chunk) : seq_chunk_;
+                const size_t maxch = (size_t)(nctx + ach - 1) / ach;
                 const size_t per_tok = (size_t)nh * maxch * hdv * 4;
                 size_t po_cap = (size_t)32 << 20;
                 if (const char* e = std::getenv("QE_ATTN_PARTIAL_BYTES")) po_cap = (size_t)std::atoll(e);  // test hook
@@ -322,15 +339,16 @@ void GpuModel::gemv_raw(uint32_t type, const DBuf& wbuf, const DBuf& offs, uint6
                         uint32_t ncols, uint64_t row_bytes, uint32_t x_stride, uint32_t y_stride, const DBuf& x, uint64_t xoff,
                         const DBuf& y, uint64_t yoff) {
     Launch l;
-    l.fn = gemv_name(type, ncols);
+    l.fn = gemv_name(type, ncols, (uint64_t)nrows * (uint64_t)std::max(1, nmat));
     const bool fast = l.fn.find("_fast_r") != std::string::npos;
-    const uint32_t NR = fast ? (uint32_t)(l.fn.back() - '0') : 4, SG = (uint32_t)std::max(1, gopt_.gemv_sg);
+    const uint32_t NR = fast ? (uint32_t)(l.fn.back() - '0') : (l.fn.compare(0, 6, "gemv1_") == 0 ? 1 : 4),
+                   SG = (uint32_t)std::max(1, gopt_.gemv_sg);
     GemvArgsH ga{nrows, ncols, row_bytes, 0, x_stride, y_stride};
     l.args = {B(wbuf), B(x, xoff), B(y, yoff), V(ga), B(offs, offs_at)};
     l.grid[0] = (nrows + NR * SG - 1) / (NR * SG);
     l.grid[2] = (uint32_t)nmat;
     l.tg[0] = 32 * SG;
-    if (fast) l.tg_mem = 64;
+    if (fast && type == T_IQ4_XS) l.tg_mem = 64;
     dev_->launch(l);
 }
 
@@ -553,7 +571,18 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     }
     const uint32_t T = (uint32_t)pos + 1, chunk = (uint32_t)gopt_.attn_chunk, nch = (T + chunk - 1) / chunk;
     QE_CHECK((int)nch <= max_chunks_, "position past the context");
-    {
+    if (flash_ok()) {
+        Launch l;
+        l.fn = "attn_flash";
+        AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T, chunk, 1.0f / std::sqrt((float)hd), qstride};
+        const uint32_t nsg = 4;
+        l.args = {B(*q.b, q.off), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(po_), B(pml_), V(aa),
+                  V(SeqArgsH{1, 0, nch, 0}), V(FlashArgsH{0, nsg})};
+        l.grid[0] = (uint32_t)nkv;
+        l.grid[1] = (nch + nsg - 1) / nsg;
+        l.tg[0] = 32 * nsg;
+        dev_->launch(l);
+    } else {
         Launch l;
         l.fn = "attn_decode_partial";
         AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T, chunk, 1.0f / std::sqrt((float)hd), qstride};
@@ -738,8 +767,11 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     const LayerW& w = lw_[il];
     const ArchConfig& c = cfg_;
     const int nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v;
-    const uint32_t G = (uint32_t)(nh / std::max(1, nkv)), sch = (uint32_t)seq_chunk_;
-    if (!gopt_.seq_kernels || !PPO_.host || G > 16 || 4 * G * (hd + sch) > 28 * 1024) return false;
+    const uint32_t G = (uint32_t)(nh / std::max(1, nkv));
+    uint32_t sch = (uint32_t)seq_chunk_;
+    const bool flash = flash_ok();
+    if (flash && gopt_.flash_chunk > 0) sch = (uint32_t)gopt_.flash_chunk;
+    if (!gopt_.seq_kernels || !PPO_.host || (!flash && (G > 16 || 4 * G * (hd + sch) > 28 * 1024))) return false;
     const int rd = std::min(c.rope_dims, hd);
     uint32_t qstride = hd;
     uint64_t gate_off = 0;
@@ -780,7 +812,19 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
     for (int tb = 0; tb < nt; tb += bmax) {
         const int bn = std::min(bmax, nt - tb);
         const uint32_t T0 = (uint32_t)(pos0 + tb + 1), nchs = ((uint32_t)(pos0 + tb + bn) + sch - 1) / sch;
-        {
+        if (flash) {
+            Launch l;
+            l.fn = "attn_flash";
+            AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T0, sch, 1.0f / std::sqrt((float)hd), qstride};
+            const uint32_t nsg = 4;
+            l.args = {B(PQ_, (uint64_t)tb * qrow * 4), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(PPO_), B(PPML_), V(aa),
+                      V(SeqArgsH{(uint32_t)bn, qrow, nchs, 0}), V(FlashArgsH{1, nsg})};
+            l.grid[0] = (uint32_t)nkv;
+            l.grid[1] = nchs;
+            l.grid[2] = ((uint32_t)bn + nsg - 1) / nsg;
+            l.tg[0] = 32 * nsg;
+            dev_->launch(l);
+        } else {
             Launch l;
             l.fn = "attn_seq_partial";
             AttnArgsH aa{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T0, sch, 1.0f / std::sqrt((float)hd), qstride};
@@ -807,7 +851,11 @@ bool GpuModel::attn_seq(int il, int pos0, int nt, uint32_t qrow) {
         }
     }
     static bool said = false;
-    if (!said) { said = true; std::fprintf(stderr, "gpu: attention chunk kernels in use (keys per threadgroup %u)\n", sch); }
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "gpu: %s attention kernels in use for prompt chunks (keys per %s %u)\n", flash ? "register-resident" : "chunk",
+                     flash ? "simdgroup" : "threadgroup", sch);
+    }
     return true;
 }
 

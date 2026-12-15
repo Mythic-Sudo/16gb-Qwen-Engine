@@ -16,6 +16,10 @@ struct GpuOptions {
     bool tile_gemm = true;    // tiled simdgroup-matrix GEMM for prompt chunks where the format has one
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
     bool dev_gr = true;       // gated-residual (hyper-connection) math on the device (false: on the CPU between device steps)
+    bool fast_q6k = true;     // Q6_K-specific GEMV (16 lanes per block, 32-bit loads) where shapes allow
+    int gemv1_rows = 4096;    // GEMVs with fewer output rows (all matrices together) use one row per simdgroup (0: off)
+    bool flash_attn = true;   // register-resident attention kernel for decode and prompt chunks (false: round 9 kernels)
+    int flash_chunk = 2048;   // keys per simdgroup in prompt-chunk attention with the flash kernel
 };
 
 class GpuModel : public CpuModel {
@@ -99,7 +103,8 @@ private:
                   int avg_tok = 0, int max_tok = 0);  // tokens per group: average and largest (0: unknown, no tiles)
     void moe_batch(int il, int nt);
     void ffn_layer(int il);
-    std::string gemv_name(uint32_t type, uint32_t ncols) const;
+    std::string gemv_name(uint32_t type, uint32_t ncols, uint64_t rows = 1u << 30) const;
+    bool flash_ok() const;
 
     Device* dev_ = nullptr;
     GpuOptions gopt_;

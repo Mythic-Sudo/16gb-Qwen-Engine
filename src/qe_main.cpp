@@ -38,7 +38,7 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every N] [--profile-kernels] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--profile-kernels] [--spec 4]   (device forward pass)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
 }
@@ -444,7 +444,11 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.prefill_chunk = std::atoi(arg_after(argc, argv, "--prefill-chunk", "1024").c_str());
         go.seq_kernels = !has_flag(argc, argv, "--no-seq-kernels");
         go.dev_gr = !has_flag(argc, argv, "--host-gr");
-        dev->commit_every = std::atoi(arg_after(argc, argv, "--commit-every", "0").c_str());
+        dev->commit_every = std::atoi(arg_after(argc, argv, "--commit-every", "48").c_str());
+        go.fast_q6k = !has_flag(argc, argv, "--no-fast-q6k");
+        go.gemv1_rows = std::atoi(arg_after(argc, argv, "--gemv1-rows", "4096").c_str());
+        go.flash_attn = !has_flag(argc, argv, "--no-flash-attn");
+        go.flash_chunk = std::atoi(arg_after(argc, argv, "--flash-chunk", "2048").c_str());
         go.tile_gemm = !has_flag(argc, argv, "--no-tile-gemm");
         auto* g = new GpuModel();
         model.reset(g);

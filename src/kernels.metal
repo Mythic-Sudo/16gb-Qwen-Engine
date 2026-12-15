@@ -465,6 +465,86 @@ kernel void gemv_iq4xs_fast(device const uchar* w [[buffer(0)]], device const fl
 QE_GEMV_IQ4XS(4)
 QE_GEMV_IQ4XS(8)
 
+// ---------------------------------------------------------------- Q6_K fast GEMV (decode path)
+// The generic gemv gives each lane one 32-value sub-block of a Q6_K block, so four lanes re-read the
+// same high-bit bytes and every weight byte is a separate load. Here 16 lanes share a block (two
+// blocks per simdgroup step): lane (h, l4) of the block takes positions l4..l4+3 of half h, loads
+// 4 low-bit bytes at l and at l+32 and 4 high-bit bytes once (32-bit loads), and produces the 16
+// values y[l], y[l+32], y[l+64], y[l+96] those bytes encode (format layout: ql low/high nibbles,
+// qh 2-bit pairs, scales[l/16 + 0,2,4,6]). x is read once per block and reused for NR rows.
+// Requirements (host checks): ncols % 256 == 0, weight offsets even (blocks are 210 bytes).
+static inline uint ld32h(device const uchar* p) {
+    device const ushort* u = (device const ushort*)p;
+    return uint(u[0]) | (uint(u[1]) << 16);
+}
+template <int NR>
+static inline void q6k_lane(device const uchar* wz, device const float* xz, uint row0, uint nrows, ulong row_bytes,
+                            uint ncols, uint lane, thread float* acc) {
+    const uint nblk = ncols / 256;
+    const uint bo = lane >> 4, il = lane & 15, h = il >> 3, l4 = (il & 7) * 4, is = l4 >> 4;
+    for (uint blk = bo; blk < nblk; blk += 2) {
+        device const float* xb = xz + blk * 256 + 128 * h + l4;
+        float x0[4], x1[4], x2[4], x3[4];
+        for (int k = 0; k < 4; ++k) { x0[k] = xb[k]; x1[k] = xb[32 + k]; x2[k] = xb[64 + k]; x3[k] = xb[96 + k]; }
+        for (int r = 0; r < NR; ++r) {
+            if (row0 + r >= nrows) break;
+            device const uchar* b = wz + ulong(row0 + r) * row_bytes + ulong(blk) * 210;
+            const uint qa = ld32h(b + 64 * h + l4), qb = ld32h(b + 64 * h + 32 + l4), qh = ld32h(b + 128 + 32 * h + l4);
+            device const char* sc = (device const char*)(b + 192 + 8 * h + is);
+            float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            for (int k = 0; k < 4; ++k) {
+                const uint a8 = (qa >> (8 * k)) & 255u, b8 = (qb >> (8 * k)) & 255u, h8 = (qh >> (8 * k)) & 255u;
+                s0 += float(int((a8 & 15u) | ((h8 & 3u) << 4)) - 32) * x0[k];
+                s1 += float(int((b8 & 15u) | (((h8 >> 2) & 3u) << 4)) - 32) * x1[k];
+                s2 += float(int((a8 >> 4) | (((h8 >> 4) & 3u) << 4)) - 32) * x2[k];
+                s3 += float(int((b8 >> 4) | ((h8 >> 6) << 4)) - 32) * x3[k];
+            }
+            acc[r] += rdh(b + 208) * (float(sc[0]) * s0 + float(sc[2]) * s1 + float(sc[4]) * s2 + float(sc[6]) * s3);
+        }
+    }
+}
+
+template <int NR>
+kernel void gemv_q6k_fast(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
+                          device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
+                          device const ulong* offs [[buffer(4)]],
+                          uint3 tg [[threadgroup_position_in_grid]], uint sg_id [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint z = tg.z;
+    const uint row0 = (tg.x * sgs + sg_id) * NR;
+    if (row0 >= a.nrows) return;
+    float acc[NR];
+    for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
+    q6k_lane<NR>(w + offs[z], x + z * a.x_stride, row0, a.nrows, a.row_bytes, a.ncols, lane, acc);
+    for (int r = 0; r < NR; ++r) {
+        float v = simd_sum(acc[r]);
+        if (lane == 0 && row0 + r < a.nrows) y[z * a.y_stride + row0 + r] = v;
+    }
+}
+#define QE_GEMV_Q6K(NR) \
+    template [[host_name("gemv_q6_k_fast_r" #NR)]] kernel void gemv_q6k_fast<NR>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        uint3, uint, uint, uint);
+QE_GEMV_Q6K(2)
+QE_GEMV_Q6K(4)
+
+// ---------------------------------------------------------------- one row per simdgroup
+// gemv<T, 1>: for matrices with few rows and long rows (router logits, gated-residual down
+// projections, 256 x 2048 and 260 x 8192) four rows per simdgroup leave most of the GPU idle.
+#define QE_GEMV1(T, name) \
+    template [[host_name("gemv1_" name)]] kernel void gemv<T, 1>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        uint3, uint, uint, uint);
+QE_GEMV1(F32T, "f32")
+QE_GEMV1(F16T, "f16")
+QE_GEMV1(BF16T, "bf16")
+QE_GEMV1(Q8_0T, "q8_0")
+QE_GEMV1(Q4_KT, "q4_k")
+QE_GEMV1(Q5_KT, "q5_k")
+QE_GEMV1(Q6_KT, "q6_k")
+QE_GEMV1(IQ4_XST, "iq4_xs")
+QE_GEMV1(IQ4_NLT, "iq4_nl")
+
 // ---------------------------------------------------------------- small generic ops
 // RMS norm: y = x / sqrt(mean(x^2) + eps) * w   (one threadgroup per row)
 kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
@@ -1143,6 +1223,81 @@ kernel void attn_seq_partial(device const float* q [[buffer(0)]], device const c
             for (uint g = 0; g < G; ++g) acc[g] += ps[g * a.chunk + (t - t0)] * vv;
         }
         for (uint g = 0; g < G; ++g) pot[(ulong(kh * G + g) * nchs + c) * a.hdv + d] = acc[g];
+    }
+}
+
+// Register-resident split-K attention over the 8-bit cache, pass 1 (decode and prompt chunks).
+// One simdgroup per (kv head, key chunk, query token). Lane i holds dims i, i+32, .. of the G query
+// heads (pre-scaled) and of their running outputs; for each key it reads the 8-bit K and V rows once
+// (32 consecutive bytes per load step across the simdgroup), gets the G scores with simd_sum and
+// updates a per-head online softmax (running max, sum, rescaled output). No threadgroup memory and no
+// per-key scratch, so long contexts cost one pass over K and V. Output format = attn_seq_partial.
+// f.mode 0 (decode): the nsg simdgroups of a threadgroup take chunks tg.y * nsg + sg of token tg.z.
+// f.mode 1 (prompt): they take tokens tg.z * nsg + sg of chunk tg.y, so they read the same keys.
+// Limits (host checks): G <= 8, hd <= 256, hdv <= 256.
+struct FlashArgs { uint mode; uint nsg; };
+kernel void attn_flash(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
+                       device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
+                       device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
+                       device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                       constant SeqArgs& s [[buffer(8)]], constant FlashArgs& f [[buffer(9)]],
+                       uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    const uint kh = tg.x;
+    const uint c = f.mode == 0 ? tg.y * f.nsg + sg : tg.y;
+    const uint tok = f.mode == 0 ? tg.z : tg.z * f.nsg + sg;
+    const uint G = a.nh / a.nkv, nchs = s.y_stride;
+    if (tok >= s.nt || c >= nchs) return;
+    const uint T = a.T + tok;
+    const uint t0 = c * a.chunk;
+    if (t0 >= T) return;
+    const uint t1 = min(T, t0 + a.chunk);
+    const uint nd = (a.hd + 31) / 32, nv = (a.hdv + 31) / 32;
+    device const float* qt = q + ulong(tok) * s.x_stride;
+    float qr[8][8], o[8][8], m[8], l[8];
+    for (uint g = 0; g < 8; ++g) {
+        m[g] = -INFINITY;
+        l[g] = 0.0f;
+        for (uint i = 0; i < 8; ++i) { qr[g][i] = 0.0f; o[g][i] = 0.0f; }
+    }
+    for (uint g = 0; g < G; ++g)
+        for (uint i = 0; i < nd; ++i) {
+            const uint d = lane + 32 * i;
+            if (d < a.hd) qr[g][i] = qt[ulong(kh * G + g) * a.q_stride + d] * a.scale;
+        }
+    for (uint t = t0; t < t1; ++t) {
+        const ulong row = ulong(t) * a.nkv + kh;
+        device const char* kr = kc + row * a.hd;
+        device const char* vr = vc + row * a.hdv;
+        float kv[8], vv[8];
+        for (uint i = 0; i < 8; ++i) { kv[i] = 0.0f; vv[i] = 0.0f; }
+        for (uint i = 0; i < nd; ++i) { const uint d = lane + 32 * i; if (d < a.hd) kv[i] = float(kr[d]); }
+        const float sk = ks[row], sv = vs[row];
+        for (uint i = 0; i < nv; ++i) { const uint d = lane + 32 * i; if (d < a.hdv) vv[i] = float(vr[d]) * sv; }
+        for (uint g = 0; g < G; ++g) {
+            float p = 0.0f;
+            for (uint i = 0; i < nd; ++i) p += qr[g][i] * kv[i];
+            const float sc = simd_sum(p) * sk;
+            if (sc > m[g]) {
+                const float corr = exp(m[g] - sc);
+                l[g] *= corr;
+                for (uint i = 0; i < nv; ++i) o[g][i] *= corr;
+                m[g] = sc;
+            }
+            const float e = exp(sc - m[g]);
+            l[g] += e;
+            for (uint i = 0; i < nv; ++i) o[g][i] += e * vv[i];
+        }
+    }
+    device float* pot = po + ulong(tok) * a.nh * nchs * a.hdv;
+    device float* pmlt = pml + ulong(tok) * a.nh * nchs * 2;
+    for (uint g = 0; g < G; ++g) {
+        const ulong hc = ulong(kh * G + g) * nchs + c;
+        for (uint i = 0; i < nv; ++i) {
+            const uint d = lane + 32 * i;
+            if (d < a.hdv) pot[hc * a.hdv + d] = o[g][i];
+        }
+        if (lane == 0) { pmlt[hc * 2] = m[g]; pmlt[hc * 2 + 1] = l[g]; }
     }
 }
 

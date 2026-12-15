@@ -305,7 +305,7 @@ int main(int argc, char** argv) {
     bool stub = false;
     CpuOptions copt;
     GpuOptions gopt;
-    int commit_every = 0;  // --commit-every N: hand queued work to the GPU every N launches (0: at each sync)
+    int commit_every = 48;  // --commit-every N: hand queued work to the GPU every N launches (0: at each sync)
 #ifdef __APPLE__
     bool gpu = true;   // Metal by default on the Mac; --cpu selects the CPU reference engine
 #else
@@ -338,9 +338,13 @@ int main(int argc, char** argv) {
         else if (a == "--host-gr") gopt.dev_gr = false;
         else if (a == "--commit-every") commit_every = std::atoi(next().c_str());
         else if (a == "--no-tile-gemm") gopt.tile_gemm = false;
+        else if (a == "--no-fast-q6k") gopt.fast_q6k = false;
+        else if (a == "--gemv1-rows") gopt.gemv1_rows = std::atoi(next().c_str());
+        else if (a == "--no-flash-attn") gopt.flash_attn = false;
+        else if (a == "--flash-chunk") gopt.flash_chunk = std::atoi(next().c_str());
         else if (a == "--spec") copt.spec_k = std::atoi(next().c_str());
         else if (a == "--no-prefetch") copt.prefetch = false;
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every N] [--spec 4] [--no-prefetch]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--spec 4] [--no-prefetch]\n", a.c_str()); return 1; }
     }
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
     std::unique_ptr<Backend> be;

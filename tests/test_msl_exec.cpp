@@ -140,6 +140,61 @@ static void test_attention() {
         }
     }
     expect("attention split-K, 300 tokens, GQA 8, gated", out, want, 2e-5);
+    // register-resident kernel, decode mode: 4 simdgroups per threadgroup take 4 key chunks
+    {
+        std::fill(po.begin(), po.end(), 0.0f);
+        std::fill(pml.begin(), pml.end(), 0.0f);
+        SeqArgs sa{1, 0, nch, 0};
+        FlashArgs fa{0, 4};
+        dispatch(uint3{nkv, (nch + 3) / 4, 1}, 128, [&](uint3 tg, uint, uint lane, uint sg) {
+            attn_flash(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), po.data(), pml.data(), aa, sa, fa, tg, sg, lane);
+        });
+        std::vector<float> out2(nh * hdv);
+        grid2(hdv, nh, [&](uint2 g) { attn_combine(po.data(), pml.data(), qg.data() + hd, out2.data(), ca, g); });
+        expect("attention register-resident, decode, 300 keys", out2, want, 2e-5);
+    }
+    // prompt mode: nt query tokens at the end of the cache (token i sees T0 + i keys), chunk 128,
+    // then attn_seq_combine; compared with the same reference per token
+    {
+        const uint nt = 6, T0 = T - nt + 1, ch = 128, nchs = (T + ch - 1) / ch, qrow = nh * 2 * hd;
+        std::vector<float> qs = rvec((size_t)nt * qrow, 1.0f), o3((size_t)nt * nh * hdv), w3((size_t)nt * nh * hdv);
+        std::vector<float> po3((size_t)nt * nh * nchs * hdv), pml3((size_t)nt * nh * nchs * 2);
+        AttnArgs a3{nh, nkv, hd, hdv, T0, ch, scale, 2 * hd};
+        SeqArgs sa{nt, qrow, nchs, 0};
+        FlashArgs fa{1, 4};
+        dispatch(uint3{nkv, nchs, (nt + 3) / 4}, 128, [&](uint3 tg, uint, uint lane, uint sg) {
+            attn_flash(qs.data(), kc.data(), ks.data(), vc.data(), vs.data(), po3.data(), pml3.data(), a3, sa, fa, tg, sg, lane);
+        });
+        CombArgs c3{nh, hdv, 0, 1, 2 * hd};
+        CombSeq cs{nt, T0, ch, nchs, qrow, nh * hdv};
+        dispatch(uint3{(hdv + 31) / 32, nh, nt}, 32, [&](uint3 tg, uint tid, uint, uint) {
+            attn_seq_combine(po3.data(), pml3.data(), qs.data() + hd, o3.data(), c3, cs, uint3{tg.x * 32 + tid, tg.y, tg.z});
+        });
+        for (uint tok = 0; tok < nt; ++tok) {
+            const uint Tt = T0 + tok;
+            const float* qt = &qs[(size_t)tok * qrow];
+            for (uint h = 0; h < nh; ++h) {
+                uint kh = h / G;
+                std::vector<double> sc(Tt);
+                double mx = -1e300;
+                for (uint t = 0; t < Tt; ++t) {
+                    double sum = 0;
+                    for (uint d = 0; d < hd; ++d) sum += (double)qt[h * 2 * hd + d] * rk[(t * nkv + kh) * hd + d] * rks[t * nkv + kh];
+                    sc[t] = sum * scale;
+                    mx = std::max(mx, sc[t]);
+                }
+                double L = 0;
+                for (auto& v : sc) { v = std::exp(v - mx); L += v; }
+                for (uint d = 0; d < hdv; ++d) {
+                    double o = 0;
+                    for (uint t = 0; t < Tt; ++t) o += sc[t] * rv[(t * nkv + kh) * hdv + d] * rvs[t * nkv + kh];
+                    double gv = qt[h * 2 * hd + hd + d];
+                    w3[((size_t)tok * nh + h) * hdv + d] = (float)(o / L / (1 + std::exp(-gv)));
+                }
+            }
+        }
+        expect("attention register-resident, prompt, 6 tokens", o3, w3, 2e-5);
+    }
 }
 
 static void test_delta_net(uint layout, uint ba_grouped) {

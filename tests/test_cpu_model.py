@@ -412,6 +412,8 @@ def main():
                                     (True, ["--gpu-shim", "--prefill-chunk", "0"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "5"], False),
                                     (True, ["--gpu-shim", "--prefill-chunk", "5", "--expert-cache-gb", "0.0001"], False),
+                                    (True, ["--gpu-shim", "--prefill-chunk", "5", "--attn-chunk", "8", "--flash-chunk", "4"], False),
+                                    (True, ["--gpu-shim", "--prefill-chunk", "5", "--no-flash-attn"], False),
                                     (True, ["--gpu"], False),
                                     (True, ["--gpu", "--prefill-chunk", "5", "--expert-cache-gb", "0.0001"], False),
                                     (True, ["--gpu", "--expert-cache-gb", "0.0001"], True)):
