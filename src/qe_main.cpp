@@ -38,7 +38,7 @@ static void usage() {
         "  run <model.gguf> [-p text | --ids 1,2,3] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--profile-kernels] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
 }
@@ -516,7 +516,9 @@ static int cmd_run(int argc, char** argv) {
     Device* D = dev.get();
     GpuModel* G = (use_gpu || use_shim) ? (GpuModel*)&M : nullptr;
     const bool prof_k = has_flag(argc, argv, "--profile-kernels");
-    struct Tm { double gpu = 0, wait = 0, io = 0; uint64_t syncs = 0, launches = 0; } tm_dec;
+    const bool prof_p = has_flag(argc, argv, "--profile-prefill");
+    struct Tm { double gpu = 0, wait = 0, io = 0; uint64_t syncs = 0, launches = 0; } tm_dec, tm_pre;
+    std::map<std::string, std::pair<double, uint64_t>> prefill_kernels;
     auto tm_now = [&]() {
         Tm t;
         if (D) { t.gpu = D->gpu_s; t.wait = D->wait_s; t.launches = D->launches_total; }
@@ -524,9 +526,15 @@ static int cmd_run(int argc, char** argv) {
         return t;
     };
     auto generate = [&](const std::vector<int32_t>& prompt, std::vector<int32_t>& out, PrefillStats& ps, double& tp, double& td) {
+        if (D && prof_p) { D->per_kernel = true; D->kernel_s.clear(); }
+        const Tm p0 = tm_now();
         double t0 = now_sec();
         ps = M.prefill(prompt);
         double t1 = now_sec();
+        const Tm p1 = tm_now();
+        tm_pre.gpu = p1.gpu - p0.gpu; tm_pre.wait = p1.wait - p0.wait; tm_pre.io = p1.io - p0.io;
+        tm_pre.syncs = p1.syncs - p0.syncs; tm_pre.launches = p1.launches - p0.launches;
+        if (D && prof_p) { prefill_kernels = D->kernel_s; D->per_kernel = false; }
         if (D && prof_k) { D->per_kernel = true; D->kernel_s.clear(); }
         const Tm a = tm_now();
         SampleParams sp;
@@ -560,6 +568,25 @@ static int cmd_run(int argc, char** argv) {
     std::fprintf(stderr, "prefill %d tok (reused %d) in %.2fs (%.1f t/s), decode %zu tok (%.2f t/s), expert hits %llu misses %llu\n",
                  ps.prompt_tokens - ps.reused_tokens, ps.reused_tokens, tpf, pf, out.size(), dc, (unsigned long long)M.stats.expert_hits,
                  (unsigned long long)M.stats.expert_misses);
+    if (D && ps.prompt_tokens - ps.reused_tokens > 0) {
+        const double np = ps.prompt_tokens - ps.reused_tokens;
+        std::fprintf(stderr,
+                     "prefill time: %.2f s = blocked on device %.2f (device busy %.2f) + blocked on expert reads %.2f + other host work %.2f; "
+                     "%.1f launches and %.2f syncs per prompt token%s\n",
+                     tpf, tm_pre.wait, tm_pre.gpu, tm_pre.io, tpf - tm_pre.wait - tm_pre.io, tm_pre.launches / np, tm_pre.syncs / np,
+                     prof_p ? " (profile mode: one command buffer per kernel)" : "");
+        if (prof_p && !prefill_kernels.empty()) {
+            std::vector<std::pair<double, std::string>> ks;
+            double tot = 0;
+            for (auto& kv : prefill_kernels) { ks.push_back({kv.second.first, kv.first}); tot += kv.second.first; }
+            std::sort(ks.rbegin(), ks.rend());
+            std::fprintf(stderr, "device time by kernel during prefill (ms per 1000 prompt tokens, share, launches):\n");
+            for (auto& k : ks)
+                std::fprintf(stderr, "  %-28s %9.2f  %5.1f%%  %8llu\n", k.second.c_str(), k.first * 1e6 / np, 100 * k.first / std::max(1e-12, tot),
+                             (unsigned long long)prefill_kernels[k.second].second);
+            std::fprintf(stderr, "  %-28s %9.2f\n", "total", tot * 1e6 / np);
+        }
+    }
     const double ntok = std::max<double>(1, (double)out.size() - 1);
     double dms_tok = 0, gms_tok = 0, wms_tok = 0, ioms_tok = 0, hms_tok = 0, launch_tok = 0, sync_tok = 0;
     if (D && out.size() > 1) {

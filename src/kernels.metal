@@ -1427,6 +1427,72 @@ struct DQ_Q6_K { static constant constexpr int BYTES = 210; static constant cons
         const int nsh = (qt >> 1) * 4, hsh = 2 * qt;
         for (int j = 0; j < 8; ++j) w[j] = a * float(int(((ql[j] >> nsh) & 15) | (((qh[j] >> hsh) & 3) << 4)) - 32); } };
 
+// IQ formats (expert weights): part = group l of 8 values in sub-block ib; same math as the dot
+// structs above, written out as values.
+struct DQ_IQ2_XXS { static constant constexpr int BYTES = 66; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int l, thread float* w) {
+        device const uchar* q = b + 2 + 8 * ib;
+        const uint aux = rd32(q + 4);
+        const float db = rdh(b) * (0.5f + float(aux >> 28)) * 0.25f;
+        const ulong g = QE_IQ2XXS_GRID[q[l]];
+        const uint sn = sign7((aux >> (7 * l)) & 127u);
+        for (int j = 0; j < 8; ++j) w[j] = db * gb(g, j) * sg(sn, j); } };
+struct DQ_IQ2_XS { static constant constexpr int BYTES = 74; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int l, thread float* w) {
+        const uchar sc = b[66 + ib];
+        const uint v = rd16(b + 2 + 2 * (4 * ib + l));
+        const ulong g = QE_IQ2XS_GRID[v & 511u];
+        const uint sn = sign7(v >> 9);
+        const float a = rdh(b) * 0.25f * (0.5f + float(l < 2 ? (sc & 15) : (sc >> 4)));
+        for (int j = 0; j < 8; ++j) w[j] = a * gb(g, j) * sg(sn, j); } };
+struct DQ_IQ2_S { static constant constexpr int BYTES = 82; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int l, thread float* w) {
+        const uchar sc = b[74 + ib], qh = b[66 + ib];
+        const uint idx = uint(b[2 + 4 * ib + l]) | (uint((qh >> (2 * l)) & 3) << 8);
+        const ulong g = QE_IQ2S_GRID[idx];
+        const uint sn = b[34 + 4 * ib + l];
+        const float a = rdh(b) * 0.25f * (0.5f + float(l < 2 ? (sc & 15) : (sc >> 4)));
+        for (int j = 0; j < 8; ++j) w[j] = a * gb(g, j) * sg(sn, j); } };
+struct DQ_IQ3_XXS { static constant constexpr int BYTES = 98; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int l, thread float* w) {
+        device const uchar* qs = b + 2 + 8 * ib;
+        const uint aux = rd32(b + 66 + 4 * ib);
+        const float db = rdh(b) * (0.5f + float(aux >> 28)) * 0.5f;
+        const uint sn = sign7((aux >> (7 * l)) & 127u);
+        const uint g0 = QE_IQ3XXS_GRID[qs[2 * l]], g1 = QE_IQ3XXS_GRID[qs[2 * l + 1]];
+        for (int j = 0; j < 4; ++j) { w[j] = db * gb(g0, j) * sg(sn, j); w[j + 4] = db * gb(g1, j) * sg(sn, j + 4); } } };
+struct DQ_IQ3_S { static constant constexpr int BYTES = 110; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int l, thread float* w) {
+        device const uchar* qs = b + 2 + 8 * ib;
+        const uchar qh = b[66 + ib];
+        const uint sn = b[74 + 4 * ib + l];
+        const uchar scb = b[106 + ib / 2];
+        const int nib = (ib & 1) ? (scb >> 4) : (scb & 15);
+        const float a = rdh(b) * float(1 + 2 * nib);
+        const uint i0 = uint(qs[2 * l]) | (uint((qh >> (2 * l)) & 1) << 8);
+        const uint i1 = uint(qs[2 * l + 1]) | (uint((qh >> (2 * l + 1)) & 1) << 8);
+        const uint g0 = QE_IQ3S_GRID[i0], g1 = QE_IQ3S_GRID[i1];
+        for (int j = 0; j < 4; ++j) { w[j] = a * gb(g0, j) * sg(sn, j); w[j + 4] = a * gb(g1, j) * sg(sn, j + 4); } } };
+struct DQ_IQ1_S { static constant constexpr int BYTES = 50; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int l, thread float* w) {
+        const uint h = rd16(b + 34 + 2 * ib);
+        const float dl = rdh(b) * float(2 * ((h >> 12) & 7) + 1);
+        const float delta = (h & 0x8000u) ? -0.125f : 0.125f;
+        const ulong g = QE_IQ1S_GRID[uint(b[2 + 4 * ib + l]) | (((h >> (3 * l)) & 7u) << 8)];
+        for (int j = 0; j < 8; ++j) w[j] = dl * (gs(g, j) + delta); } };
+struct DQ_IQ1_M { static constant constexpr int BYTES = 56; static constant constexpr int SUBS = 8;
+    static void deq8(device const uchar* b, int ib, int l, thread float* w) {
+        const uint sc0 = rd16(b + 48), sc1 = rd16(b + 50), sc2 = rd16(b + 52), sc3 = rd16(b + 54);
+        const ushort db = ushort((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+        const float d = float(as_type<half>(db));
+        const uint sc = rd16(b + 48 + 2 * (ib / 2));
+        const float dl = d * float(2 * ((sc >> (6 * (ib & 1) + (l < 2 ? 0 : 3))) & 7) + 1);
+        const uchar hb = b[32 + 2 * ib + l / 2];
+        const uint hi = (l & 1) ? (hb >> 4) : (hb & 15);
+        const ulong g = QE_IQ1S_GRID[uint(b[4 * ib + l]) | ((hi & 7u) << 8)];
+        const float delta = (hi & 8u) ? -0.125f : 0.125f;
+        for (int j = 0; j < 8; ++j) w[j] = dl * (gs(g, j) + delta); } };
+
 template <typename T>
 kernel void gemm_tile(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
                       device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
@@ -1499,3 +1565,10 @@ QE_GEMM_TILE(DQ_Q4_K, "q4_k")
 QE_GEMM_TILE(DQ_Q5_K, "q5_k")
 QE_GEMM_TILE(DQ_Q6_K, "q6_k")
 QE_GEMM_TILE(DQ_IQ4_XS, "iq4_xs")
+QE_GEMM_TILE(DQ_IQ2_XXS, "iq2_xxs")
+QE_GEMM_TILE(DQ_IQ2_XS, "iq2_xs")
+QE_GEMM_TILE(DQ_IQ2_S, "iq2_s")
+QE_GEMM_TILE(DQ_IQ3_XXS, "iq3_xxs")
+QE_GEMM_TILE(DQ_IQ3_S, "iq3_s")
+QE_GEMM_TILE(DQ_IQ1_S, "iq1_s")
+QE_GEMM_TILE(DQ_IQ1_M, "iq1_m")

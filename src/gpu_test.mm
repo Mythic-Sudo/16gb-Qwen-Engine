@@ -125,11 +125,64 @@ static int bench_iq4xs_variants(MetalCtx& m, std::mt19937& rng, std::string* js)
 }
 
 
+// Round 10 decode GEMV variants on the shapes that took most decode time in round 9: Q6_K output
+// head and delta-net output, Q8_0 gated-residual and shared-expert matrices, F32 routers.
+// The matrix is reused across reps (dense weights, as in decode); bandwidth is per dispatch.
+static int bench_decode_variants(MetalCtx& m, std::mt19937& rng, std::string* js) {
+    struct Case { uint32_t type; const char* what; uint32_t rows, cols; std::vector<KVariant> vs; };
+    const std::vector<KVariant> q6 = {{"gemv_q6_k", 4, 0}, {"gemv_q6_k_fast_r2", 2, 0}, {"gemv_q6_k_fast_r4", 4, 0}, {"gemv1_q6_k", 1, 0}};
+    const std::vector<KVariant> q8 = {{"gemv_q8_0", 4, 0}, {"gemv1_q8_0", 1, 0}};
+    const std::vector<KVariant> f32 = {{"gemv_f32", 4, 0}, {"gemv1_f32", 1, 0}};
+    const std::vector<Case> cases = {
+        {T_Q6_K, "output head slice 65536x2048", 65536, 2048, q6}, {T_Q6_K, "ssm_out 2048x4096", 2048, 4096, q6},
+        {T_Q8_0, "gr down_inject 260x8192", 260, 8192, q8}, {T_Q8_0, "gr up 8192x256", 8192, 256, q8},
+        {T_Q8_0, "shared expert 512x2048", 512, 2048, q8}, {T_F32, "router 256x2048", 256, 2048, f32}};
+    int fails = 0;
+    std::printf("\n== decode GEMV variants (round 10) ==\n");
+    *js += ", \"decode_variants\": [";
+    bool first = true;
+    for (const Case& c : cases) {
+        const uint64_t rb = qrow_bytes(c.type, c.cols), eb = rb * c.rows;
+        id<MTLBuffer> w = m.buffer(eb);
+        uint8_t* wp = (uint8_t*)w.contents;
+        for (uint32_t r = 0; r < c.rows; ++r) {
+            if (r < 64) fill_random_row(c.type, wp + rb * r, rb, rng);
+            else std::memcpy(wp + rb * r, wp + rb * (r % 64), rb);
+        }
+        id<MTLBuffer> x = m.buffer(4ull * c.cols), y = m.buffer(4ull * c.rows);
+        float* xp = (float*)x.contents;
+        for (uint32_t i = 0; i < c.cols; ++i) xp[i] = (int)(rng() % 2001 - 1000) * 1e-3f;
+        std::vector<float> ref(c.rows);
+        for (uint32_t r = 0; r < std::min<uint32_t>(c.rows, 64); ++r) ref[r] = dot_row_ref(c.type, wp + rb * r, xp, c.cols);
+        for (const KVariant& v : c.vs) {
+            if (!m.pipe(v.name)) { std::printf("skip %s (no kernel)\n", v.name); continue; }
+            run_gemv_k(m, v.name, v.NR, v.tg_mem, c.type, w, {0}, 1, x, y, c.rows, c.cols, 0, 1);
+            const uint32_t nchk = std::min<uint32_t>(c.rows, 64);
+            double e = max_rel_err((float*)y.contents, ref.data(), nchk);
+            bool ok = e < 1e-4;
+            fails += ok ? 0 : 1;
+            double sec = run_gemv_k(m, v.name, v.NR, v.tg_mem, c.type, w, {0}, 1, x, y, c.rows, c.cols, 0, 50);
+            double gbs = (double)eb / sec / 1e9;
+            std::printf("%s %-30s %-20s %8.1f us  %6.1f GB/s  rel err %.1e\n", ok ? "ok  " : "FAIL", c.what, v.name, sec * 1e6, gbs, e);
+            char b[320];
+            std::snprintf(b, sizeof b, "%s{\"shape\": \"%s\", \"kernel\": \"%s\", \"ok\": %s, \"us\": %.2f, \"GBps\": %.2f}",
+                          first ? "" : ", ", c.what, v.name, ok ? "true" : "false", sec * 1e6, gbs);
+            *js += b;
+            first = false;
+        }
+    }
+    *js += "]";
+    return fails;
+}
+
 // ---- decode-layer kernels on real Metal: correctness vs CPU reference, plus timing at 15k context ----
 struct NormArgsH { uint32_t n, nrows; float eps, add; uint32_t has_w, stride; };
 struct AttnArgsH { uint32_t nh, nkv, hd, hdv, T, chunk; float scale; uint32_t q_stride; };
 struct CombArgsH { uint32_t nh, hdv, nch, has_gate, gate_stride; };
 struct KvArgsH { uint32_t nkv, hd, hdv, pos; };
+struct SeqArgsH { uint32_t nt, x_stride, y_stride, pos0; };
+struct FlashArgsH { uint32_t mode, nsg; };
+struct CombSeqH { uint32_t nt, T0, chunk, nchs, gate_tok_stride, out_tok_stride; };
 struct DnArgsH { uint32_t nk, dk, nv, dv, kconv, layout, ba_grouped, vhead_interleave, a_is_log, has_conv_bias; };
 struct TopkArgsH { uint32_t n, k, mode; };
 
@@ -280,6 +333,82 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
                           first ? "" : ", ", T, chunk, ok ? "true" : "false", s1 * 1e3, s2 * 1e3, gbs);
             *js += b;
             first = false;
+        }
+        // round 10 register-resident kernel: decode mode (4 chunks per threadgroup), then prompt mode
+        // (nt query tokens at the end of the cache, 4 tokens per threadgroup) timed per query token
+        for (uint32_t chunk : {64u, 128u, 256u}) {
+            const uint32_t nch = (T + chunk - 1) / chunk, nsg = 4;
+            id<MTLBuffer> po = m.buffer(4ull * nh * nch * hdv), pml = m.buffer(8ull * nh * nch);
+            AttnArgsH aa{nh, nkv, hd, hdv, T, chunk, scale, 2 * hd};
+            SeqArgsH sa{1, 0, nch, 0};
+            FlashArgsH fa{0, nsg};
+            CombArgsH ca{nh, hdv, nch, 1, 2 * hd};
+            auto bind1 = [&](id<MTLComputeCommandEncoder> e) {
+                [e setBuffer:q offset:0 atIndex:0]; [e setBuffer:kc offset:0 atIndex:1];
+                [e setBuffer:ks offset:0 atIndex:2]; [e setBuffer:vc offset:0 atIndex:3];
+                [e setBuffer:vs offset:0 atIndex:4]; [e setBuffer:po offset:0 atIndex:5];
+                [e setBuffer:pml offset:0 atIndex:6]; [e setBytes:&aa length:sizeof aa atIndex:7];
+                [e setBytes:&sa length:sizeof sa atIndex:8]; [e setBytes:&fa length:sizeof fa atIndex:9];
+            };
+            auto bind2 = [&](id<MTLComputeCommandEncoder> e) {
+                [e setBuffer:po offset:0 atIndex:0]; [e setBuffer:pml offset:0 atIndex:1];
+                [e setBuffer:q offset:4 * hd atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
+                [e setBytes:&ca length:sizeof ca atIndex:4];
+            };
+            const MTLSize grid = MTLSizeMake(nkv, (nch + nsg - 1) / nsg, 1), tgs = MTLSizeMake(32 * nsg, 1, 1);
+            run_k(m, "attn_flash", bind1, grid, tgs, false, 0, 1);
+            run_k(m, "attn_combine", bind2, MTLSizeMake(hdv, nh, 1), MTLSizeMake(64, 1, 1), true, 0, 1);
+            double e = max_rel_err((float*)out.contents, ref.data(), ref.size());
+            bool ok = e < 1e-4;
+            fails += !ok;
+            const int reps = T > 1000 ? 20 : 5;
+            double s1 = run_k(m, "attn_flash", bind1, grid, tgs, false, 0, reps);
+            double s2 = run_k(m, "attn_combine", bind2, MTLSizeMake(hdv, nh, 1), MTLSizeMake(64, 1, 1), true, 0, reps);
+            double gbs = ((double)T * nkv * (hd + hdv + 8)) / s1 / 1e9;
+            std::printf("%s flash attention T=%-5u chunk %-3u rel err %.2e  pass1 %.3f ms (%5.1f GB/s of KV)  pass2 %.3f ms\n",
+                        ok ? "ok  " : "FAIL", T, chunk, e, s1 * 1e3, gbs, s2 * 1e3);
+            char b[256];
+            std::snprintf(b, sizeof b, ", {\"kernel\": \"attn_flash\", \"T\": %u, \"chunk\": %u, \"ok\": %s, \"pass1_ms\": %.4f, \"pass2_ms\": %.4f, \"kv_GBps\": %.2f}",
+                          T, chunk, ok ? "true" : "false", s1 * 1e3, s2 * 1e3, gbs);
+            *js += b;
+        }
+        {
+            // prompt mode: the last nt tokens of a T-token prompt; reference for the last one only
+            const uint32_t nt = T > 1000 ? 256 : 64, T0 = T - nt + 1, ch = 2048, nchs = (T + ch - 1) / ch, nsg = 4, qrow = nh * 2 * hd;
+            id<MTLBuffer> qs = m.buffer(4ull * nt * qrow), o3 = m.buffer(4ull * nt * nh * hdv);
+            float* qsp = (float*)qs.contents;
+            for (uint32_t t = 0; t < nt; ++t) std::memcpy(qsp + (size_t)t * qrow, qp, 4ull * qrow);  // every token asks the same
+            id<MTLBuffer> po = m.buffer(4ull * nt * nh * nchs * hdv), pml = m.buffer(8ull * nt * nh * nchs);
+            AttnArgsH aa{nh, nkv, hd, hdv, T0, ch, scale, 2 * hd};
+            SeqArgsH sa{nt, qrow, nchs, 0};
+            FlashArgsH fa{1, nsg};
+            CombArgsH ca{nh, hdv, 0, 1, 2 * hd};
+            CombSeqH cs{nt, T0, ch, nchs, qrow, nh * hdv};
+            auto bind1 = [&](id<MTLComputeCommandEncoder> e) {
+                [e setBuffer:qs offset:0 atIndex:0]; [e setBuffer:kc offset:0 atIndex:1];
+                [e setBuffer:ks offset:0 atIndex:2]; [e setBuffer:vc offset:0 atIndex:3];
+                [e setBuffer:vs offset:0 atIndex:4]; [e setBuffer:po offset:0 atIndex:5];
+                [e setBuffer:pml offset:0 atIndex:6]; [e setBytes:&aa length:sizeof aa atIndex:7];
+                [e setBytes:&sa length:sizeof sa atIndex:8]; [e setBytes:&fa length:sizeof fa atIndex:9];
+            };
+            auto bind2 = [&](id<MTLComputeCommandEncoder> e) {
+                [e setBuffer:po offset:0 atIndex:0]; [e setBuffer:pml offset:0 atIndex:1];
+                [e setBuffer:qs offset:4 * hd atIndex:2]; [e setBuffer:o3 offset:0 atIndex:3];
+                [e setBytes:&ca length:sizeof ca atIndex:4]; [e setBytes:&cs length:sizeof cs atIndex:5];
+            };
+            const MTLSize grid = MTLSizeMake(nkv, nchs, (nt + nsg - 1) / nsg), tgs = MTLSizeMake(32 * nsg, 1, 1);
+            double s1 = run_k(m, "attn_flash", bind1, grid, tgs, false, 0, 1);
+            double s2 = run_k(m, "attn_seq_combine", bind2, MTLSizeMake(hdv, nh, nt), MTLSizeMake(64, 1, 1), true, 0, 1);
+            // the last token sees all T keys: same as the decode reference
+            double e = max_rel_err((float*)o3.contents + (size_t)(nt - 1) * nh * hdv, ref.data(), ref.size());
+            bool ok = e < 1e-4;
+            fails += !ok;
+            std::printf("%s flash attention, prompt mode: %u query tokens ending at T=%-5u rel err %.2e  %.2f ms (%.1f us per token per layer)\n",
+                        ok ? "ok  " : "FAIL", nt, T, e, (s1 + s2) * 1e3, (s1 + s2) * 1e6 / nt);
+            char b[256];
+            std::snprintf(b, sizeof b, ", {\"kernel\": \"attn_flash_prompt\", \"T\": %u, \"nt\": %u, \"ok\": %s, \"ms\": %.4f}",
+                          T, nt, ok ? "true" : "false", (s1 + s2) * 1e3);
+            *js += b;
         }
     }
     *js += "]";
@@ -509,6 +638,7 @@ int main(int argc, char** argv) {
         }
 
         fails += bench_iq4xs_variants(m, rng, &js);
+        fails += bench_decode_variants(m, rng, &js);
 
         std::printf("\n== decode-layer kernels: attention, delta-net, router ==\n");
         fails += test_router_topk(m, rng);

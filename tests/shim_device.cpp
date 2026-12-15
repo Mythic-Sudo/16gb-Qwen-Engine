@@ -116,6 +116,8 @@ static std::map<std::string, Fn>& table() {
     };
     GEMMT(DQ_F32, "f32") GEMMT(DQ_F16, "f16") GEMMT(DQ_BF16, "bf16") GEMMT(DQ_Q4_0, "q4_0") GEMMT(DQ_Q8_0, "q8_0")
     GEMMT(DQ_IQ4_NL, "iq4_nl") GEMMT(DQ_Q4_K, "q4_k") GEMMT(DQ_Q5_K, "q5_k") GEMMT(DQ_Q6_K, "q6_k") GEMMT(DQ_IQ4_XS, "iq4_xs")
+    GEMMT(DQ_IQ2_XXS, "iq2_xxs") GEMMT(DQ_IQ2_XS, "iq2_xs") GEMMT(DQ_IQ2_S, "iq2_s") GEMMT(DQ_IQ3_XXS, "iq3_xxs")
+    GEMMT(DQ_IQ3_S, "iq3_s") GEMMT(DQ_IQ1_S, "iq1_s") GEMMT(DQ_IQ1_M, "iq1_m")
 #undef GEMMT
     t["swiglu"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) { swiglu(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), g.x); }, true);
