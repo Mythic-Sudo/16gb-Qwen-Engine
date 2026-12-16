@@ -4,7 +4,7 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
-### Round 56 (not run yet: the user is using the Mac)
+### Round 56 (run_round56.sh, pushed 2026-12-16 when the Mac was free)
 
 - Turns that come back without their reasoning (Pi without the Qwen format) get it restored, so the
   reply is reused instead of computed again each turn. `~/.cache/qe-requests.log` holds one line per
