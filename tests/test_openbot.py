@@ -149,12 +149,14 @@ def stream(messages, label, tools=True, think=True, max_tokens=None):
            "source": tm.get("cache_source"), "store_read_mb": round(tm.get("store_read_mb", 0)), "restore_s": round(tm.get("store_restore_s", 0), 2),
            "store_write_mb": round(tm.get("store_written_mb", 0)), "save_s": round(tm.get("store_save_s", 0), 2),
            "out": u.get("completion_tokens"), "decode_tps": round(tm.get("decode_tps", 0), 1), "finish": out["finish"],
-           "calls": [c["function"]["name"] for c in out["calls"].values()]}
+           "calls": [c["function"]["name"] for c in out["calls"].values()],
+           "expert_mb": round(tm.get("expert_read_mb", 0)), "expert_wait_s": round(tm.get("expert_wait_s", 0), 2),
+           "kept_reply": int(tm.get("kept_reply_tokens", 0)), "prompt_s": round(tm.get("prefill_s", 0), 2)}
     rows.append(row)
-    print("%-14s first token %6.2fs | prompt %6s cached %6s new %5s from %-6s | store read %4d MB %.2fs, wrote %4d MB %.2fs | out %4s %5.1f t/s %s%s"
+    print("%-14s first token %6.2fs | prompt %6s cached %6s new %5s from %-6s | store read %4d MB %.2fs, wrote %4d MB %.2fs | out %4s %5.1f t/s %s%s | prompt %.2fs, experts %d MB, waited %.2fs, kept reply %d"
           % (label, row["ttft_s"], row["prompt"], row["cached"], row["new"], row["source"], row["store_read_mb"], row["restore_s"],
              row["store_write_mb"], row["save_s"], row["out"], row["decode_tps"], row["finish"],
-             (" " + "+".join(row["calls"])) if row["calls"] else ""), flush=True)
+             (" " + "+".join(row["calls"])) if row["calls"] else "", row["prompt_s"], row["expert_mb"], row["expert_wait_s"], row["kept_reply"]), flush=True)
     return out
 
 

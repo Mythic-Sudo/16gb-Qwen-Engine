@@ -394,7 +394,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         PQ_ = dev_->alloc(P * qrow * 4); PK_ = dev_->alloc(P * nkv * hd * 4 + 4); PV_ = dev_->alloc(P * nkv * hdv * 4 + 4);
         PO_ = dev_->alloc(P * nh * hdv * 4 + 4); PCS_ = dev_->alloc(P * std::max(1, c.rope_dims) * 4);
         PPROJ_ = dev_->alloc(P * max_proj * 4); PZ_ = dev_->alloc(P * nv * dv * 4 + 4); PBA_ = dev_->alloc(P * 2 * nv * 4 + 4);
-        PO2_ = dev_->alloc(P * nv * dv * 4 + 4); PRL_ = dev_->alloc(PM * E * 4); PIDS_ = dev_->alloc(PK * 4);
+        PO2_ = dev_->alloc(P * nv * dv * 4 + 4); PRL_ = dev_->alloc(PM * E * 4); PRLG_ = dev_->alloc((size_t)std::min<size_t>(PM, kGuessRows) * E * 4); PIDS_ = dev_->alloc(PK * 4);
         PWTS_ = dev_->alloc(PK * 4); PSG_ = dev_->alloc(PM * 4);
         PHG_ = dev_->alloc(PK * 2 * max_ff * 4); PHU_ = dev_->alloc(PK * max_ff * 4); PHS_ = dev_->alloc(PK * max_ff * 4);
         PYS_ = dev_->alloc((PK + PM) * d * 4);
@@ -2288,6 +2288,12 @@ void GpuModel::moe_batch(int il, int nt) {
         const int E = c.n_expert, topk = c.n_expert_used;
         const uint32_t mode = c.router == "sigmoid_norm" ? 2u : c.router == "softmax" ? 1u : 0u;
         gemm(w.router, PB_, d, PRL_, 0, E, nt);
+        // a short prompt: guess the next MoE layer's experts from these rows with its own router
+        int gl = -1;
+        if (ecache_ && opt_.prefetch && gopt_.prefill_guess > 0 && (int64_t)nt * topk < 4 * E && nt <= (int)kGuessRows && PRLG_.bytes) {
+            for (int j = il + 1; j < c.n_layer; ++j) if (c.layers[j].moe()) { gl = j; break; }
+            if (gl >= 0) gemm(lw_[gl].router, PB_, d, PRLG_, 0, E, nt);
+        }
         if (gopt_.seq_kernels) {
             Launch l;
             l.fn = "router_topk_seq";
@@ -2340,6 +2346,22 @@ void GpuModel::moe_batch(int il, int nt) {
                 stats.expert_hits += hits;
                 stats.expert_misses += G - hits;
                 for (int e : es) held_.push_back({il, e});
+                if (b0 == 0 && gl >= 0) {
+                    // union of each row's top-k under the next layer's router; entered as guesses, so
+                    // they only take slots ranked below a fresh half access (the decode set stays)
+                    const float* rl = PRLG_.as<float>();
+                    std::vector<char> want((size_t)E, 0);
+                    std::vector<int> ix((size_t)E);
+                    for (int t = 0; t < nt; ++t) {
+                        const float* r = rl + (size_t)t * E;
+                        std::iota(ix.begin(), ix.end(), 0);
+                        std::partial_sort(ix.begin(), ix.begin() + topk, ix.end(), [&](int x, int y) { return r[x] > r[y]; });
+                        for (int q = 0; q < topk; ++q) want[(size_t)ix[(size_t)q]] = 1;
+                    }
+                    std::vector<int> gs;
+                    for (int e = 0; e < E; ++e) if (want[(size_t)e]) gs.push_back(e);
+                    ecache_->load_ahead(gl, gs, false, true);
+                }
                 if (b0 == 0 && nl >= 0 && opt_.prefetch && (int64_t)nt * topk >= 4 * E) {
                     std::vector<int> all((size_t)E);
                     std::iota(all.begin(), all.end(), 0);
@@ -2514,6 +2536,7 @@ bool GpuModel::fake_past(int n, int32_t tok) {
     }
     reset_state();
     snaps_.clear();
+    lin_trunc(0);
     cur_.assign(n, tok);
     return true;
 }
@@ -2568,6 +2591,7 @@ void GpuModel::restore(const Snapshot& s) {
             std::memcpy(iring_[il].host, s.qring.data() + at, iring_[il].bytes);
             at += iring_[il].bytes / 4;
         }
+    lin_trunc((size_t)s.pos);
     cur_.resize((size_t)s.pos);
 }
 

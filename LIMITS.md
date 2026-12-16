@@ -21,6 +21,9 @@
   need prompt attention about 2x faster and the other prompt work cut too (estimate).
 - Agent turn of 300 new tokens after 60k: about 3.0 s, of which about 1.35 s waits for SSD expert
   reads and about 1.6 s is device time. A turn that resends the same prefix reuses it (round 51).
+- Reply reuse (round 53): the next turn keeps the reply's own tokens only where the client's copy
+  spells the same bytes; a client that edits the reply (trims thinking, rewrites a tool call)
+  recomputes from the edit on.
 - Speculative decoding (prompt lookup or the model's MTP block) loses at 64k even with every draft
   right (round 48), so it is off by default. The sparse attention picker fails the quality gate.
 - The automatic cache size is calibrated on this model (peak = cache + about 2.3 GB at 64k context);

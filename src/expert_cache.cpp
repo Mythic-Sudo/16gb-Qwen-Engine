@@ -339,7 +339,7 @@ void ExpertCache::warm(int layer, int expert, double w, bool load) {
     io_cv_.notify_all();
 }
 
-void ExpertCache::load_ahead(int layer, const std::vector<int>& experts, bool hold) {
+void ExpertCache::load_ahead(int layer, const std::vector<int>& experts, bool hold, bool guess) {
     std::lock_guard<std::mutex> g(m_);
     const int c = layer_cls_[(size_t)layer];
     if (hold) {
@@ -350,8 +350,9 @@ void ExpertCache::load_ahead(int layer, const std::vector<int>& experts, bool ho
     for (int e : experts) {
         uint64_t k = CachePolicy::key(layer, e);
         if (pol_.find(k) >= 0) continue;
-        const int s = start_load(k, false);
+        const int s = start_load(k, guess);
         if (s < 0) break;  // nothing evictable left: stop, the demand path will load the rest
+        if (guess) ++prefetches_issued;
         if (hold) {
             pol_.pin(s);
             ahead_[k] = s;

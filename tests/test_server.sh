@@ -106,3 +106,31 @@ except urllib.error.HTTPError as e:
 print("test_server: ok" if not fails else f"test_server: {fails} FAILURES")
 sys.exit(1 if fails else 0)
 PY
+R=$?
+# round 53: a reply written in other tokens than the template's text gives comes back reused (stub
+# that generates 4-byte pieces)
+kill $PID 2>/dev/null; wait $PID 2>/dev/null
+QE_STUB_WORDS=1 ./build/qe-server --stub --port $PORT 2>/tmp/qe_server_test2.log &
+PID=$!
+for i in $(seq 50); do curl -s localhost:$PORT/health >/dev/null && break; sleep 0.1; done
+python3 - "$PORT" <<'PY2' || R=1
+import json, sys, urllib.request
+port = sys.argv[1]
+def post(body):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req).read())
+tools = [{"type": "function", "function": {"name": "read_file", "description": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}}}}]
+msgs = [{"role": "system", "content": "You are a helper."}, {"role": "user", "content": "CALL notes.txt"}]
+r1 = post({"model": "m", "messages": msgs, "tools": tools})
+m1 = r1["choices"][0]["message"]
+P1, G1 = r1["usage"]["prompt_tokens"], r1["usage"]["completion_tokens"]
+msgs.append({"role": "assistant", "content": m1.get("content") or "", "reasoning_content": m1.get("reasoning_content") or "", "tool_calls": m1.get("tool_calls")})
+msgs.append({"role": "tool", "tool_call_id": (m1.get("tool_calls") or [{}])[0].get("id", "x"), "content": "line one"})
+r2 = post({"model": "m", "messages": msgs, "tools": tools})
+c2 = r2["usage"]["prompt_tokens_details"]["cached_tokens"]
+ok = c2 >= P1 + G1
+print(("ok   " if ok else "FAIL ") + "the reply's own tokens are reused on the next turn (%d cached of %d + %d)" % (c2, P1, G1))
+sys.exit(0 if ok else 1)
+PY2
+exit $R
+

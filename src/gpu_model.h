@@ -31,7 +31,11 @@ struct GpuOptions {
     bool fuse_gr = true;      // run each gated-residual post step inside the next sublayer's norm launch
     bool dn_reg = true;       // prompt-chunk delta-net scan with the state in registers (false: threadgroup-memory dn_scan)
     int mma_attn = 8;         // prompt-chunk attention on the matrix units, query tokens per threadgroup (4 or 8; 0: off)
-    int prefill_ahead = 3;    // prompts: read the next N MoE layers' missing experts ahead (1 = round 51)
+    // round 53: short prompts (under 4 experts' worth of rows per expert): read the next MoE layer's
+    // likely experts while this layer runs, guessed with that layer's router on this layer's rows (as
+    // decode does per token). Only reads move; results are bit-identical. 0: off
+    int prefill_guess = 1;
+    int prefill_ahead = 1;    // prompts: read the next N MoE layers' missing experts ahead (round 52 Mac: 3 was slower)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
     int dec_splits = 256;     // long-context decode attention (attn_dec): about this many key chunks per kv head, 0 = off
@@ -72,6 +76,7 @@ public:
     uint64_t pipe_fills = 0;  // pipe_moe: MoE layers whose offsets were filled after their work was encoded
     uint64_t ev_services = 0;  // event_moe: MoE layers served by the host without a round trip
     double ev_wait_s = 0;      // event_moe: host time spent waiting for the GPU to reach a router
+    double io_wait_total() const override { return io_s; }
     double io_s = 0;     // host time blocked in the expert cache waiting for expert loads
 
 protected:
@@ -239,6 +244,8 @@ private:
     // prefill workspace (rows of the prompt chunk)
     int pchunk_ = 0;
     DBuf PX_, PA_, PB_, PT_, PQ_, PK_, PV_, PO_, PCS_, PPROJ_, PZ_, PBA_, PO2_, PRL_, PIDS_, PWTS_, PSG_;
+    static constexpr size_t kGuessRows = 128;
+    DBuf PRLG_;  // round 53: next MoE layer's router on this layer's rows (read guesses for short prompts)
     DBuf PHG_, PHU_, PHS_, PYS_, IDN_, GD_, XT_, XP_, GRP_, GOFF_;
     DBuf PDX_, PPO_, PPML_;  // chunk kernels: delta-net conv rows, attention partials
     DBuf PQH_;               // tensor-op prompt attention: query rows in half (attm_qh)

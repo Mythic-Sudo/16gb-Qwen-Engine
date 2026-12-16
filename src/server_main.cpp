@@ -64,6 +64,11 @@ public:
                      "\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>";
         reply_ = (closed ? "" : "The user said something. Let me think about it carefully step by step.</think>") + answer;
         replay_ = tokenize(reply_);
+        if (std::getenv("QE_STUB_WORDS")) {
+            // generate in 4-byte pieces: the next prompt's text is the same, its tokens are not
+            replay_.clear();
+            for (size_t i = 0; i < reply_.size(); i += 4) replay_.push_back(intern(reply_.substr(i, 4)));
+        }
         pos_ = 0;
         return s;
     }
@@ -99,11 +104,79 @@ struct ServerCfg {
     std::string model_name = "mac-mini-local";
     int default_max_tokens = 8192;
     std::string log_dir;  // --log-requests DIR: each request body is written there (for checking an agent's traffic)
+    bool keep_reply_tokens = true;  // --no-keep-reply-tokens: always use the template text's own tokens
+    int reply_checkpoints = 3;      // --reply-checkpoints N: reuse points kept while a reply is generated
 };
 
 // round 52: what the previous request's prompt was, to log where a new one departs from it
 static std::vector<int32_t> g_last_toks;
 static int32_t g_im_start = -1;
+// round 53: the engine's live tokens (the last prompt plus every token fed while answering it)
+static std::vector<int32_t> g_live;
+// and those of the last few chats (an agent's side request, then back to the chat)
+static std::vector<std::vector<int32_t>> g_lives;
+
+static void remember_live() {
+    if (g_live.empty()) return;
+    int best = -1;
+    size_t bl = 0;
+    for (size_t h = 0; h < g_lives.size(); ++h) {
+        size_t d = 0;
+        while (d < g_lives[h].size() && d < g_live.size() && g_lives[h][d] == g_live[d]) ++d;
+        if (d > bl) { bl = d; best = (int)h; }
+    }
+    // the same chat (it shares most of the older list): replace it
+    if (best >= 0 && bl * 2 >= std::min(g_lives[(size_t)best].size(), g_live.size())) g_lives.erase(g_lives.begin() + best);
+    g_lives.push_back(g_live);
+    if (g_lives.size() > 4) g_lives.erase(g_lives.begin());
+}
+
+// round 53: the model's own reply comes back in the next request as text, and the template's text
+// often splits into other tokens than the model wrote (or its whitespace differs after a control
+// token). A recurrent model cannot step back, so the first differing token used to cost the whole
+// reply again. Walk the live tokens and the new prompt's tokens from where they first differ while
+// their bytes agree and control tokens pair up one for one; at the furthest point where both lists
+// are on a token boundary, splice: the live tokens up to there, then the new prompt's own tokens.
+// The text the model sees is exactly the new prompt's text; only its split into tokens follows what
+// the model generated. Returns the number of live tokens kept (0: no gain).
+static size_t splice_live(Backend& be, const std::vector<int32_t>& live, std::vector<int32_t>* toks) {
+    const std::vector<int32_t>& C = *toks;
+    size_t d = 0;
+    while (d < live.size() && d < C.size() && live[d] == C[d]) ++d;
+    if (d == live.size() || d == C.size()) return 0;
+    size_t i = d, j = d, K = d, J = d;
+    std::string bl, bc;
+    for (size_t guard = 0; guard < 4 * (live.size() + C.size()) + 16; ++guard) {
+        if (bl.empty() && bc.empty()) {
+            K = i; J = j;
+            if (i == live.size() || j == C.size()) break;
+            const bool cl = be.is_control(live[i]), cc = be.is_control(C[j]);
+            if (cl || cc) {
+                if (cl && cc && live[i] == C[j]) { ++i; ++j; continue; }
+                break;
+            }
+            bl = be.token_text(live[i++]);
+            bc = be.token_text(C[j++]);
+            continue;
+        }
+        const size_t n = std::min(bl.size(), bc.size());
+        if (bl.compare(0, n, bc, 0, n) != 0) break;
+        bl.erase(0, n);
+        bc.erase(0, n);
+        if (!bl.empty()) {
+            if (j == C.size() || be.is_control(C[j])) break;
+            bc += be.token_text(C[j++]);
+        } else if (!bc.empty()) {
+            if (i == live.size() || be.is_control(live[i])) break;
+            bl += be.token_text(live[i++]);
+        }
+    }
+    if (K <= d) return 0;
+    std::vector<int32_t> out(live.begin(), live.begin() + (long)K);
+    out.insert(out.end(), C.begin() + (long)J, C.end());
+    toks->swap(out);
+    return K;
+}
 
 static std::string now_id() {
     static std::atomic<uint64_t> n{0};
@@ -224,6 +297,17 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         std::vector<int32_t> t = sg.special ? be.tokenize(sg.text) : be.tokenize_plain(sg.text);
         toks.insert(toks.end(), t.begin(), t.end());
     }
+    size_t kept_live = 0;
+    if (cfg.keep_reply_tokens) {
+        remember_live();
+        std::vector<int32_t> best;
+        for (const auto& h : g_lives) {
+            std::vector<int32_t> c = toks;
+            const size_t k = splice_live(be, h, &c);
+            if (k > kept_live) { kept_live = k; best.swap(c); }
+        }
+        if (kept_live) toks.swap(best);
+    }
     if ((int)toks.size() + 1 > be.context_size()) return send_error(w, 400, "prompt exceeds the context window");
     max_tokens = std::min(max_tokens, be.context_size() - (int)toks.size());
     if (!cfg.log_dir.empty()) {
@@ -245,12 +329,39 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         else std::snprintf(b, sizeof b, " | departs from the last prompt at %zu of %zu (message %d)", d, g_last_toks.size(), std::max(0, msg));
         departs = b;
         g_last_toks = toks;
+        // where it departs from the live tokens (prompt + reply), with the text around it: shows what
+        // still costs a recompute after the splice
+        size_t e = 0;
+        while (e < g_live.size() && e < toks.size() && g_live[e] == toks[e]) ++e;
+        if (!g_live.empty() && e < g_live.size() && e < toks.size()) {
+            auto txt = [&](const std::vector<int32_t>& v, size_t a) {
+                std::string r;
+                for (size_t q = a; q < v.size() && q < a + 12; ++q) r += be.token_text(v[q]);
+                std::string o;
+                for (unsigned char ch : r) {
+                    if (ch == '\n') o += "\\n";
+                    else if (ch == '"' || ch == '\\') { o += '\\'; o += (char)ch; }
+                    else if (ch < 32) o += '?';
+                    else o += (char)ch;
+                }
+                return o;
+            };
+            char b2[160];
+            std::snprintf(b2, sizeof b2, " | departs from the live tokens at %zu of %zu", e, g_live.size());
+            departs += b2;
+            departs += " (live \"" + txt(g_live, e) + "\" new \"" + txt(toks, e) + "\")";
+        } else if (!g_live.empty() && e == g_live.size()) {
+            departs += " | extends the live tokens";
+        }
+        if (kept_live) departs += " | kept " + std::to_string(kept_live) + " live tokens";
     }
+    g_live = toks;
     if (stream) be.set_abort([&w]() { return w.peer_closed(); });
     else be.set_abort(nullptr);
     PrefillStats ps = be.prefill(toks);
     be.set_abort(nullptr);
     if (ps.aborted) {
+        g_live.clear();
         std::fprintf(stderr, "[qe-server] prompt %d: client went away after %.1fs; the %s tokens done stay reusable\n", ps.prompt_tokens,
                      ps.seconds, "prompt");
         return;
@@ -306,7 +417,7 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     ToolCallParser tparse(tools);
     std::string all_reasoning, all_content, bytes_pending, held;
     std::vector<ToolCall> all_calls;
-    int n_gen = 0, n_think = 0;
+    int n_gen = 0, n_think = 0, n_ckpt = 0;
     const char* finish = "length";
     std::vector<int32_t> forced;
     if (think_budget > 0) forced = be.tokenize(fmt.think_close);
@@ -342,7 +453,11 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         if (be.is_eog(tok)) { finish = "stop"; break; }
         if (n_gen == 0) t_first = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         be.set_feed_room(max_tokens - n_gen - 1);  // feeds left after this one
+        // a reuse point before each control token of the reply (</think>, <tool_call>): the next
+        // request re-renders this reply and may differ from it right there
+        if (n_ckpt < cfg.reply_checkpoints && be.is_control(tok)) { be.checkpoint(); ++n_ckpt; }
         be.feed(tok);
+        g_live.push_back(tok);
         ++n_gen;
         bytes_pending += be.token_text(tok);
         size_t ok = utf8_complete(bytes_pending);
@@ -382,6 +497,8 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
                  ps.prompt_tokens, ps.reused_tokens, ps.source.c_str(), ttft,
                  ps.seconds > 0 ? (ps.prompt_tokens - ps.reused_tokens) / ps.seconds : 0.0, n_gen,
                  decode_s > 0 && n_gen > 1 ? (n_gen - 1) / decode_s : 0.0, (int)all_calls.size(), finish, departs.c_str());
+    if (ps.expert_bytes) std::fprintf(stderr, " | prompt read %.0f MB of experts (%llu loads), waited %.2fs", ps.expert_bytes / 1e6,
+                                      (unsigned long long)ps.expert_loads, ps.io_wait_s);
     if (ps.disk_read || ps.disk_written)
         std::fprintf(stderr, " | store: read %.0f MB in %.3fs, wrote %d prefix%s %.0f MB in %.3fs", ps.disk_read / 1e6, ps.restore_s, ps.saves,
                      ps.saves == 1 ? "" : "es", ps.disk_written / 1e6, ps.save_s);
@@ -406,6 +523,10 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     timings.set("store_restore_s", JValue::num(ps.restore_s));
     timings.set("store_written_mb", JValue::num(ps.disk_written / 1e6));
     timings.set("store_save_s", JValue::num(ps.save_s));
+    timings.set("expert_read_mb", JValue::num(ps.expert_bytes / 1e6));
+    timings.set("expert_loads", JValue::num((double)ps.expert_loads));
+    timings.set("expert_wait_s", JValue::num(ps.io_wait_s));
+    timings.set("kept_reply_tokens", JValue::num((double)kept_live));
     timings.set("decode_tps", JValue::num(decode_s > 0 && n_gen > 1 ? (n_gen - 1) / decode_s : 0.0));
     if (stream) {
         JValue c = base_chunk();
@@ -515,6 +636,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-fast-q6k") gopt.fast_q6k = false;
         else if (a == "--no-overlap-io") gopt.overlap_io = false;
         else if (a == "--prefill-ahead" && i + 1 < argc) gopt.prefill_ahead = std::atoi(argv[++i]);
+        else if (a == "--prefill-guess" && i + 1 < argc) gopt.prefill_guess = std::atoi(argv[++i]);
+        else if (a == "--no-keep-reply-tokens") cfg.keep_reply_tokens = false;
+        else if (a == "--reply-checkpoints" && i + 1 < argc) cfg.reply_checkpoints = std::atoi(argv[++i]);
         else if (a == "--gemv1-rows") gopt.gemv1_rows = std::atoi(next().c_str());
         else if (a == "--no-flash-attn") gopt.flash_attn = false;
         else if (a == "--flash-chunk") gopt.flash_chunk = std::atoi(next().c_str());
@@ -538,6 +662,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-prefetch") copt.prefetch = false;
         else if (a == "--no-prefill-demote") copt.prefill_demote = false;
         else if (a == "--tail-warm") copt.tail_warm = std::atoi(next().c_str());
+        else if (a == "--tail-tokens") copt.tail_tokens = std::atoi(next().c_str());
         else if (a == "--tensor-gemm2") gopt.tensor_gemm2 = std::atoi(next().c_str());
         else if (a == "--eg-parallel") gopt.eg_parallel = std::atoi(next().c_str());
         else if (a == "--eg-readers") gopt.eg_readers = std::atoi(next().c_str());
@@ -553,7 +678,7 @@ int main(int argc, char** argv) {
         else if (a == "--abort-every") copt.abort_every = std::atoi(next().c_str());
         else if (a == "--log-requests") cfg.log_dir = next();
         else if (a == "--qos") thread_qos_level() = std::atoi(next().c_str());
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm -1|0|N] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 1] [--prefill-guess 1|0] [--no-keep-reply-tokens] [--reply-checkpoints 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm -1|0|N] [--tail-tokens 256] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR]\n", a.c_str()); return 1; }
     }
     apply_thread_qos();
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it

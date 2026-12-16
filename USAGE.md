@@ -80,9 +80,20 @@ reloads the shared part instead of recomputing it. Restored state gives bit-iden
 - `--abort-every N` (8192): a streamed prompt stops at the next N-token step once the client hangs up
 - `--log-requests DIR`: writes every request body as JSON (to see why a prompt was not reused);
   each request's log line already says where its prompt departs from the last one
-- `--prefill-ahead N` (3): prompts read the next N MoE layers' missing experts ahead
+- `--prefill-ahead N` (1): prompts read the next N MoE layers' missing experts ahead (round 52: 3 slower)
+- `--prefill-guess 1|0` (1): prompts under 128 tokens read the next layer's experts from a router guess
+- `--no-keep-reply-tokens`: rebuild each prompt from the request's text only (default: the reply's own
+  tokens are kept where the request spells the same text, so the next turn reuses the whole reply)
+- `--reply-checkpoints N` (3): checkpoints taken inside each reply, at control tokens
+- `--tail-warm N`, `--tail-tokens N` (256): after a prompt, rank (0) or also read (N per layer) the
+  experts the last tail-tokens prompt tokens chose most
+- timings also carry `expert_read_mb`, `expert_loads`, `expert_wait_s`, `kept_reply_tokens`
 - responses carry `timings.cache_source` (none, live, memory, disk) and the store's read and write
   times; `usage.prompt_tokens_details.cached_tokens` counts reused tokens
+
+## Round 53 run
+
+    git pull && ./run_round53.sh /path/to/model-00001-of-00002.gguf
 
 ## Round 50 run (the final round; holds round 49)
 

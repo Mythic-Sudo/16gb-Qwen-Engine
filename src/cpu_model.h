@@ -10,6 +10,7 @@
 #include "tokenizer.h"
 #include <functional>
 #include <memory>
+#include <cstdlib>
 #include <random>
 
 namespace qe {
@@ -37,6 +38,7 @@ struct CpuOptions {
     int tail_warm = -1;           // after a prompt (with demote): -1 off; 0 = keep the experts the prompt's last
                                   // 256 tokens used ranked above the rest; N > 0 = also read up to N of the
                                   // most used missing ones per layer in the background
+    int tail_tokens = 256;        // round 53: prompt tokens whose expert choices tail_warm counts (the last N)
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
     // round 52: prompt prefixes on the SSD (prefix_store.h). prefix_gb 0: off. Saved at the end of the
     // first message (system prompt and tools) when it is at least prefix_min tokens, then at message
@@ -82,6 +84,9 @@ public:
     std::vector<int32_t> tokenize_plain(const std::string& text) override { return tok_.encode(text, false); }
     std::string token_text(int32_t t) override { return tok_.token_bytes(t); }
     bool is_eog(int32_t t) override { return tok_.is_eog(t); }
+    bool is_control(int32_t t) override { return tok_.is_special(t); }
+    void checkpoint() override { take_snapshot(); }
+    virtual double io_wait_total() const { return 0; }
     PrefillStats prefill(const std::vector<int32_t>& tokens) override;
     int32_t sample(const SampleParams& p) override;
     void feed(int32_t tok) override;
@@ -246,6 +251,18 @@ protected:
     std::vector<int32_t> user_seq_;  // the tokens after it that start a user message
     std::string model_path_;
     std::function<bool()> abort_;
+    // round 53: lineage of the live KV rows [0, cur_.size()) (see prefix_store.h). lin_cut_ is the lowest
+    // position cur_ was cut back to since the last lin_sync (rows from there on were recomputed);
+    // lin_open_: the last segment is this process's own uninterrupted computation and may grow.
+    Lineage lin_;
+    size_t lin_cut_ = (size_t)-1;
+    bool lin_open_ = false;
+    size_t restore_kept_ = 0;
+    size_t prompt_end_ = 0;  // length of the last prompt (reply checkpoints lie past it)  // live rows the last store restore kept
+    void lin_trunc(size_t t) { lin_cut_ = std::min(lin_cut_, t); }
+    void lin_sync();
+    const bool partition_noise_ = std::getenv("QE_PARTITION_NOISE") != nullptr;
+    void add_partition_noise(int p0, int n);
 
     CpuOptions opt_;
     GGUFFile file_;

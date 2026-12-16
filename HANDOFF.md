@@ -4,6 +4,16 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
+### Round 53 (unmeasured on Metal until its summary)
+
+- Store restores bit-identical (pass history per row), router-guessed reads for short prompts,
+  read-ahead back to 1, the reply's own tokens kept across turns, per-request expert read stats,
+  `--tail-tokens`. See RESULTS iteration 134.
+- Run `./run_round53.sh`. Keep `--prefill-guess 1` if 16k agent turns are not slower than 0 and ids
+  match. Make `--tail-warm 32 --tail-tokens 4096` the default only if decode after the 60k prompt is
+  faster with the same ids. Splits 512 vs 256 at 64k: default only if faster with same ids.
+- Next: use the 64k kernel profile to pick the decode kernel to rework.
+
 ### Round 52 (work reopened 2026-12-16 for agent turns; unmeasured on Metal until its summary)
 
 - Prompt reuse across chats, side requests and restarts: SSD prefix store (src/prefix_store.cpp,

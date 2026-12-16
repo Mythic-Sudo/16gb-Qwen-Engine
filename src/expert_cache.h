@@ -86,7 +86,8 @@ public:
     // prefill: queue loads (not guesses) for experts the next layer will need, without waiting
     // hold: keep each started read pinned until acquire_many takes it (or release_ahead), so a read
     // started several layers early is not evicted by the reads in between (round 52)
-    void load_ahead(int layer, const std::vector<int>& experts, bool hold = false);
+    // guess: enter as prefetch guesses (take only slots ranked below a fresh half access)
+    void load_ahead(int layer, const std::vector<int>& experts, bool hold = false, bool guess = false);
     void release_ahead();
     void step() { std::lock_guard<std::mutex> g(m_); pol_.tick(); }
     // after a prompt: cap every resident entry's score at s accesses, so next-layer guesses in decode

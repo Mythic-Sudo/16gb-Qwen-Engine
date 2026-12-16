@@ -181,6 +181,12 @@ library. Python is used for tooling and tests only.
 - Stopping a request's work when the client disconnects: general web-server practice; own code.
 - Reading several layers of expert weights ahead in a prompt, pinned until used: deeper I/O
   pipelining, a general systems idea; own code.
+- Guessing the next layer's experts by running its router on the current layer's input: expert
+  prefetching from MoE offloading papers (e.g. the "pre-gated" / lookahead-router idea); own code.
+- Keeping the generated tokens of a reply instead of re-tokenizing the client's copy: avoids the
+  known token-healing / retokenization mismatch of chat servers; own code.
+- Tagging cached rows with the computation that produced them, so only bit-identical rows are
+  reused: a general cache-validity idea; own code.
 
 ## Assumptions (to be checked against the round 1 dump)
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
@@ -15,7 +16,29 @@
 
 namespace qe {
 
-static const char kMagic[8] = {'Q', 'E', 'P', 'F', 'X', '0', '0', '2'};
+static const char kMagic[8] = {'Q', 'E', 'P', 'F', 'X', '0', '0', '3'};
+
+size_t lin_common(const Lineage& a, const Lineage& b) {
+    size_t at = 0;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        if (a[i].second != b[i].second) return (size_t)at;
+        if (a[i].first != b[i].first) return (size_t)std::min(a[i].first, b[i].first);
+        at = (size_t)a[i].first;
+    }
+    return at;
+}
+
+Lineage lin_prefix(const Lineage& a, size_t n) {
+    Lineage r;
+    for (const auto& s : a) {
+        if (n == 0) break;
+        const uint64_t start = r.empty() ? 0 : r.back().first;
+        if (start >= n) break;
+        r.push_back({std::min<uint64_t>(s.first, n), s.second});
+        if (s.first >= n) break;
+    }
+    return r;
+}
 
 static double wall_now() {
     struct timeval tv;
@@ -110,6 +133,13 @@ bool PrefixStore::read_header(const std::string& path, Entry* e, std::vector<uin
         e->toks.resize((size_t)n);
         if (::pread(fd, e->toks.data(), (size_t)n * 4, (off_t)off) != (ssize_t)n * 4) break;
         off += (uint64_t)n * 4;
+        uint64_t nl = 0;
+        if (::pread(fd, &nl, 8, (off_t)off) != 8 || nl == 0 || nl > (1u << 20)) break;
+        off += 8;
+        e->lin.resize((size_t)nl);
+        if (::pread(fd, e->lin.data(), nl * 16, (off_t)off) != (ssize_t)(nl * 16)) break;
+        off += nl * 16;
+        if (e->lin.back().first != (uint64_t)n) break;
         e->id = id; e->parent = parent; e->n0 = n0; e->n = n; e->path = path;
         if (part_n) *part_n = pn;
         if (hdr_bytes) *hdr_bytes = off;
@@ -117,6 +147,51 @@ bool PrefixStore::read_header(const std::string& path, Entry* e, std::vector<uin
     } while (false);
     ::close(fd);
     return ok;
+}
+
+// folders written by an older version of this store (another file layout) can never be read again:
+// remove them so they do not hold SSD space. A folder counts only if its fingerprint.txt names this
+// store ("qe-prefix vK|") with a lower K; its .qep/.tmp files and that note are all it holds.
+static void drop_old_versions(const std::string& base, const std::string& fingerprint) {
+    auto version = [](const std::string& f) -> int {
+        if (f.compare(0, 11, "qe-prefix v") != 0) return -1;
+        return std::atoi(f.c_str() + 11);
+    };
+    const int mine = version(fingerprint);
+    if (mine <= 0) return;
+    DIR* d = ::opendir(base.c_str());
+    if (!d) return;
+    std::vector<std::string> sub;
+    while (dirent* de = ::readdir(d)) {
+        std::string nm = de->d_name;
+        if (nm.size() == 16 && nm.find_first_not_of("0123456789abcdef") == std::string::npos) sub.push_back(base + "/" + nm);
+    }
+    ::closedir(d);
+    for (const std::string& p : sub) {
+        FILE* f = std::fopen((p + "/fingerprint.txt").c_str(), "r");
+        if (!f) continue;
+        char buf[64] = {0};
+        const bool got = std::fgets(buf, sizeof buf, f) != nullptr;
+        std::fclose(f);
+        const int v = got ? version(buf) : -1;
+        if (v < 0 || v >= mine) continue;
+        DIR* e = ::opendir(p.c_str());
+        if (!e) continue;
+        bool only_ours = true;
+        std::vector<std::string> files;
+        while (dirent* fe = ::readdir(e)) {
+            std::string nm = fe->d_name;
+            if (nm == "." || nm == "..") continue;
+            const bool ours = nm == "fingerprint.txt" || (nm.size() > 4 && (nm.compare(nm.size() - 4, 4, ".qep") == 0 ||
+                                                                           nm.compare(nm.size() - 4, 4, ".tmp") == 0));
+            if (!ours) { only_ours = false; break; }
+            files.push_back(p + "/" + nm);
+        }
+        ::closedir(e);
+        if (!only_ours) continue;
+        for (const std::string& fp : files) ::unlink(fp.c_str());
+        ::rmdir(p.c_str());
+    }
 }
 
 bool PrefixStore::open(const std::string& dir, const std::string& fingerprint, double budget_gb, const std::vector<size_t>& rows,
@@ -127,6 +202,7 @@ bool PrefixStore::open(const std::string& dir, const std::string& fingerprint, d
     budget_ = (uint64_t)(budget_gb * 1e9);
     char hx[24];
     std::snprintf(hx, sizeof hx, "%016llx", (unsigned long long)fnv1a(fingerprint));
+    drop_old_versions(dir, fingerprint);
     dir_ = dir + "/" + hx;
     if (!mkdirs(dir_)) { if (err) *err = "cannot create " + dir_; return false; }
     {   // what the folder is for (the hash names the model and the engine's state layout)
@@ -159,7 +235,8 @@ bool PrefixStore::open(const std::string& dir, const std::string& fingerprint, d
             if (e.parent) {
                 int pi = index_of(e.parent);
                 good = pi >= 0 && ents_[(size_t)pi].n == e.n0 &&
-                       std::equal(ents_[(size_t)pi].toks.begin(), ents_[(size_t)pi].toks.end(), e.toks.begin());
+                       std::equal(ents_[(size_t)pi].toks.begin(), ents_[(size_t)pi].toks.end(), e.toks.begin()) &&
+                       lin_common(ents_[(size_t)pi].lin, e.lin) >= (size_t)e.n0;
             } else {
                 good = e.n0 == 0;
             }
@@ -224,13 +301,24 @@ void PrefixStore::evict(uint64_t incoming) {
     }
 }
 
-uint64_t PrefixStore::save(const int32_t* toks, int n, const std::vector<const std::vector<float>*>& parts, const KvRows& kv) {
+uint64_t PrefixStore::save(const int32_t* toks, int n, const Lineage& lin_all, const std::vector<const std::vector<float>*>& parts,
+                           const KvRows& kv) {
     if (!on_ || n <= 0 || has(toks, (size_t)n)) return 0;
-    const int pi = find(toks, (size_t)n, (size_t)n - 1);
+    const Lineage lin = lin_prefix(lin_all, (size_t)n);
+    if (lin.empty() || lin.back().first != (uint64_t)n) return 0;  // rows of unknown origin
+    // parent: the longest saved prefix whose rows are these rows bit for bit
+    int pi = -1;
+    for (size_t i = 0; i < ents_.size(); ++i) {
+        const Entry& c = ents_[i];
+        if (c.n >= n || (pi >= 0 && c.n <= ents_[(size_t)pi].n)) continue;
+        if (std::memcmp(c.toks.data(), toks, (size_t)c.n * 4) != 0) continue;
+        if (lin_common(c.lin, lin) < (size_t)c.n) continue;
+        pi = (int)i;
+    }
     const int n0 = pi >= 0 ? ents_[(size_t)pi].n : 0;
     const uint64_t pid = pi >= 0 ? ents_[(size_t)pi].id : 0;
     const size_t nk = rows_.size() / 4;
-    uint64_t hdr = 40 + parts.size() * 8 + rows_.size() * 8 + (uint64_t)n * 4, body = 0;
+    uint64_t hdr = 40 + parts.size() * 8 + rows_.size() * 8 + (uint64_t)n * 4 + 8 + lin.size() * 16, body = 0;
     for (auto* p : parts) body += p->size() * 4;
     for (size_t r : rows_) body += (uint64_t)(n - n0) * r;
     const uint64_t total = hdr + body;
@@ -250,6 +338,7 @@ uint64_t PrefixStore::save(const int32_t* toks, int n, const std::vector<const s
     e.n0 = n0;
     e.n = n;
     e.toks.assign(toks, toks + n);
+    e.lin = lin;
     char nm[40];
     std::snprintf(nm, sizeof nm, "/%llu", (unsigned long long)e.id);
     e.path = dir_ + nm + ".qep";
@@ -272,6 +361,13 @@ uint64_t PrefixStore::save(const int32_t* toks, int n, const std::vector<const s
     for (auto* p : parts) { uint64_t c = p->size(); std::memcpy(q + off, &c, 8); off += 8; }
     for (size_t r : rows_) { uint64_t c = r; std::memcpy(q + off, &c, 8); off += 8; }
     std::memcpy(q + off, toks, (size_t)n * 4);
+    off += (uint64_t)n * 4;
+    {
+        uint64_t nl = lin.size();
+        std::memcpy(q + off, &nl, 8);
+        off += 8;
+        std::memcpy(q + off, lin.data(), lin.size() * 16);
+    }
     std::vector<IoJob> jobs;
     jobs.push_back({0, (size_t)hdr, h.data()});
     off = hdr;

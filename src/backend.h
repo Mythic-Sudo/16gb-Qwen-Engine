@@ -27,6 +27,9 @@ struct PrefillStats {
     uint64_t disk_read = 0, disk_written = 0;
     int saves = 0;
     bool aborted = false;
+    // round 53: expert reads during this prompt (loads started, bytes, host time blocked waiting)
+    uint64_t expert_loads = 0, expert_bytes = 0;
+    double io_wait_s = 0;
 };
 
 class Backend {
@@ -50,6 +53,11 @@ public:
     // checked between prompt pieces; returning true stops the prompt early (prefill then returns
     // with aborted set and no logits)
     virtual void set_abort(std::function<bool()>) {}
+    // round 53: a control token (<|im_start|>, </think>, <tool_call> and the like)
+    virtual bool is_control(int32_t) { return false; }
+    // round 53: keep the state at the current end as a reuse point (a recurrent model cannot step
+    // back, so the next prompt that departs from this reply inside it resumes from the last such point)
+    virtual void checkpoint() {}
 };
 
 }  // namespace qe

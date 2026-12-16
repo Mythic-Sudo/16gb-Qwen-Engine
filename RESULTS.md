@@ -637,6 +637,43 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 134 (round 53, unmeasured on Metal): faster turns, bit-identical restores, decode after long prompts
+
+- Round 52 on the Mac (from the coordinator's relay): OpenBot-shaped new chat 1.84 s from the SSD
+  store (about 35 s before), next turns 0.8 to 3.7 s, back to an earlier chat 1.46 s, repeat 0.09 s,
+  after a restart 3.67 s; 64k decode 23.7 t/s, 19.8 after a real 60k prompt; 60k prompt 390 t/s,
+  16k 546; read-ahead 3 slower than 1. Faults: the store's restored logits were not bit-identical
+  (max diff 0.0115, same top token), prefix-test exited 2, the server's peak memory read 0.
+- Cause of the restore mismatch: a prompt's rows depend in their last bits on how it was split
+  into passes (kernel choice and spans), so rows of the same tokens computed in other passes differ
+  slightly. Reproduced here with a test aid (QE_PARTITION_NOISE scales each pass's rows by a factor
+  that depends on the pass): without the fix, restored logits differ by 5.4e-6 on the CPU, the
+  pattern seen on the Mac.
+- 134a: rows carry their pass history (segments of row ranges with a stream id). The store keeps
+  it per entry; a restore keeps live rows only where history matches, and an entry chains to a
+  parent only when the parent's rows came from the same passes. Store format v3 (old folders of
+  earlier versions are removed). With the noise aid: bit-identical on the CPU and the GPU shim.
+- 134b: short prompts read the next layer's experts ahead from a router guess (the next layer's
+  router run on this layer's input, the union of each token's top 8). Round 52 had no read-ahead
+  for prompts under 128 tokens, which is most agent turns. `--prefill-guess 1` (default; 0 off).
+  Toy model on the shim with a tiny cache: same ids, guessed reads 19 issued, 18 used.
+- 134c: read-ahead back to 1 layer (round 52: 3 was slower).
+- 134d: the server keeps the reply's own tokens. A client sends the reply back as text, which the
+  template tokenizes differently from what the model wrote (thinking text, tool-call arguments), so
+  the next turn diverged inside the reply and recomputed it. Now the next prompt is spliced onto the
+  live tokens at the furthest point where both spell the same bytes with the same control tokens;
+  up to 3 checkpoints inside each reply (at control tokens) and the furthest checkpoint inside the
+  prompt are saved. Stub test: turn 2 reused 776 of 776 (720 without). `--no-keep-reply-tokens`.
+- 134e: per-request expert reads (MB, loads, wait) in timings and the log line.
+- 134f: `--tail-tokens N` (256): how many last prompt tokens `--tail-warm` counts. Round 53 times
+  `--tail-warm 32 --tail-tokens 4096` on the decode after a real 60k prompt (a cache policy only:
+  same ids on the toy model with off, 0 and 32).
+- Run script: server peak memory fixed (the stop killed /usr/bin/time too), failed steps name
+  their command, 64k decode with 512 attention splits, kernel profile at 64k.
+- Checks here: protocol test (incl. reply-token reuse), GPU glue, kernel names, chat template,
+  tokenizer, GGUF; shim ids identical to round 52 on 3 toy models; prefix-test bitwise on CPU and
+  shim, with and without the noise aid; toy OpenBot test 5 of 5.
+
 ## Iteration 133 (round 52, unmeasured on Metal): agent turns and new messages
 
 - Why turns and new messages were slow (reading of the server code; OpenBot traffic not yet logged):
