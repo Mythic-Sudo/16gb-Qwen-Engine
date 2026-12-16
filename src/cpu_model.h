@@ -22,7 +22,8 @@ struct CpuOptions {
     double mem_budget_gb = 10;    // peak RSS target used by the automatic cache size
     bool prefetch = true;         // with the slot cache: predict next layer's experts
     int prefetch_k = 0;           // next-layer guesses loaded per MoE layer in decode (0 = top-k)
-    int cache_classes = 1;        // round 44: expert slot size classes (1 = one slot size, the largest expert)
+    float prefetch_p = 0;         // round 45: skip a guess whose softmax share of the guessed router logits is below this
+    int cache_classes = 3;        // round 44: expert slot size classes (1 = one slot size, the largest expert); default 3 since round 45
     int prefetch2 = 0;            // round 43: also guess this many experts of the MoE layer after next (device decode)
     int prefetch_queue = 2;       // guesses allowed to wait in the read queue
     int io_threads = 8;           // expert read threads
@@ -52,7 +53,7 @@ struct ForwardStats {
     uint64_t tokens = 0;
     uint64_t expert_hits = 0, expert_misses = 0, prefetch_used = 0;
     // next-layer prediction quality (with trace_routing): ids of the real top-k found in the guess's top-k / top-(k+4)
-    uint64_t pred_hit_k = 0, pred_hit_k12 = 0, pred_total = 0, pred2_hit_k = 0, pred2_total = 0;
+    uint64_t pred_hit_k = 0, pred_hit_k12 = 0, pred_total = 0, pred2_hit_k = 0, pred2_total = 0, guess_skipped = 0;
     double seconds = 0;
     // speculative decoding: verify passes, draft tokens proposed, draft tokens accepted, re-runs after a rejection
     uint64_t spec_passes = 0, spec_drafted = 0, spec_accepted = 0, spec_reruns = 0;

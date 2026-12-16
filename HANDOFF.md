@@ -13,6 +13,11 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 45: --cache-classes 3 default (round 44 measured). --prefetch-p P skips next-layer guesses
+  whose softmax share of the guessed logits is under P (stats.guess_skipped). qe run
+  --draft-oracle-file F (ids from the first prompt token; the fake past is put in front) and
+  --oracle-acc A (changes about 1-A of the drafts) time speculative decoding for a draft source of
+  a given quality. Note: qe run defaults to --spec 4; arg_after takes the first copy of a flag.
 - Round 44: --cache-classes N gives the expert cache N slot sizes (up to N caps chosen to cut
   padding; each MoE layer uses the smallest cap that fits its experts). CachePolicy keeps free and
   evictable lists per class; ExpertCache::layer_slots(il) replaces slot_bytes(). Same slots per

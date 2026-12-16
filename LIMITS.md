@@ -22,6 +22,9 @@ These are facts about the code, not estimates.
   Round 42 measured it at 64k depth: nll +0.009 with 2048 keys, +0.012 with 8192 and 16384, and
   choices that are not near-ties change. Wider budgets do not help, so the reading of the picker is
   likely wrong. It stays off.
+- Black-box reference ids are not available: the installed llama-server (build 12774) stops with
+  "unknown pre-tokenizer type: 'qwen4'" (round 44). Correctness rests on the CPU engine, the
+  shim and the perplexity checks.
 - Gated residual streams and the n-gram memory run on the host CPU between device steps. Decode
   pays several syncs per layer for them, so round 6 decode speed is not representative.
 - Prefill on this layout falls back to token-by-token; the layer-major chunk path does not

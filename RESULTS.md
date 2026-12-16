@@ -637,6 +637,20 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 125 (round 45, unmeasured on Metal)
+
+- Round 44 measured (64k depth, 512 forced real-text tokens): 6.5 GB 1 class 23.8 t/s (4800 slots),
+  2 classes 24.5 (5200), 3 classes 24.7 (5320, peak 8.38 GB), 7.0 GB 3 classes 24.9 (5760, peak
+  8.89), 7.5 GB 1 class 24.6; all same ids. After a real 60k prompt with 3 classes 16.7 t/s (59.9 ms:
+  busy 41.6, reads 17.0; round 43: 14.3). 60k prompt 406 t/s; agent turns +300 3.05 s, +2000 7.69 s;
+  ppl 2.74 (nll 1.0082, same); peak 8.92 GB. Short decode 24.8 (1 class) vs 22.4 (3 classes), busy
+  26.8 vs 32.0; rechecked in round 45. llama-server cannot load the model (unknown pre-tokenizer).
+- 125: `--cache-classes 3` default. `--prefetch-p`. `--draft-oracle-file`, `--oracle-acc`.
+  Shim: same ids (default, split-class hook with evictions and --prefetch-p 0.1), ppl 5.95202;
+  oracle drafts at 100% and about 50% right give the same ids as no drafts.
+- Round 45 script: real 16k prompt + 512 forced tokens with guess variants; one-draft speculative
+  timing at 64k; cache_sim sweep on the recorded routing.
+
 ## Iteration 124 (round 44, unmeasured on Metal)
 
 - Round 42 measured: dense 64k decode 23.5 t/s; picker at 8192 keys 28.0, 16384 keys 26.5. 64k-depth

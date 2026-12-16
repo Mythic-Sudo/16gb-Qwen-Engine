@@ -39,6 +39,15 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 45 run (round 44 runs on its own)
+
+    git pull && ./run_round45.sh /path/to/model-00001-of-00002.gguf
+
+Decode after a real 16k prompt on 512 tokens of real text (4 / 6 guesses, `--prefetch-p`, no
+guesses, 7.0 GB cache), one-draft speculative timing at 64k with drafts from a list
+(`--draft-oracle-file F --oracle-acc A`), and a cache policy simulation on the recorded routing.
+`--cache-classes 3` is now the default. About 10 minutes, an estimate.
+
 ## Round 44 run (round 43 runs on its own)
 
     git pull && ./run_round44.sh /path/to/model-00001-of-00002.gguf

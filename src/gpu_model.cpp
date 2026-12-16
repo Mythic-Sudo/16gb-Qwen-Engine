@@ -1739,8 +1739,21 @@ std::vector<int> GpuModel::moe_route_host(int il, int nl) {
         const int npf = std::min(E, opt_.prefetch_k > 0 ? opt_.prefetch_k : topk);
         const int keep = std::min(E, std::max(topk + 4, npf));
         const std::vector<int> ni = top(pred_logits_.as<float>() + E, keep);
-        if (ecache_ && opt_.prefetch)
-            for (int j = 0; j < npf; ++j) ecache_->prefetch(nl, ni[j]);
+        if (ecache_ && opt_.prefetch) {
+            // round 45: a guess the router is unsure of costs SSD time the real misses need
+            float thr = -1e30f;
+            if (opt_.prefetch_p > 0) {
+                const float* rn = pred_logits_.as<float>() + E;
+                const float mx = rn[ni[0]];
+                double z = 0;
+                for (int e = 0; e < E; ++e) z += std::exp((double)rn[e] - mx);
+                thr = mx + (float)std::log(opt_.prefetch_p * z);  // p_j >= P  <=>  logit_j >= mx + log(P * z)
+            }
+            for (int j = 0; j < npf; ++j) {
+                if (pred_logits_.as<float>()[E + ni[j]] < thr) { ++stats.guess_skipped; continue; }
+                ecache_->prefetch(nl, ni[j]);
+            }
+        }
         if ((ecache_ && opt_.prefetch) || trace_routing) guess1_[(size_t)nl].assign(ni.begin(), ni.begin() + std::min(keep, topk + 4));
         const int nl2 = (ecache_ && opt_.prefetch && opt_.prefetch2 > 0) ? next_moe_layer(nl) : -1;
         if (nl2 >= 0) {
