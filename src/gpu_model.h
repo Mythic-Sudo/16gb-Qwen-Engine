@@ -85,7 +85,7 @@ protected:
     void forward_batch(const int32_t* toks, int n, int pos0) override;
     void reset_state() override;
     void restore(const Snapshot& s) override;
-    Snapshot capture() override;
+    void capture_into(Snapshot& s) override;
     size_t kv_row_bytes(int il, int w) const override;
     uint8_t* kv_rows(int il, int w, int p0, int cnt) override;
     void forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) override;

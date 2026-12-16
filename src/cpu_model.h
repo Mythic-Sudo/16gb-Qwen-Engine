@@ -243,7 +243,9 @@ protected:
     void ple_begin(int32_t tok, const float* x);
     void ple_apply(int il, float* res, int rows);
     virtual void restore(const Snapshot& s);
-    virtual Snapshot capture();  // recurrent state at cur_.size()
+    Snapshot capture() { Snapshot s; capture_into(s); return s; }  // recurrent state at cur_.size()
+    // round 55: fill s, reusing its buffers (a dropped checkpoint's memory: no new pages, no page faults)
+    virtual void capture_into(Snapshot& s);
     void take_snapshot();
     // round 52: KV rows of attention layer il, array w (0 K, 1 V, 2 K scales, 3 V scales): bytes per
     // position (0: not stored as rows) and a pointer to cnt rows from p0 (storage grown to fit)

@@ -1350,29 +1350,32 @@ int32_t CpuModel::mtp_draft(const MtpVariant& v, int vi, int32_t next, int pos, 
 }
 
 // ---------------------------------------------------------------- state, prefix reuse, sampling
-CpuModel::Snapshot CpuModel::capture() {
-    Snapshot s;
+void CpuModel::capture_into(Snapshot& s) {
     s.pos = (int)cur_.size();
     s.delta = ds_;
     s.eg = eg_ring_;
+    s.qring.clear();
     for (int il = 0; il < cfg_.n_layer; ++il)
         if (qsa_at(il) && !kv_[il].iring.empty()) s.qring.insert(s.qring.end(), kv_[il].iring.begin(), kv_[il].iring.end());
-    return s;
 }
 
 void CpuModel::take_snapshot() {
     for (auto& o : snaps_) if (o.pos == (int)cur_.size()) return;
-    snaps_.push_back(capture());
-    if ((int)snaps_.size() > opt_.max_snapshots) {
+    Snapshot s;
+    if ((int)snaps_.size() + 1 > opt_.max_snapshots && !snaps_.empty()) {
         // round 54: drop the oldest checkpoint inside a reply first (keeping the newest one), so the
         // checkpoints inside the prompt survive (the next turn re-renders the reply and diverges inside
         // it; round 53 Mac: going back to an earlier chat found only the shared prefix)
-        int drop = 0, nrep = 0, first_rep = -1;
+        // round 55: the dropped checkpoint's buffers take the new one (about 70 MB not allocated anew)
+        int drop = 0, nrep = cur_.size() > prompt_end_ ? 1 : 0, first_rep = -1;
         for (int i = 0; i < (int)snaps_.size(); ++i)
             if ((size_t)snaps_[i].pos > prompt_end_) { if (first_rep < 0) first_rep = i; ++nrep; }
-        if (nrep >= 2) drop = first_rep;
+        if (nrep >= 2 && first_rep >= 0) drop = first_rep;
+        s = std::move(snaps_[(size_t)drop]);
         snaps_.erase(snaps_.begin() + drop);
     }
+    capture_into(s);
+    snaps_.push_back(std::move(s));
 }
 
 void CpuModel::reset_state() {

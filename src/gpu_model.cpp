@@ -2569,19 +2569,18 @@ uint8_t* GpuModel::kv_rows(int il, int w, int p0, int cnt) {
     return b.as<uint8_t>() + (size_t)p0 * r;
 }
 
-CpuModel::Snapshot GpuModel::capture() {
-    Snapshot s;
+void GpuModel::capture_into(Snapshot& s) {
     s.pos = (int)cur_.size();
     s.delta.resize(cfg_.n_layer);
     for (int il = 0; il < cfg_.n_layer; ++il) {
-        if (!S_[il].host) continue;
+        if (!S_[il].host) { s.delta[il].conv.clear(); s.delta[il].S.clear(); continue; }
         s.delta[il].conv.assign(conv_[il].as<float>(), conv_[il].as<float>() + conv_[il].bytes / 4);
         s.delta[il].S.assign(S_[il].as<float>(), S_[il].as<float>() + S_[il].bytes / 4);
     }
     s.eg = eg_ring_;
+    s.qring.clear();
     for (size_t il = 0; il < iring_.size(); ++il)
         if (iring_[il].host) s.qring.insert(s.qring.end(), iring_[il].as<float>(), iring_[il].as<float>() + iring_[il].bytes / 4);
-    return s;
 }
 
 void GpuModel::restore(const Snapshot& s) {
