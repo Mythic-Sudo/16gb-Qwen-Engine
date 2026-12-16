@@ -16,6 +16,9 @@
 #   before the pass and a second pass after it. Timed with listed drafts at 64k depth.
 #   --trace now records decode tokens only (round 45's traced run went through its 16k prompt token
 #   by token); --trace-prompt keeps the old behaviour.
+#   Forced text may take drafts now: a 16k real prompt with one draft per pass from the forced text
+#   itself (right where the model would choose the text), kept state vs re-run: speculative timing
+#   on a real context with real expert misses.
 #
 #   ./run_round46.sh /path/to/model-00001-of-00002.gguf
 #
@@ -99,7 +102,7 @@ dec decode_0_pc 600 $GEN "$P0" $PC65; same decode_0 decode_0_pc "short decode, O
 
 step "real 16k prompt, then 512 tokens of real text fed in order"
 r16() { local n=$1; shift
-  limit 1200 "$M/$n.txt" ./build/qe run "$MODEL" --ids-file "$OUT/ids16k.txt" -n 512 --spec 0 $G --force-file "$OUT/force.txt" "$@" --json "$M/$n.json" --live "$LIVE" --live-title "$n"
+  limit 1200 "$M/$n.txt" ./build/qe run "$MODEL" --ids-file "$OUT/ids16k.txt" -n 512 --spec ${SPEC:-0} $G --force-file "$OUT/force.txt" "$@" --json "$M/$n.json" --live "$LIVE" --live-title "$n"
   grep -E "^prefill|^decode time|recall" "$M/$n.txt.err" | tail -3 | tee -a "$LOG"; }
 vm_stat >"$OUT/vm_stat_r16_start.txt" 2>&1
 r16 r16_base $BASE --trace "$M/trace_r16.txt"
@@ -108,6 +111,10 @@ r16 r16_pc_b $PC65; idcmp r16_base r16_pc_b "16k real, OS file cache on, second 
 r16 r16_pc55 $PC55; idcmp r16_base r16_pc55 "16k real, 5.5 GB + OS file cache vs 6.5 bypassed"
 r16 r16_pc55_b $PC55; idcmp r16_base r16_pc55_b "16k real, 5.5 GB + OS file cache, second run"
 vm_stat >"$OUT/vm_stat_r16_end.txt" 2>&1
+step "real 16k prompt, 512 forced tokens, one draft per pass from the forced text (right when the model's choice is the text's)"
+python3 -c "import sys; a = open(sys.argv[1]).read().strip(); b = open(sys.argv[2]).read().strip(); open(sys.argv[3], 'w').write(a + ',' + b)" "$OUT/ids16k.txt" "$OUT/force.txt" "$OUT/oracle16.txt"
+SPEC=1 r16 r16_s1 $BASE --draft-oracle-file "$OUT/oracle16.txt"; idcmp r16_base r16_s1 "16k real, one draft (kept state) vs none"
+SPEC=1 r16 r16_s1r $BASE --draft-oracle-file "$OUT/oracle16.txt" --spec-keep 0; idcmp r16_base r16_s1r "16k real, one draft (re-run) vs none"
 
 step "one-draft speculative decoding at 64k depth, drafts from a list, kept state vs re-run"
 dec o64_base 900 256 "$P0" --fake-past 64000 $BASE
@@ -204,6 +211,10 @@ print("short decode: bypassed %s; file cache %s" % (io("decode_0"), io("decode_0
 def spec(n):
     d = jget(n) or {}
     return "%s; passes %d, drafts right %d of %d, re-runs %d, kept-state rewinds %d" % (io(n), d.get("spec_passes", 0), d.get("spec_accepted", 0), d.get("spec_drafted", 0), d.get("spec_reruns", 0), d.get("spec_kept", 0)) if d else "no result"
+print("one draft per pass after a real 16k prompt, drafts = the forced text (right where the model's choice is the text's):")
+for n, lab in (("r16_s1", "kept state"), ("r16_s1r", "re-run")):
+    print("  %-12s %s" % (lab, spec(n)))
+    print("    windows %s" % wins(n))
 print("one draft per pass at 64k depth (drafts from a list; a draft model would add its own cost):")
 for n, lab in (("o64_base", "no drafts"), ("o64_k45", "45% right, kept"), ("o64_r45", "45% right, re-run"), ("o64_k60", "60% right, kept"), ("o64_k100", "all right")):
     print("  %-18s %s" % (lab, spec(n) if n != "o64_base" else io(n)))

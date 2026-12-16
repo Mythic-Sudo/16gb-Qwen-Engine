@@ -736,7 +736,9 @@ static int cmd_run(int argc, char** argv) {
                 std::fflush(live);
             }
             if (forced.empty() && M.is_eog(t)) break;
-            M.spec_room = forced.empty() ? n - i - 2 : 0;  // tokens still to be fed after this one
+            // tokens still to be fed after this one; round 46: forced text may take drafts too (a draft
+            // stays only if the forced token equals it, so the state always follows the forced text)
+            M.spec_room = n - i - 2;
             if (i + 1 < n) {
                 M.feed(forced.empty() ? t : forced[(size_t)i % forced.size()]);
                 if (D && ++wn == 32) {
