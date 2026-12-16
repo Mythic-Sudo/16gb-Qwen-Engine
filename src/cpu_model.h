@@ -21,7 +21,7 @@ struct CpuOptions {
     double expert_cache_gb = 0;   // 0: experts read through mmap; >0: own slot cache with pread; <0: size it from mem_budget_gb
     double mem_budget_gb = 10;    // peak RSS target used by the automatic cache size
     bool prefetch = true;         // with the slot cache: predict next layer's experts
-    int prefetch_k = 0;           // next-layer guesses loaded per MoE layer in decode (0 = top-k)
+    int prefetch_k = 4;           // next-layer guesses loaded per MoE layer in decode (0 = top-k); round 49: 4 beat 8 after a real 60k prompt
     float prefetch_p = 0;         // round 45: skip a guess whose softmax share of the guessed router logits is below this
     int cache_classes = 3;        // round 44: expert slot size classes (1 = one slot size, the largest expert); default 3 since round 45
     int prefetch2 = 0;            // round 43: also guess this many experts of the MoE layer after next (device decode)

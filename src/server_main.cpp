@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
     bool gpu = false;
 #endif
     copt.expert_cache_gb = -1;  // automatic size from --mem-budget-gb
-    copt.spec_k = 4;            // prompt-lookup speculative decoding for greedy requests (--spec 0: off)
+    copt.spec_k = 0;            // prompt-lookup drafts off (round 48 Mac: a verify pass at 64k costs more than the tokens it saves, even with every draft right); --spec 4 turns them on
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
         else if (a == "--sync-mode") gopt.sync_mode = std::atoi(next().c_str());
         else if (a == "--release-ws") gopt.release_ws = true;
         else if (a == "--prompt-stream") copt.prompt_stream = std::atoi(next().c_str());
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..12] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--spec 4] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 8] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm -1|0|N] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm -1|0|N] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N]\n", a.c_str()); return 1; }
     }
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
     std::unique_ptr<Backend> be;

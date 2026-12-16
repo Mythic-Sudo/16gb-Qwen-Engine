@@ -637,6 +637,26 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 130 (round 50, the final round, unmeasured on Metal when written)
+
+- Round 49 measured: real 60k prompt, 6.5 GB cache and 8 guesses: prompt 405 t/s, decode after it
+  17.0 t/s (busy 40.2, reads 16.8), agent turns +300 3.07 s / +2000 7.81 s, peak 8.80 GB. 7.0 GB:
+  18.8 t/s, 3.15 / 7.85 s, peak 9.34 GB. 7.0 GB with 4 guesses: 18.9 t/s, 3.04 / 7.80 s (decode
+  after the turns 20.3 / 18.9 t/s vs 19.6 / 16.4), peak 9.36 GB. Same 256 ids in all three.
+- Round 49 kernel shares, 64k decode (36.4 ms device): attention kernel 11 8.3 ms (23%), q8_0
+  gated-residual GEMVs 4.8, LM head q6_k 3.1 + 0.6, expert and projection GEMVs most of the rest,
+  F32 routers 1.6 ms (4.4%). 4k prompt: 1.53 s device per 1000 tokens, prompt attention 7%. 2000
+  tokens on 58k of cache: prompt attention 1.93 s per 1000 tokens (55%).
+- New defaults (none changes the output): automatic expert cache from round 49's measured peak
+  (peak = cache + about 2.3 GB at 64k context, so 7.0 GB at the 10 GB budget); 4 next-layer guesses;
+  prompt-lookup drafts off in qe run and qe-server (round 48); decode routers read as bf16 copies
+  when every F32 value is bf16-exact (bf16 and f32 GEMVs add the same products in the same order;
+  shim logits bit-identical; saves about 86 MB a token, estimate 0.7 ms).
+- Option: `--dec-kernel 13`, kernel 11 with the value loads of a full 32-key block issued 8 keys at a
+  time (same sums; shim partials equal kernel 1's bit for bit at chunks 32, 96 and 320).
+- Round 50 script: every target with true defaults, kernel 13 and F32 routers timed at 64k with
+  bitwise logits checks, perplexity, and the server benchmark.
+
 ## Iteration 129 (round 49, measurement only)
 
 - Round 45 measured (16k real prompt, 512 forced tokens): 8 guesses 26.9 t/s, 4 guesses 27.1, no

@@ -39,6 +39,32 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Daily use (defaults after round 50)
+
+    ./build/qe-server -m /path/to/model-00001-of-00002.gguf      # port 8095, model mac-mini-local
+    ./build/qe run /path/to/model.gguf --gpu -p "Hello" -n 128    # one prompt from the shell
+
+Defaults: Metal, 64k context, 8-bit KV, automatic expert cache (7.0 GB at the 10 GB budget; peak
+about 9.4 GB measured with 7.0 GB), 4 next-layer guesses, prompt-lookup drafts off, bf16 decode
+routers when exact. `--mem-budget-gb N` moves the cache size; `--expert-cache-gb G` sets it.
+`--dec-kernel 13` selects the batched-load attention kernel (same sums as the default kernel 11).
+
+## Round 50 run (the final round; holds round 49)
+
+    git pull && ./run_round50.sh /path/to/model-00001-of-00002.gguf
+
+Every target with true defaults: real text at 64k depth, a real 2.5k, 16k and 60k prompt, agent
+turns of 300 and 2000 new tokens, peak RSS, perplexity, the qe-server protocol test and `bench.sh`.
+Times `--dec-kernel 13` and `--no-router-bf16` at 64k with bitwise logits checks. About 16 minutes,
+an estimate.
+
+## Round 49 run
+
+    git pull && ./run_round49.sh /path/to/model-00001-of-00002.gguf
+
+Device time by kernel at 64k decode, a 4k prompt and a deep turn; the real 60k prompt with 6.5 and
+7.0 GB caches and 4 guesses. About 15 minutes, an estimate.
+
 ## Round 48 run (holds rounds 46 and 47)
 
     git pull && ./run_round48.sh /path/to/model-00001-of-00002.gguf

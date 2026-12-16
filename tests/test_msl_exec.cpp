@@ -267,6 +267,19 @@ static void test_attention() {
             expect(name, pov, pod1, 0.0);
             std::snprintf(name, sizeof name, "kernel %u decode max and sum equal attn_dec, chunk %u", hps == 4 ? 11u : 12u, chd);
             expect(name, pmlv, pmld1, 0.0);
+            if (hps == 4) {  // round 50 kernel 13: kernel 11 with the value loads batched, same sums
+                std::vector<float> pow_(pod.size()), pmlw(pmld.size());
+                for (uint h = 0; h < nkv; ++h)
+                    for (uint y = 0; y < (ncd + cpt - 1) / cpt; ++y)
+                        dispatch(uint3{1, 1, 1}, 128, [&](uint3, uint tid, uint lane, uint sg) {
+                            attn_dechw<256, 256, 4>(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), pow_.data(), pmlw.data(), ad, sd,
+                                                    uint3{h, y, 0}, tid, sg, lane, tq.data());
+                        });
+                std::snprintf(name, sizeof name, "kernel 13 decode partials equal attn_dec, chunk %u", chd);
+                expect(name, pow_, pod1, 0.0);
+                std::snprintf(name, sizeof name, "kernel 13 decode max and sum equal attn_dec, chunk %u", chd);
+                expect(name, pmlw, pmld1, 0.0);
+            }
         }
     // prompt mode: nt query tokens at the end of the cache (token i sees T0 + i keys), chunk 128,
     // then attn_seq_combine; compared with the same reference per token

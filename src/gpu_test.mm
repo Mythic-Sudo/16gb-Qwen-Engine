@@ -325,14 +325,14 @@ static int test_decode_attention(MetalCtx& m, std::mt19937& rng, std::string* js
             };
             // round 26: tensor-op kernels attd16_256 (16 rows, 4 simdgroups), attd8_256 (8 rows, 4),
             // attd16s8_256 (16 rows, 8), each from its own library; half inputs, so a looser tolerance
-            for (const char* kn : {"attn_dec_256", "attn_decv_256", "attn_dec2_256", "attn_dec3_256", "attn_dec4_256", "attn_dec11_256", "attn_dec12_256", "attd16_256", "attd8_256", "attd16s8_256", "attd16s8p_256", "attd16p_256"}) {
+            for (const char* kn : {"attn_dec_256", "attn_decv_256", "attn_dec2_256", "attn_dec3_256", "attn_dec4_256", "attn_dec11_256", "attn_dec12_256", "attn_dec13_256", "attd16_256", "attd8_256", "attd16s8_256", "attd16s8p_256", "attd16p_256"}) {
                 const std::string ks_(kn);
                 const bool td = ks_.compare(0, 4, "attd") == 0;
                 if (splits != 256 && (kn[8] == '2' || td)) continue;
                 id<MTLComputePipelineState> pp = m.pipe(kn);
                 const bool staged = !td && kn[8] == '2';
                 const uint32_t dqb = ks_ == "attd8_256" ? 8 : 16, nthr = (ks_ == "attd16s8_256" || ks_ == "attd16s8p_256") ? 256 : 128;
-                const uint32_t cpt = td ? 1 : (kn[8] == '3' || ks_ == "attn_dec12_256") ? 1 : (kn[8] == '4' || ks_ == "attn_dec11_256") ? 2 : 4;
+                const uint32_t cpt = td ? 1 : (kn[8] == '3' || ks_ == "attn_dec12_256") ? 1 : (kn[8] == '4' || ks_ == "attn_dec11_256" || ks_ == "attn_dec13_256") ? 2 : 4;
                 const uint32_t tgm = td ? (dqb * 716 + 16384 + 15) / 16 * 16 : 8 * hd * 4 + (staged ? 4 * 32 * 33 * 4 : 0);
                 if (pp == nil || pp.maxTotalThreadsPerThreadgroup < nthr) {
                     std::printf("skip %s%s%s\n", kn, td ? ": " : "", td ? (m.dec_err.empty() ? "max threads too low" : m.dec_err.substr(0, 400).c_str()) : "");

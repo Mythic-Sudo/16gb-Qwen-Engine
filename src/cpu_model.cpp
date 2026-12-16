@@ -137,10 +137,19 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
         const double work = 0.6e9 + (double)cfg_.n_vocab * 4 * 2;  // activations, logits, staging, process (estimate)
         const double pw = extra_workspace_bytes();
         const double left = o.mem_budget_gb * 1e9 - resident * 1.02 - kv - st - work - pw;
-        opt_.expert_cache_gb = std::max(0.5, left / 1e9);
+        // round 50: the sum above is an estimate. Round 49 measured peak RSS = expert cache + about 2.3 GB on
+        // Qwen4-35B-A3B at n_ctx 65536 after a real 60k prompt (6.5 GB -> 8.80 GB, 7.0 GB -> 9.34 GB). So the
+        // plan keeps 3.0 GB for everything else (0.6 GB margin) plus any KV beyond the 0.7 GB measured,
+        // and goes by that measured rule (the estimate is printed for comparison); never more than all
+        // the experts. Calibrated on this model: a model with bigger resident weights needs a new measure.
+        const double meas = o.mem_budget_gb * 1e9 - 3.0e9 - std::max(0.0, kv - 0.7e9);
+        double pick = meas;
+        if (ml.expert_total > 0) pick = std::min(pick, (double)ml.expert_total * 1.02);
+        opt_.expert_cache_gb = std::max(0.5, pick / 1e9);
         std::fprintf(stderr, "memory plan (budget %.1f GB): resident %.2f GB, KV at %d tokens %.2f GB, recurrent state %.2f GB, "
-                             "workspace %.2f GB -> expert cache %.2f GB\n", o.mem_budget_gb, resident / 1e9, o.n_ctx, kv / 1e9,
-                     st / 1e9, (work + pw) / 1e9, opt_.expert_cache_gb);
+                             "workspace %.2f GB -> estimate leaves %.2f GB, measured rule %.2f GB -> expert cache %.2f GB\n",
+                     o.mem_budget_gb, resident / 1e9, o.n_ctx, kv / 1e9, st / 1e9, (work + pw) / 1e9, left / 1e9, meas / 1e9,
+                     opt_.expert_cache_gb);
     }
     if (opt_.expert_cache_gb > 0) {
         // slot cache: parts per (layer, expert) in the order gate, up, (gate_up), down
