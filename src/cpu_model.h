@@ -22,6 +22,7 @@ struct CpuOptions {
     double mem_budget_gb = 10;    // peak RSS target used by the automatic cache size
     bool prefetch = true;         // with the slot cache: predict next layer's experts
     int prefetch_k = 0;           // next-layer guesses loaded per MoE layer in decode (0 = top-k)
+    int cache_classes = 1;        // round 44: expert slot size classes (1 = one slot size, the largest expert)
     int prefetch2 = 0;            // round 43: also guess this many experts of the MoE layer after next (device decode)
     int prefetch_queue = 2;       // guesses allowed to wait in the read queue
     int io_threads = 8;           // expert read threads

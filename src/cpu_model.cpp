@@ -2,6 +2,7 @@
 // forms of hyper-connections and per-layer embeddings are assumptions until the real GGUF is seen
 // (the loader refuses to run if their tensors have shapes these forms do not expect).
 #include "cpu_model.h"
+#include <cstdlib>
 #include "model_info.h"
 #include "io_pool.h"
 #include "quant.h"
@@ -144,7 +145,7 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
     if (opt_.expert_cache_gb > 0) {
         // slot cache: parts per (layer, expert) in the order gate, up, (gate_up), down
         std::vector<std::vector<std::vector<ExpertPart>>> parts(cfg_.n_layer);
-        uint64_t slot = 0;
+        std::vector<uint64_t> lsz((size_t)cfg_.n_layer, 0);  // padded bytes of one expert, per MoE layer
         for (auto& L : cfg_.layers) {
             if (!L.moe()) continue;
             parts[L.il].resize(cfg_.n_expert);
@@ -156,21 +157,78 @@ bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* e
                 for (int e = 0; e < cfg_.n_expert; ++e) parts[L.il][e].push_back({t->file_offset + e * sl, sl});
                 sz += (sl + 63) & ~63ull;
             }
-            slot = std::max(slot, sz);
+            lsz[(size_t)L.il] = sz;
         }
-        int nslots = (int)(opt_.expert_cache_gb * 1e9 / (double)slot);
-        QE_CHECK(nslots >= 2 * cfg_.n_expert_used, "expert cache too small");
+        // round 44: slot size classes. Mixed-quant models have expert sizes that differ by layer (one
+        // file here: 0.73 to 1.35 MB); one slot size for all wastes the difference. Pick up to
+        // cache_classes slot sizes (each a real layer size, the largest always one of them) so the
+        // padding is smallest, give each layer the smallest class that fits, and the same number of
+        // slots per layer as one class would (each class holds slots for its layers).
+        std::vector<uint64_t> vals;
+        for (uint64_t v : lsz) if (v) vals.push_back(v);
+        std::sort(vals.begin(), vals.end());
+        vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+        QE_CHECK(!vals.empty(), "no MoE layers for the expert cache");
+        const int K = std::max(1, std::min<int>(o.cache_classes, (int)vals.size()));
+        auto cap_of = [](const std::vector<uint64_t>& caps, uint64_t v) {
+            for (uint64_t c : caps) if (c >= v) return c;
+            return caps.back();
+        };
+        std::vector<uint64_t> caps{vals.back()};
+        {   // greedy: add the cap that saves the most padding, K - 1 times (exact for small K in practice)
+            for (int it = 1; it < K; ++it) {
+                uint64_t bestv = 0, bestu = ~0ull;
+                for (uint64_t v : vals) {
+                    if (std::find(caps.begin(), caps.end(), v) != caps.end()) continue;
+                    std::vector<uint64_t> c2 = caps;
+                    c2.push_back(v);
+                    std::sort(c2.begin(), c2.end());
+                    uint64_t u = 0;
+                    for (uint64_t x : lsz) if (x) u += cap_of(c2, x);
+                    if (u < bestu) { bestu = u; bestv = v; }
+                }
+                if (!bestv) break;
+                caps.push_back(bestv);
+                std::sort(caps.begin(), caps.end());
+            }
+        }
+        // test hook (shim): odd MoE layers in a second, larger class, so one-size toy models run the
+        // multi-class paths too
+        const bool split_test = std::getenv("QE_CACHE_SPLIT_TEST") != nullptr;
+        if (split_test) caps = {caps.back(), caps.back() + 4096};
+        std::vector<int> lcls((size_t)cfg_.n_layer, 0), per((size_t)caps.size(), 0);
+        uint64_t per_layer_bytes = 0;  // one slot for every MoE layer
+        for (size_t l = 0; l < lsz.size(); ++l) {
+            if (!lsz[l]) continue;
+            uint64_t c = cap_of(caps, lsz[l]);
+            if (split_test && (l & 1)) c = caps.back();
+            lcls[l] = (int)(std::find(caps.begin(), caps.end(), c) - caps.begin());
+            ++per[(size_t)lcls[l]];
+            per_layer_bytes += c;
+        }
+        const int spl = (int)(opt_.expert_cache_gb * 1e9 / (double)per_layer_bytes);  // slots per layer
+        std::vector<int> cslots(caps.size(), 0);
+        int nslots = 0;
+        uint64_t total = 0;
+        for (size_t c = 0; c < caps.size(); ++c) { cslots[c] = spl * per[c]; nslots += cslots[c]; total += caps[c] * (uint64_t)cslots[c]; }
+        QE_CHECK(spl >= 1 && nslots >= 2 * cfg_.n_expert_used, "expert cache too small");
         // page-aligned anonymous memory: pages are committed only when a slot is first filled, and
         // the GPU path wraps the same memory as one Metal buffer without a copy
-        ecache_bytes_ = ((size_t)nslots * slot + 16383) & ~(size_t)16383;
+        ecache_bytes_ = ((size_t)total + 16383) & ~(size_t)16383;
         void* mem = mmap(nullptr, ecache_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         QE_CHECK(mem != MAP_FAILED, "cannot reserve %.2f GB for the expert cache", ecache_bytes_ / 1e9);
         ecache_mem_ = (uint8_t*)mem;
         QE_CHECK(files_.open(file_.shard_paths(), !o.page_cache), "cannot open %s for expert streaming", path.c_str());
-        ecache_.reset(new ExpertCache(&files_, parts, ecache_mem_, nslots, slot, std::max(1, o.io_threads), CachePolicy::LRFU, 0.02));
+        ecache_.reset(new ExpertCache(&files_, parts, ecache_mem_, caps, cslots, lcls, std::max(1, o.io_threads), CachePolicy::LRFU, 0.02));
+        const uint64_t slot = caps.back();
+        {
+            std::string cl;
+            for (size_t c = 0; c < caps.size(); ++c) cl += (c ? ", " : "") + std::to_string(cslots[c]) + " x " + std::to_string(caps[c] / 1000) + " KB";
+            std::fprintf(stderr, "expert cache: %d slots per MoE layer in %zu size class(es): %s\n", spl, caps.size(), cl.c_str());
+        }
         ecache_->piece_bytes = (uint64_t)std::max(0, o.io_piece_kb) << 10;
         ecache_->max_prefetch_queue = std::max(0, o.prefetch_queue);
-        std::fprintf(stderr, "expert cache: %d slots of %.2f MB (%.2f GB), reads %s, %d threads, %s\n", nslots, slot / 1e6, nslots * slot / 1e9,
+        std::fprintf(stderr, "expert cache: %d slots, largest %.2f MB (%.2f GB), reads %s, %d threads, %s\n", nslots, slot / 1e6, total / 1e9,
                      o.page_cache ? "through the OS file cache" : "bypass the OS file cache (F_NOCACHE)", std::max(1, o.io_threads),
                      o.io_piece_kb > 0 ? (std::to_string(o.io_piece_kb) + " KB pieces").c_str() : "one read per tensor slice");
     }

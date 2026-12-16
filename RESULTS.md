@@ -637,6 +637,22 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 124 (round 44, unmeasured on Metal)
+
+- Round 42 measured: dense 64k decode 23.5 t/s; picker at 8192 keys 28.0, 16384 keys 26.5. 64k-depth
+  gate (dense nll 0.82079): picker 2048 +0.00899 (26 changes, 16 not near-ties), 8192 +0.01192,
+  16384 +0.01182, all fail; picker stays off. --gemv1-split 23.7 (noise), stays off. llama-server
+  found but gave no result. Peak 9.02 GB.
+- Round 43 measured (64k depth, 512 forced real-text tokens): 6.5 GB 24.0 t/s (41.6 ms: busy 31.4,
+  reads 8.0), guess queue 6 24.1, 12 guesses 23.6, two-ahead 23.2, 7.0 GB 24.8, 7.5 GB 25.2 (peak
+  8.84 GB), OS file cache 23.8; all same ids. After a real 60k prompt 14.3 t/s (reads 22.7, recall
+  0.433); 60k prompt 404 t/s; ppl 2.74; peak 8.91 GB.
+- 124: `--cache-classes N`. Estimate from round 9 tensor sizes: 3 classes put about 11% more experts
+  in the same memory (padding efficiency 0.875 -> 0.974). Shim: same ids with 1 and 3 classes and
+  with the two-class test hook under evictions; same ppl (5.95202); CPU path same ids.
+- Round 44 script: 1 / 2 / 3 classes at 6.5 GB, 7.0 GB with 3, 7.5 GB with 1 on real text at 64k;
+  real 60k prompt with 3 classes; reference engine on a 400-token prompt with its log tail.
+
 ## Iteration 123 (round 43, unmeasured on Metal)
 
 - Round 41 measured: new defaults 24.1 t/s at 64k (fake cache), 7.0 GB cache 24.2, --no-prefetch

@@ -13,6 +13,10 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 44: --cache-classes N gives the expert cache N slot sizes (up to N caps chosen to cut
+  padding; each MoE layer uses the smallest cap that fits its experts). CachePolicy keeps free and
+  evictable lists per class; ExpertCache::layer_slots(il) replaces slot_bytes(). Same slots per
+  layer in every class. Test hook QE_CACHE_SPLIT_TEST=1 puts odd layers in a second class.
 - Round 43: decode after a real 60k prompt (round 41: 13.6 t/s) has 24 to 47 expert misses per token;
   the fake 64k cache's greedy text repeats and hides that. qe run --force-file feeds real text in
   decode (out still records greedy choices). Guess counters always on (GpuModel::guess1_/guess2_,

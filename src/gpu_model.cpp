@@ -2224,7 +2224,7 @@ void GpuModel::moe_batch(int il, int nt) {
         const GTensor* tin = L.get(w.fused_gu ? "exp_gate_up" : "exp_gate");
         const uint32_t ff = (uint32_t)(w.fused_gu ? tin->ne[1] / 2 : tin->ne[1]);
         // experts in batches the cache can pin at once
-        const size_t batch = ecache_ ? (size_t)std::max(1, ecache_->nslots() / 2) : used.size();
+        const size_t batch = ecache_ ? (size_t)std::max(1, ecache_->layer_slots(il) / 2) : used.size();
         uint32_t* xt = XT_.as<uint32_t>();
         uint32_t* xp = XP_.as<uint32_t>();
         uint32_t* grp = GRP_.as<uint32_t>();

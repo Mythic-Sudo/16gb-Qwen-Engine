@@ -17,5 +17,15 @@ find_bin() {
   done
   echo ""
 }
+if [ "${REF_ALL:-0}" = 1 ]; then
+  # every llama-server found (several builds may be installed; an older one may not know this model)
+  { command -v llama-server 2>/dev/null
+    for d in /opt/homebrew/bin /usr/local/bin "$HOME/llama.cpp" "$HOME/LLMinference" "$HOME/MoEShift" "$HOME/moeshift" \
+             "$HOME/Developer" "$HOME/Projects" "$HOME/src" "$HOME/code" "$HOME/Desktop" "$HOME/Downloads"; do
+      [ -d "$d" ] || continue
+      perl -e 'alarm 60; exec @ARGV' find "$d" -maxdepth 7 -type f -name llama-server -perm -u+x -not -path "*/Library/*" -not -path "*/.Trash/*" 2>/dev/null
+    done; } | awk '!seen[$0]++' | head -6 | while read -r p; do [ -n "$p" ] && echo "server $p"; done
+else
 echo "server $(find_bin llama-server)"
+fi
 echo "perplexity $(find_bin llama-perplexity)"

@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 44 run (round 43 runs on its own)
+
+    git pull && ./run_round44.sh /path/to/model-00001-of-00002.gguf
+
+Expert cache slots sized per layer (`--cache-classes N`, default 1) on real text at 64k depth, one
+real 60k prompt with 3 classes then 512 tokens and agent turns, and a black-box reference engine
+check on a 400-token prompt (`SKIP_REF=1` skips it). About 12 minutes, an estimate.
+
 ## Round 43 run (round 42 runs on its own)
 
     git pull && ./run_round43.sh /path/to/model-00001-of-00002.gguf

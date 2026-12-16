@@ -19,6 +19,9 @@ These are facts about the code, not estimates.
   decoding is off when it is on. Some details are guesses (see `--qsa-var`), so it is off by
   default until a reading passes the 16k quality gate. Without it, attention runs dense, which
   equals the sparse result only while the context is at most 2048 tokens.
+  Round 42 measured it at 64k depth: nll +0.009 with 2048 keys, +0.012 with 8192 and 16384, and
+  choices that are not near-ties change. Wider budgets do not help, so the reading of the picker is
+  likely wrong. It stays off.
 - Gated residual streams and the n-gram memory run on the host CPU between device steps. Decode
   pays several syncs per layer for them, so round 6 decode speed is not representative.
 - Prefill on this layout falls back to token-by-token; the layer-major chunk path does not

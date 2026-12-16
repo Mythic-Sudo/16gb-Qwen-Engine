@@ -22,7 +22,10 @@ namespace qe {
 class CachePolicy {
 public:
     enum Kind { LRU, LFU, LRFU };
-    void init(int nslots, Kind k, double lambda);
+    void init(int nslots, Kind k, double lambda) { init_classes(std::vector<int>{nslots}, k, lambda); }
+    // round 44: slots in size classes (class c owns counts[c] consecutive slots); a key only ever
+    // takes a slot of its own class, and each class evicts among its own slots
+    void init_classes(const std::vector<int>& counts, Kind k, double lambda);
     static uint64_t key(int layer, int expert) { return ((uint64_t)(uint32_t)layer << 32) | (uint32_t)expert; }
     int find(uint64_t k) const {
         auto it = map_.find(k);
@@ -30,10 +33,10 @@ public:
     }
     void touch(int slot, double weight = 1.0);   // an access at the current time
     // slot to hold key k (k must be absent): a free slot or the lowest-ranked unpinned one; -1 if none
-    int place(uint64_t k);
+    int place(uint64_t k, int cls = 0);
     // like place() but only takes a free slot or evicts a slot ranked below `min_rank`
     // (used by prefetch so a guess never pushes out something more valuable)
-    int place_if_below(uint64_t k, double min_rank);
+    int place_if_below(uint64_t k, double min_rank, int cls = 0);
     double rank_of_new(double weight = 1.0) const;  // rank a slot would get from one access now
     void tick() { ++now_; }                       // advance time (one unit per layer step)
     uint64_t now() const { return now_; }
@@ -49,8 +52,9 @@ private:
     double rank(const Slot& x) const;
     std::vector<Slot> slots_;
     std::unordered_map<uint64_t, int> map_;
-    std::vector<int> free_;
-    std::set<std::pair<double, int>> evictable_;  // (rank, slot) for occupied, unpinned slots
+    std::vector<int> cls_;                                     // class of each slot
+    std::vector<std::vector<int>> free_;                       // per class
+    std::vector<std::set<std::pair<double, int>>> evictable_;  // per class: (rank, slot) for occupied, unpinned slots
     Kind kind_ = LRFU;
     double lambda_ = 0.01;
     uint64_t now_ = 1;
@@ -62,8 +66,11 @@ class ExpertCache {
 public:
     // parts[layer][expert] = the slices to load (gate, up, down...) laid back to back in a slot.
     // base: nslots * slot_bytes of caller-owned memory (a Metal buffer on the GPU path).
-    ExpertCache(const FileSet* files, std::vector<std::vector<std::vector<ExpertPart>>> parts, uint8_t* base, int nslots,
-                uint64_t slot_bytes, int io_threads, CachePolicy::Kind kind, double lambda);
+    // round 44: slots come in size classes: class c holds class_slots[c] slots of class_bytes[c] bytes,
+    // laid out one class after another from base; layer_class[layer] picks the class of its experts
+    ExpertCache(const FileSet* files, std::vector<std::vector<std::vector<ExpertPart>>> parts, uint8_t* base,
+                const std::vector<uint64_t>& class_bytes, const std::vector<int>& class_slots, const std::vector<int>& layer_class,
+                int io_threads, CachePolicy::Kind kind, double lambda);
     ~ExpertCache();
     // Blocks until (layer, expert) is resident; pins it. hit: was it already there (or loading)?
     const uint8_t* acquire(int layer, int expert, bool* hit);
@@ -89,8 +96,8 @@ public:
     // after a prompt: credit a resident expert with w accesses; a missing one is read in the
     // background (behind demand reads) when load is set and a slot ranked below w is free to take
     void warm(int layer, int expert, double w, bool load);
-    uint64_t slot_bytes() const { return slot_bytes_; }
     int nslots() const { return pol_.nslots(); }
+    int layer_slots(int layer) const { return class_slots_[(size_t)layer_cls_[(size_t)layer]]; }  // slots its experts can use
     // offsets of each part inside a slot
     const std::vector<uint64_t>& part_offsets(int layer) const { return part_off_[layer]; }
     int max_prefetch_queue = 2;
@@ -107,7 +114,10 @@ private:
     std::vector<std::vector<std::vector<ExpertPart>>> parts_;
     std::vector<std::vector<uint64_t>> part_off_;
     uint8_t* base_;
-    uint64_t slot_bytes_;
+    std::vector<uint64_t> slot_off_;  // byte offset of each slot from base_ (ascending)
+    std::vector<int> layer_cls_, class_slots_;
+    uint8_t* addr(int s) const { return base_ + slot_off_[(size_t)s]; }
+    int cls_of_key(uint64_t k) const { return layer_cls_[(size_t)(k >> 32)]; }
     CachePolicy pol_;
     std::vector<St> st_;
     std::vector<uint8_t> was_prefetch_;
