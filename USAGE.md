@@ -601,9 +601,14 @@ prompt that opens the think block); `tests/test_chat_template.py` checks it agai
 rendered by jinja2. Message text is tokenized without control tokens. Reasoning streams as
 `reasoning_content`; tool calls come back as OpenAI `tool_calls` (when streaming, as OpenAI streams them:
 the first piece names the call as soon as `<function=name>` is generated, then each parameter is
-added to `arguments` once it is complete) with `finish_reason` `tool_calls`; arguments are typed by each tool's JSON schema. Send
+added to `arguments` once it is complete) with `finish_reason` `tool_calls`; arguments are typed by each tool's JSON schema. An assistant
+turn sent back without its reasoning, if it matches a reply this server generated, gets that
+reasoning back (`--no-restore-reasoning` turns this off); reasoning sent back as `<think>...</think>`
+text in the content goes to the think block. Each request adds one line to
+`~/.cache/qe-requests.log` (`--request-log F`, `--no-request-log`): reuse, prompt time, the first
+token's parts, when the answer started after the reasoning, and the total. Send
 the assistant turn back with its `reasoning_content` and `tool_calls` and the next request reuses
-the whole earlier prompt (`usage.prompt_tokens_details.cached_tokens`); without the reasoning it
+the whole earlier prompt (`usage.prompt_tokens_details.cached_tokens`); without the reasoning (and no restore) it
 reuses everything up to that turn. The last chunk carries `usage` and `timings`.
 Agent setup (Pi or any OpenAI-compatible agent): base URL `http://127.0.0.1:8095/v1`, model
 `mac-mini-local`, any API key.

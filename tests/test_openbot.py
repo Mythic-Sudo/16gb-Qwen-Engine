@@ -15,7 +15,7 @@ Phases (--phase all runs 1 to 4; the run script restarts the server and then run
 
 Prints one line per request and writes --json. Exit 1 when a check fails.
 
-  python3 tests/test_openbot.py --url http://127.0.0.1:8095 [--sys-tokens 20000] [--phase all|restart] [--pause S] [--json f]
+  python3 tests/test_openbot.py --url http://127.0.0.1:8095 [--sys-tokens 20000] [--phase all|restart] [--pause S] [--no-reasoning-back] [--json f]
 """
 import json, random, sys, time, urllib.request
 
@@ -26,6 +26,7 @@ SYS_TOKENS = int(arg("--sys-tokens", "20000"))
 PHASE = arg("--phase", "all")
 BUDGET = int(arg("--think", "256"))
 MAXTOK = int(arg("--max-tokens", "700"))
+NO_REASONING_BACK = "--no-reasoning-back" in sys.argv
 # round 55: seconds between requests (a tool runs, a person types); the server may use the gap
 PAUSE = float(arg("--pause", "0"))
 rows, checks, fails = [], [], 0
@@ -171,7 +172,10 @@ def agent_loop(msgs, label, max_steps=4):
     for step in range(max_steps):
         r = stream(msgs, "%s.%d" % (label, step + 1))
         calls = [r["calls"][k] for k in sorted(r["calls"])]
-        msgs.append({"role": "assistant", "content": r["content"], "reasoning_content": r["reasoning"],
+        # --no-reasoning-back: send the turn back without its reasoning, as Pi does without the Qwen
+        # thinking format (round 56: the server restores it)
+        back = {} if NO_REASONING_BACK else {"reasoning_content": r["reasoning"]}
+        msgs.append({"role": "assistant", "content": r["content"], **back,
                      **({"tool_calls": calls} if calls else {})})
         if not calls:
             return r

@@ -637,6 +637,33 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 138 (round 56, code only: the user is using the Mac): agents that drop the reasoning
+
+- The user tested the latest build with a real agent at about 20k context: turns still feel slow.
+  The OpenBot test sends each reply back with its `reasoning_content`. Many OpenAI-style clients do
+  not (Pi sends it back only with its Qwen thinking format; some send it as `<think>` text in the
+  content). The template keeps earlier turns' reasoning (`preserve_thinking` on), so such a turn is
+  rendered with an empty think block. The prompt then leaves the live tokens at the reply's first
+  token. The reply, its tool calls and everything after them were computed again on every turn
+  (stub test: 720 of 776 tokens reused, against 776 when the reasoning comes back).
+- 138a: the server keeps the replies it generated (reasoning, answer text, calls with arguments in
+  compact JSON, the last 256). An assistant turn that comes back with no reasoning, and whose text
+  and calls match a generated reply, gets that reply's reasoning before rendering. Arguments are
+  compared after a JSON round trip, so a client that re-serializes them still matches. The prompt is
+  then the one a client that replays reasoning sends, the model sees its own earlier reasoning as
+  the template intends, and the reply is reused. `--no-restore-reasoning` turns it off.
+- 138b: an assistant turn whose content starts with `<think>...</think>` (reasoning sent back as
+  text) has that part moved to the think block.
+- 138c: one line per request is appended to `~/.cache/qe-requests.log` (moved to `.1` past 4 MB;
+  `--request-log F`, `--no-request-log`). It is the server's stderr line plus when the answer
+  started after the reasoning, the reasoning token count, the total time, and any restored turns.
+  Pasting its last lines shows where real agent turns spend their time with no extra run.
+- `tests/test_openbot.py --no-reasoning-back` sends turns back the way Pi does without the Qwen
+  format.
+- Checks: test_server.sh (stub): reasoning not sent back restored, 776 reused of 720 + 56 (720
+  with `--no-restore-reasoning`); arguments re-serialized with indents still match; reasoning sent
+  inside the content moves to the think block; the restore is logged.
+
 ## Iteration 137 (round 55 measured; round 56 change unmeasured on Metal): tool calls stream as they form
 
 - Round 55 measured: idle read-ahead gave no gain. With it on, OpenBot turns took 0.97 to 3.49 s,

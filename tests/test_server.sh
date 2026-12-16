@@ -144,7 +144,42 @@ r3 = post({"model": "m", "messages": msgs + [{"role": "user", "content": "thanks
 k3 = int(r3.get("timings", {}).get("kept_reply_tokens", 0))
 ok3 = k3 >= P1 + G1
 print(("ok   " if ok3 else "FAIL ") + "back in the first chat after a second one, its reply tokens are kept (%d of %d + %d)" % (k3, P1, G1))
-sys.exit(0 if ok and ok3 else 1)
+# round 56: an agent that does not send the reasoning back (Pi without the Qwen thinking format)
+# gets it restored, so the reply's tokens are still reused
+msgs4 = [{"role": "system", "content": "You are a helper."}, {"role": "user", "content": "CALL plain.txt"}]
+r4 = post({"model": "m", "messages": msgs4, "tools": tools})
+m4 = r4["choices"][0]["message"]
+P4, G4 = r4["usage"]["prompt_tokens"], r4["usage"]["completion_tokens"]
+msgs4.append({"role": "assistant", "content": m4.get("content") or "", "tool_calls": m4.get("tool_calls")})
+msgs4.append({"role": "tool", "tool_call_id": (m4.get("tool_calls") or [{}])[0].get("id", "x"), "content": "line one"})
+r5 = post({"model": "m", "messages": msgs4, "tools": tools})
+c5 = r5["usage"]["prompt_tokens_details"]["cached_tokens"]
+ok5 = bool(m4.get("reasoning_content")) and c5 >= P4 + G4
+print(("ok   " if ok5 else "FAIL ") + "reasoning not sent back is restored, the reply is reused (%d cached of %d + %d)" % (c5, P4, G4))
+# with the arguments re-serialized by the client (spaces, other key order is not matched)
+msgs6 = [{"role": "system", "content": "You are a helper."}, {"role": "user", "content": "CALL spaced.txt"}]
+r6 = post({"model": "m", "messages": msgs6, "tools": tools})
+m6 = r6["choices"][0]["message"]
+tc6 = json.loads(json.dumps(m6.get("tool_calls")))
+for t in tc6 or []: t["function"]["arguments"] = json.dumps(json.loads(t["function"]["arguments"]), indent=1)
+msgs6.append({"role": "assistant", "content": m6.get("content"), "tool_calls": tc6})
+msgs6.append({"role": "tool", "tool_call_id": "x", "content": "line one"})
+r7 = post({"model": "m", "messages": msgs6, "tools": tools})
+c7 = r7["usage"]["prompt_tokens_details"]["cached_tokens"]
+ok7 = c7 >= r6["usage"]["prompt_tokens"] + r6["usage"]["completion_tokens"]
+print(("ok   " if ok7 else "FAIL ") + "re-serialized arguments still match (%d cached)" % c7)
+# reasoning sent back as text in the content
+msgs8 = [{"role": "system", "content": "You are a helper."}, {"role": "user", "content": "CALL text.txt"}]
+r8 = post({"model": "m", "messages": msgs8, "tools": tools})
+m8 = r8["choices"][0]["message"]
+msgs8.append({"role": "assistant", "content": "<think>" + (m8.get("reasoning_content") or "") + "</think>" + (m8.get("content") or ""), "tool_calls": m8.get("tool_calls")})
+msgs8.append({"role": "tool", "tool_call_id": "x", "content": "line one"})
+r9 = post({"model": "m", "messages": msgs8, "tools": tools})
+c9 = r9["usage"]["prompt_tokens_details"]["cached_tokens"]
+ok9 = c9 >= r8["usage"]["prompt_tokens"] + r8["usage"]["completion_tokens"]
+print(("ok   " if ok9 else "FAIL ") + "reasoning sent back inside the content goes to the think block (%d cached)" % c9)
+sys.exit(0 if ok and ok3 and ok5 and ok7 and ok9 else 1)
 PY2
+grep -q "restored the reasoning of 1 earlier reply" /tmp/qe_server_test2.log && echo "ok   restore is logged" || { echo "FAIL restore is not logged"; R=1; }
 exit $R
 

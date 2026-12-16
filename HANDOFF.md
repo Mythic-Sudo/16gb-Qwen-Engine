@@ -4,7 +4,13 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
-### Round 56 (not run yet: the Mac is kept free from 17:00 Kyiv on 2026-12-16)
+### Round 56 (not run yet: the user is using the Mac)
+
+- Turns that come back without their reasoning (Pi without the Qwen format) get it restored, so the
+  reply is reused instead of computed again each turn. `~/.cache/qe-requests.log` holds one line per
+  request: after the user has used the agent, its last lines show where real turns spend time.
+- The next run should run OpenBot with and without `--no-reasoning-back`, and paste the tail of the
+  user's own request log.
 
 - Streamed tool calls arrive as OpenAI streams them: the name once `<function=name>` is read, then
   each parameter as it is completed. Round 55 showed the server's own first-token time for a

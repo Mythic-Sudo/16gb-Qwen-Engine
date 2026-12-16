@@ -11,12 +11,14 @@
 #include "json.h"
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <sys/stat.h>
 
 using namespace qe;
 
@@ -106,6 +108,12 @@ struct ServerCfg {
     std::string log_dir;  // --log-requests DIR: each request body is written there (for checking an agent's traffic)
     bool keep_reply_tokens = true;  // --no-keep-reply-tokens: always use the template text's own tokens
     int reply_checkpoints = 3;      // --reply-checkpoints N: reuse points kept while a reply is generated
+    // round 56: an assistant turn sent back without its reasoning gets the reasoning this server
+    // generated for it (--no-restore-reasoning: render it as sent)
+    bool restore_reasoning = true;
+    // round 56: one line per request (the stderr line) appended to this file (--request-log F,
+    // --no-request-log); empty: off
+    std::string req_log;
 };
 
 // round 52: what the previous request's prompt was, to log where a new one departs from it
@@ -115,6 +123,109 @@ static int32_t g_im_start = -1;
 static std::vector<int32_t> g_live;
 // and those of the last few chats (an agent's side request, then back to the chat)
 static std::vector<std::vector<int32_t>> g_lives;
+
+// round 56: the replies this server generated, to give an assistant turn sent back without its
+// reasoning the reasoning it had. Agents that do not replay reasoning (Pi without the Qwen thinking
+// format, most OpenAI-style clients) re-render each reply with an empty think block; the prompt then
+// departs from the live tokens at the reply's first token and the reply, the tool results and
+// everything after were computed again on every turn. The template keeps earlier turns' reasoning
+// (preserve_thinking is on by default), so the restored turn is the one a client that replays
+// reasoning sends.
+struct GenReply {
+    std::string reasoning, content;          // stripped, as the template renders them
+    std::vector<std::pair<std::string, std::string>> calls;  // name, arguments (compact JSON)
+};
+static std::vector<GenReply> g_replies;
+
+static std::string strip_ws(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+static std::string norm_args(const JValue* args) {
+    if (!args) return "{}";
+    JValue parsed;
+    std::string err;
+    if (args->kind == JValue::STR) {
+        if (json_parse(args->s, &parsed, &err)) return parsed.dump();
+        return args->s;
+    }
+    return args->dump();
+}
+
+// fills reasoning_content of assistant turns that come without one and match a generated reply;
+// returns how many were filled (msgs is changed only then)
+static int restore_reasoning(JValue* msgs) {
+    if (g_replies.empty() || msgs->kind != JValue::ARR) return 0;
+    int n = 0;
+    for (auto& m : msgs->a) {
+        if (m.kind != JValue::OBJ || m.get_str("role") != "assistant") continue;
+        const JValue* r = m.get("reasoning_content");
+        if (!r) r = m.get("reasoning");
+        if (r && !(r->kind == JValue::NUL || (r->kind == JValue::STR && strip_ws(r->s).empty()) || (r->kind == JValue::ARR && r->a.empty())))
+            continue;
+        const JValue* c = m.get("content");
+        // a client that sends the reasoning back as text in the content ("<think>...</think>answer"):
+        // the template's place for it is the think block
+        if (c && c->kind == JValue::STR) {
+            const std::string t = strip_ws(c->s), op = "<think>", cl = "</think>";
+            const size_t e = t.find(cl);
+            if (t.compare(0, op.size(), op) == 0 && e != std::string::npos) {
+                const std::string rs = strip_ws(t.substr(op.size(), e - op.size())), rest = strip_ws(t.substr(e + cl.size()));
+                m.set("reasoning_content", JValue::str(rs));
+                m.set("content", JValue::str(rest));
+                ++n;
+                continue;
+            }
+        }
+        std::string content;
+        if (c && c->kind == JValue::STR) content = strip_ws(c->s);
+        else if (c && c->kind == JValue::ARR) {
+            for (auto& it : c->a)
+                if (it.kind == JValue::OBJ && it.get_str("type") == "text") content += it.get_str("text");
+                else if (it.kind == JValue::STR) content += it.s;
+            content = strip_ws(content);
+        } else if (c && c->kind != JValue::NUL) continue;
+        std::vector<std::pair<std::string, std::string>> calls;
+        if (const JValue* tc = m.get("tool_calls"))
+            for (auto& call : tc->a) {
+                if (call.kind != JValue::OBJ) continue;
+                const JValue* fn = call.get("function");
+                const JValue& src = fn && fn->kind == JValue::OBJ ? *fn : call;
+                calls.push_back({src.get_str("name"), norm_args(src.get("arguments"))});
+            }
+        for (auto it = g_replies.rbegin(); it != g_replies.rend(); ++it) {
+            if (it->reasoning.empty() || it->content != content || it->calls != calls) continue;
+            m.set("reasoning_content", JValue::str(it->reasoning));
+            ++n;
+            break;
+        }
+    }
+    return n;
+}
+
+static void remember_reply(const std::string& reasoning, const std::string& content, const std::vector<ToolCall>& calls) {
+    GenReply g;
+    g.reasoning = strip_ws(reasoning);
+    g.content = strip_ws(content);
+    if (g.reasoning.empty()) return;
+    for (auto& c : calls) {
+        JValue a;
+        std::string err;
+        g.calls.push_back({c.name, json_parse(c.arguments, &a, &err) ? a.dump() : c.arguments});
+    }
+    g_replies.push_back(std::move(g));
+    if (g_replies.size() > 256) g_replies.erase(g_replies.begin());
+}
+
+static void appendf(std::string* s, const char* fmt, ...) {
+    char b[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = std::vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (n > 0) s->append(b, (size_t)std::min(n, (int)sizeof b - 1));
+}
 
 static void remember_live() {
     if (g_live.empty()) return;
@@ -291,9 +402,15 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         if (tc->kind == JValue::STR && tc->s == "none") parse_tools = false;
     ChatFormat fmt;
     std::vector<ChatSeg> segs;
-    if (!render_chat(fmt, *msgs, tools, co, &segs, &err)) return send_error(w, 400, err);
-
     std::lock_guard<std::mutex> lk(gen_mu);  // single user: serialize generations
+    int restored = 0;
+    JValue msgs_fixed;
+    if (cfg.restore_reasoning && co.preserve_thinking && !g_replies.empty()) {
+        msgs_fixed = *msgs;
+        restored = restore_reasoning(&msgs_fixed);
+        if (restored) msgs = &msgs_fixed;
+    }
+    if (!render_chat(fmt, *msgs, tools, co, &segs, &err)) return send_error(w, 400, err);
     be.idle_end();
     struct IdleAgain { Backend& b; ~IdleAgain() { b.idle_begin(); } } idle_again{be};  // round 55
     double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -372,7 +489,7 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
                      ps.seconds, "prompt");
         return;
     }
-    double t_first = 0;
+    double t_first = 0, t_answer = 0;  // first token; first answer text or tool call (after the reasoning)
     std::string id = now_id();
     long created = (long)std::time(nullptr);
     if (stream) w.start_sse();
@@ -499,6 +616,8 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         all_reasoning += r;
         all_content += c;
         all_calls.insert(all_calls.end(), calls.begin(), calls.end());
+        if (t_answer == 0 && (!strip_ws(c).empty() || !calls.empty() || !deltas.empty()))
+            t_answer = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         if (stream && (!r.empty() || !c.empty() || !calls.empty() || !deltas.empty())) chunk(r, c, calls, deltas, false);
         if (stream && !w.alive()) return;  // client went away
         if (stopped) { finish = "stop"; break; }
@@ -520,20 +639,36 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     double t_end = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     double ttft = (t_first > 0 ? t_first : t_end) - t0;
     double decode_s = t_first > 0 ? t_end - t_first : 0;
-    std::fprintf(stderr, "[qe-server] prompt %d (reused %d from %s) ttft %.3fs prefill %.1f t/s | gen %d tok %.2f t/s | %d tool calls | finish %s%s",
+    std::string L;
+    appendf(&L, "[qe-server] prompt %d (reused %d from %s) ttft %.3fs prefill %.1f t/s | gen %d tok %.2f t/s | %d tool calls | finish %s%s",
                  ps.prompt_tokens, ps.reused_tokens, ps.source.c_str(), ttft,
                  ps.seconds > 0 ? (ps.prompt_tokens - ps.reused_tokens) / ps.seconds : 0.0, n_gen,
                  decode_s > 0 && n_gen > 1 ? (n_gen - 1) / decode_s : 0.0, (int)all_calls.size(), finish, departs.c_str());
-    if (ps.expert_bytes) std::fprintf(stderr, " | prompt read %.0f MB of experts (%llu loads), waited %.2fs", ps.expert_bytes / 1e6,
+    if (ps.expert_bytes) appendf(&L, " | prompt read %.0f MB of experts (%llu loads), waited %.2fs", ps.expert_bytes / 1e6,
                                       (unsigned long long)ps.expert_loads, ps.io_wait_s);
     if (ps.disk_read || ps.disk_written)
-        std::fprintf(stderr, " | store: read %.0f MB in %.3fs, wrote %d prefix%s %.0f MB in %.3fs", ps.disk_read / 1e6, ps.restore_s, ps.saves,
+        appendf(&L, " | store: read %.0f MB in %.3fs, wrote %d prefix%s %.0f MB in %.3fs", ps.disk_read / 1e6, ps.restore_s, ps.saves,
                      ps.saves == 1 ? "" : "es", ps.disk_written / 1e6, ps.save_s);
     // round 55: where the first token's time went
-    std::fprintf(stderr, " | ttft parts: parse+wait %.3f, tokens %.3f, prompt %.3f (batch %.3f, last token %.3f, checkpoints %.3f, device busy %.3f, host waited on device %.3f, on reads %.3f, store %.3f), first token %.3f",
+    appendf(&L, " | ttft parts: parse+wait %.3f, tokens %.3f, prompt %.3f (batch %.3f, last token %.3f, checkpoints %.3f, device busy %.3f, host waited on device %.3f, on reads %.3f, store %.3f), first token %.3f",
                  t0 - t_arrive, t_pre - t0, ps.seconds, ps.batch_s, ps.last_s, ps.snap_s, ps.dev_busy_s, ps.dev_wait_s, ps.io_wait_s,
                  ps.restore_s + ps.save_s, t_first > 0 ? t_first - t_pre - ps.seconds : 0.0);
-    std::fprintf(stderr, "\n");
+    remember_reply(all_reasoning, all_content, all_calls);
+    if (t_answer == 0) t_answer = t_end;
+    appendf(&L, " | answer after %.3fs (%d reasoning tokens), total %.2fs%s", t_answer - t_arrive, n_think, t_end - t_arrive,
+            restored ? (" | restored the reasoning of " + std::to_string(restored) + " earlier repl" + (restored == 1 ? "y" : "ies")).c_str() : "");
+    std::fprintf(stderr, "%s\n", L.c_str());
+    if (!cfg.req_log.empty()) {
+        struct stat st;
+        if (::stat(cfg.req_log.c_str(), &st) == 0 && st.st_size > (4 << 20)) std::rename(cfg.req_log.c_str(), (cfg.req_log + ".1").c_str());
+        if (FILE* f = std::fopen(cfg.req_log.c_str(), "a")) {
+            char tb[32];
+            std::time_t now = std::time(nullptr);
+            std::strftime(tb, sizeof tb, "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+            std::fprintf(f, "%s %s\n", tb, L.c_str());
+            std::fclose(f);
+        }
+    }
     JValue usage = JValue::obj();
     usage.set("prompt_tokens", JValue::num(ps.prompt_tokens));
     usage.set("completion_tokens", JValue::num(n_gen));
@@ -610,6 +745,11 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
 
 int main(int argc, char** argv) {
     ServerCfg cfg;
+    if (const char* home = std::getenv("HOME")) {
+        const std::string d = std::string(home) + "/.cache";
+        ::mkdir(d.c_str(), 0755);
+        cfg.req_log = d + "/qe-requests.log";
+    }
     std::string model;
     bool stub = false;
     CpuOptions copt;
@@ -679,6 +819,9 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-ahead" && i + 1 < argc) gopt.prefill_ahead = std::atoi(argv[++i]);
         else if (a == "--prefill-guess" && i + 1 < argc) gopt.prefill_guess = std::atoi(argv[++i]);
         else if (a == "--no-keep-reply-tokens") cfg.keep_reply_tokens = false;
+        else if (a == "--no-restore-reasoning") cfg.restore_reasoning = false;
+        else if (a == "--request-log") cfg.req_log = next();
+        else if (a == "--no-request-log") cfg.req_log.clear();
         else if (a == "--reply-checkpoints" && i + 1 < argc) cfg.reply_checkpoints = std::atoi(argv[++i]);
         else if (a == "--gemv1-rows") gopt.gemv1_rows = std::atoi(next().c_str());
         else if (a == "--no-flash-attn") gopt.flash_attn = false;
@@ -721,7 +864,7 @@ int main(int argc, char** argv) {
         else if (a == "--abort-every") copt.abort_every = std::atoi(next().c_str());
         else if (a == "--log-requests") cfg.log_dir = next();
         else if (a == "--qos") thread_qos_level() = std::atoi(next().c_str());
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 1] [--prefill-guess 1|0] [--no-keep-reply-tokens] [--reply-checkpoints 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--idle-advise-mb 0] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 1] [--prefill-guess 1|0] [--no-keep-reply-tokens] [--reply-checkpoints 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--idle-advise-mb 0] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR] [--no-restore-reasoning] [--request-log FILE] [--no-request-log]\n", a.c_str()); return 1; }
     }
     apply_thread_qos();
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
