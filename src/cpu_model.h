@@ -35,10 +35,12 @@ struct CpuOptions {
                                   // memory), so a re-read of an evicted expert often skips the SSD; false: F_NOCACHE
     bool prefill_demote = true;   // after a prompt, let decode guesses displace the experts the prompt loaded
     int prompt_stream = 1;        // round 30: prompt reads do not displace the decode working set (no demote); default since round 33 (round 31 Mac: +300 agent turn first token 3.9 s vs 9.1 off)
-    int tail_warm = -1;           // after a prompt (with demote): -1 off; 0 = keep the experts the prompt's last
+    int tail_min = 2048;          // round 54: tail_warm runs only after prompts of at least this many new tokens
+    int tail_warm = 32;           // round 54 default (round 53 Mac: decode after a real 60k prompt 23.2 t/s vs 20.6, same ids)
+                                  // after a prompt (with demote): -1 off; 0 = keep the experts the prompt's last
                                   // 256 tokens used ranked above the rest; N > 0 = also read up to N of the
                                   // most used missing ones per layer in the background
-    int tail_tokens = 256;        // round 53: prompt tokens whose expert choices tail_warm counts (the last N)
+    int tail_tokens = 4096;       // round 53: prompt tokens whose expert choices tail_warm counts (the last N; 256 before round 54)
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
     // round 52: prompt prefixes on the SSD (prefix_store.h). prefix_gb 0: off. Saved at the end of the
     // first message (system prompt and tools) when it is at least prefix_min tokens, then at message

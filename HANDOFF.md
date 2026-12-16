@@ -4,7 +4,15 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
-### Round 53 (unmeasured on Metal until its summary)
+### Round 54 (unmeasured on Metal until its summary)
+
+- Going back to an earlier chat keeps its reply tokens (chats sharing a system prompt were taken
+  for one); prompt checkpoints outlive reply ones; cache fill after long prompts default.
+- Run `./run_round54.sh`. Read each OpenBot row's expert MB and wait: short turns are bound by SSD
+  reads of missing experts (estimate from round 53's waits); the next step for near-instant turns
+  depends on those numbers.
+
+### Round 53 (measured, see RESULTS iteration 135)
 
 - Store restores bit-identical (pass history per row), router-guessed reads for short prompts,
   read-ahead back to 1, the reply's own tokens kept across turns, per-request expert read stats,

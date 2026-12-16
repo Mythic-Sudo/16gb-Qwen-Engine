@@ -125,10 +125,12 @@ static void remember_live() {
         while (d < g_lives[h].size() && d < g_live.size() && g_lives[h][d] == g_live[d]) ++d;
         if (d > bl) { bl = d; best = (int)h; }
     }
-    // the same chat (it shares most of the older list): replace it
-    if (best >= 0 && bl * 2 >= std::min(g_lives[(size_t)best].size(), g_live.size())) g_lives.erase(g_lives.begin() + best);
+    // replace only a list the new one fully contains (the same chat, carried on). Round 53 Mac: two
+    // OpenBot chats share a 16k system prompt, so "shares most of it" took chat B for chat A, chat A's
+    // own reply tokens were lost and going back to it recomputed about 1300 tokens (5 s)
+    if (best >= 0 && bl == g_lives[(size_t)best].size()) g_lives.erase(g_lives.begin() + best);
     g_lives.push_back(g_live);
-    if (g_lives.size() > 4) g_lives.erase(g_lives.begin());
+    if (g_lives.size() > 8) g_lives.erase(g_lives.begin());
 }
 
 // round 53: the model's own reply comes back in the next request as text, and the template's text
@@ -662,6 +664,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-prefetch") copt.prefetch = false;
         else if (a == "--no-prefill-demote") copt.prefill_demote = false;
         else if (a == "--tail-warm") copt.tail_warm = std::atoi(next().c_str());
+        else if (a == "--tail-min") copt.tail_min = std::atoi(next().c_str());
         else if (a == "--tail-tokens") copt.tail_tokens = std::atoi(next().c_str());
         else if (a == "--tensor-gemm2") gopt.tensor_gemm2 = std::atoi(next().c_str());
         else if (a == "--eg-parallel") gopt.eg_parallel = std::atoi(next().c_str());
@@ -678,7 +681,7 @@ int main(int argc, char** argv) {
         else if (a == "--abort-every") copt.abort_every = std::atoi(next().c_str());
         else if (a == "--log-requests") cfg.log_dir = next();
         else if (a == "--qos") thread_qos_level() = std::atoi(next().c_str());
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 1] [--prefill-guess 1|0] [--no-keep-reply-tokens] [--reply-checkpoints 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm -1|0|N] [--tail-tokens 256] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 1] [--prefill-guess 1|0] [--no-keep-reply-tokens] [--reply-checkpoints 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR]\n", a.c_str()); return 1; }
     }
     apply_thread_qos();
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it

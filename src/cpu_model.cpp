@@ -1361,7 +1361,16 @@ CpuModel::Snapshot CpuModel::capture() {
 void CpuModel::take_snapshot() {
     for (auto& o : snaps_) if (o.pos == (int)cur_.size()) return;
     snaps_.push_back(capture());
-    if ((int)snaps_.size() > opt_.max_snapshots) snaps_.erase(snaps_.begin());
+    if ((int)snaps_.size() > opt_.max_snapshots) {
+        // round 54: drop the oldest checkpoint inside a reply first (keeping the newest one), so the
+        // checkpoints inside the prompt survive (the next turn re-renders the reply and diverges inside
+        // it; round 53 Mac: going back to an earlier chat found only the shared prefix)
+        int drop = 0, nrep = 0, first_rep = -1;
+        for (int i = 0; i < (int)snaps_.size(); ++i)
+            if ((size_t)snaps_[i].pos > prompt_end_) { if (first_rep < 0) first_rep = i; ++nrep; }
+        if (nrep >= 2) drop = first_rep;
+        snaps_.erase(snaps_.begin() + drop);
+    }
 }
 
 void CpuModel::reset_state() {
@@ -1602,8 +1611,14 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
             if ((size_t)snaps_[i].pos <= prompt_end_ && (farp < 0 || snaps_[i].pos > snaps_[farp].pos)) farp = i;
         }
         const size_t kept = use_disk ? disk : live;
-        if (farp >= 0 && farp != far && snaps_[farp].pos >= opt_.prefix_min && (size_t)snaps_[farp].pos > kept + 32)
-            store_save(snaps_[farp], &ps);
+        // every checkpoint inside the last prompt, in order (the earlier one sits before the assistant
+        // header, where the next turn's re-rendered reply departs), then the furthest one
+        std::vector<int> ord;
+        for (int i = 0; i < (int)snaps_.size(); ++i)
+            if (i != far && (size_t)snaps_[i].pos <= prompt_end_ && snaps_[i].pos >= opt_.prefix_min && (size_t)snaps_[i].pos > kept + 32) ord.push_back(i);
+        std::sort(ord.begin(), ord.end(), [&](int x, int y) { return snaps_[x].pos < snaps_[y].pos; });
+        for (int i : ord) store_save(snaps_[i], &ps);
+        (void)farp;
         if (far >= 0 && snaps_[far].pos >= opt_.prefix_min && (size_t)snaps_[far].pos > kept + 32) store_save(snaps_[far], &ps);
     }
     if (use_disk) {
@@ -1633,6 +1648,7 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     // drop snapshots that no longer describe a prefix of the new token list
     snaps_.erase(std::remove_if(snaps_.begin(), snaps_.end(), [&](const Snapshot& s) { return (size_t)s.pos > lcp && (size_t)s.pos > (size_t)ps.disk_tokens; }), snaps_.end());
     ps.reused_tokens = (int)cur_.size();
+    prompt_end_ = tokens.size();  // checkpoints past this are inside the reply (take_snapshot drops those first)
     tail_ids_.clear();
     const size_t last = tokens.size() - 1;
     if (cur_.size() < last) {
@@ -1695,12 +1711,13 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
         }
         // round 13 Mac: decode after a 3k prompt read experts for 25 ms a token against 14 cold, the
         // prompt's many-times-used experts kept the next-layer guesses from finding a slot
+        const bool tw = opt_.tail_warm >= 0 && last - (size_t)ps.reused_tokens >= (size_t)std::max(1, opt_.tail_min);
         if (stream) {
             ecache_->set_prompt_mode(false);
-            if (opt_.tail_warm >= 0) warm_from_tail();
+            if (tw) warm_from_tail();
         } else if (ecache_ && opt_.prefill_demote && last - (size_t)ps.reused_tokens >= 64) {
             ecache_->demote(0.25);
-            if (opt_.tail_warm >= 0) warm_from_tail();
+            if (tw) warm_from_tail();
         }
     }
     // checkpoint the recurrent state just before the last prompt token: a repeated prompt and

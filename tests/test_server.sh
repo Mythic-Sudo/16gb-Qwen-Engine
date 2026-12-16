@@ -130,7 +130,13 @@ r2 = post({"model": "m", "messages": msgs, "tools": tools})
 c2 = r2["usage"]["prompt_tokens_details"]["cached_tokens"]
 ok = c2 >= P1 + G1
 print(("ok   " if ok else "FAIL ") + "the reply's own tokens are reused on the next turn (%d cached of %d + %d)" % (c2, P1, G1))
-sys.exit(0 if ok else 1)
+# a second chat with the same system prompt, then back to the first: its reply tokens are still kept
+post({"model": "m", "messages": [msgs[0], {"role": "user", "content": "CALL other.txt"}], "tools": tools})
+r3 = post({"model": "m", "messages": msgs + [{"role": "user", "content": "thanks"}], "tools": tools})
+k3 = int(r3.get("timings", {}).get("kept_reply_tokens", 0))
+ok3 = k3 >= P1 + G1
+print(("ok   " if ok3 else "FAIL ") + "back in the first chat after a second one, its reply tokens are kept (%d of %d + %d)" % (k3, P1, G1))
+sys.exit(0 if ok and ok3 else 1)
 PY2
 exit $R
 

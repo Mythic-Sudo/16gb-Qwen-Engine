@@ -42,7 +42,7 @@ static void usage() {
         "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [--prefix P] [--top-out f] [run flags]   teacher-forced perplexity\n"
         "  mtp-test <model.gguf> [-p text | --file f] [-n 96] [--variant name] [run flags]   MTP draft agreement per variant\n"
         "  run <model.gguf> [-p text | --ids 1,2,3 | --ids-file f] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
-        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 4] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm -1|0|N] [--tail-tokens 256] [--prompt-stream 0|1] [--json out.json] [--trace routing.txt]\n"
+        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 4] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--prompt-stream 0|1] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
         "      [--follow-new N[,M..]]   (agent turns: prompt + reply + N new tokens each, prints time to first token)\n"
         "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--release-ws] [--prefetch2 N] [--prefetch-p 0.05] [--cache-classes 3|1] [--force-file ids.txt] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 0] [--spec-keep 1|0]   (device forward pass)\n"
@@ -493,8 +493,9 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
     o.cache_classes = std::atoi(arg_after(argc, argv, "--cache-classes", "3").c_str());
     o.prefetch_queue = std::atoi(arg_after(argc, argv, "--prefetch-queue", "2").c_str());
     o.prefill_demote = !has_flag(argc, argv, "--no-prefill-demote");
-    o.tail_warm = std::atoi(arg_after(argc, argv, "--tail-warm", "-1").c_str());
-    o.tail_tokens = std::atoi(arg_after(argc, argv, "--tail-tokens", "256").c_str());
+    o.tail_warm = std::atoi(arg_after(argc, argv, "--tail-warm", "32").c_str());
+    o.tail_min = std::atoi(arg_after(argc, argv, "--tail-min", "2048").c_str());
+    o.tail_tokens = std::atoi(arg_after(argc, argv, "--tail-tokens", "4096").c_str());
     o.prompt_stream = std::atoi(arg_after(argc, argv, "--prompt-stream", "1").c_str());
     o.n_ctx = std::atoi(arg_after(argc, argv, "--ctx", "65536").c_str());
     // round 40: the model's sparse attention picker (--qsa 1), its reading variants and kept tokens

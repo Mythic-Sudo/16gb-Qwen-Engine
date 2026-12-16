@@ -85,15 +85,16 @@ reloads the shared part instead of recomputing it. Restored state gives bit-iden
 - `--no-keep-reply-tokens`: rebuild each prompt from the request's text only (default: the reply's own
   tokens are kept where the request spells the same text, so the next turn reuses the whole reply)
 - `--reply-checkpoints N` (3): checkpoints taken inside each reply, at control tokens
-- `--tail-warm N`, `--tail-tokens N` (256): after a prompt, rank (0) or also read (N per layer) the
-  experts the last tail-tokens prompt tokens chose most
+- `--tail-warm N` (32), `--tail-tokens N` (4096), `--tail-min N` (2048): after a prompt of tail-min or
+  more new tokens, rank (0) or also read (N per layer) the experts its last tail-tokens tokens chose
+  most (-1 off; round 53: decode after a 60k prompt 23.2 t/s vs 20.6)
 - timings also carry `expert_read_mb`, `expert_loads`, `expert_wait_s`, `kept_reply_tokens`
 - responses carry `timings.cache_source` (none, live, memory, disk) and the store's read and write
   times; `usage.prompt_tokens_details.cached_tokens` counts reused tokens
 
-## Round 53 run
+## Round 54 run
 
-    git pull && ./run_round53.sh /path/to/model-00001-of-00002.gguf
+    git pull && ./run_round54.sh /path/to/model-00001-of-00002.gguf
 
 ## Round 50 run (the final round; holds round 49)
 

@@ -637,6 +637,26 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 135 (round 54, unmeasured on Metal)
+
+- Round 53 measured: store restores bit-identical on the real model (prefix-test ok); decode at 64k
+  23.6 t/s (42.4 ms: device 31.9, expert reads 8.8); after a real 60k prompt 20.6 t/s, 23.2 with
+  `--tail-warm 32 --tail-tokens 4096` (same 256 ids); 512 attention splits 20.4 (slower, ids differ
+  at token 130); guessed reads for short prompts: +30 turn 1.28 s vs 1.31 off, same ids; 60k prompt
+  406 t/s, 16k 566; ppl 2.74; agent test 13 of 13; server peak 9.59 GB (now measured). OpenBot:
+  turns 0.80 to 2.80 s, new chat from the SSD 2.05 s, back to chat A 5.05 s (only the shared 16383
+  tokens found), restart 3.44 s, repeat 0.06 s. Profile at 64k: attention 6.93 ms, LM head 2.98,
+  q8_0 one-row GEMVs 2.84 (200 launches), iq3_s experts 2.65, q5_k 2.22, iq4_xs 1.74.
+- Cause of chat A's 5 s: the server kept the token lists of recent chats and replaced a list with
+  any new one that shared half of it. Two OpenBot chats share a 16k system prompt, so chat B
+  replaced chat A, A's own reply tokens were lost, its re-rendered history no longer matched the
+  stored entries past the system prompt. Now a list is replaced only by one that contains it whole
+  (8 kept). Stub test added: 0 of 776 reply tokens kept before, 836 after.
+- Checkpoints inside a reply are dropped before those inside the prompt, and every prompt
+  checkpoint is saved to the store when a chat is replaced (was only the furthest).
+- `--tail-warm 32 --tail-tokens 4096` default, applied after prompts of 2048 or more new tokens
+  (`--tail-min`); shorter agent turns keep round 53's behavior.
+
 ## Iteration 134 (round 53, unmeasured on Metal): faster turns, bit-identical restores, decode after long prompts
 
 - Round 52 on the Mac (from the coordinator's relay): OpenBot-shaped new chat 1.84 s from the SSD
