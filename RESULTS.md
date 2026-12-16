@@ -637,6 +637,20 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 129 (round 49, measurement only)
+
+- Round 45 measured (16k real prompt, 512 forced tokens): 8 guesses 26.9 t/s, 4 guesses 27.1, no
+  guesses 27.5, 7.0 GB cache 28.0 (peak 9.35 GB); 64k one draft: no drafts 24.1, all right 19.5.
+- Round 48 measured: after a real 60k prompt 17.3 t/s (57.9 ms: busy 41.2, reads 15.3; 74 guessed
+  reads per token, 44 used); 16k real 27.8; 60k prompt 414 t/s; agent turns +300 3.10 s, +2000
+  7.70 s; peak 9.20 GB. Kept-state one-draft verify at 64k: 14.3 t/s at 45% right, 20.6 at 100%,
+  against 24.3 with no drafts. Draft block agreement 44.9% at best. Speculative decoding as built
+  loses at every agreement rate, so it stays off.
+- Reading (estimate): after the real 60k prompt the SSD carries about 99 expert reads a token
+  (about 119 MB, about 40 ms at 3 GB/s), so decode there is bound by SSD reads, not the GPU.
+- Round 49 script: device time by kernel at 64k decode, a 4k prompt and a deep 2000-token turn;
+  the real 60k prompt with 6.5 GB, 7.0 GB, and 7.0 GB with 4 guesses.
+
 ## Iteration 128 (round 48, unmeasured on Metal)
 
 - Round 45 on the Mac spent over 3 hours in `cache_sim --sweep` on its 16k-token trace (the trace
