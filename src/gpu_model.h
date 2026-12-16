@@ -48,6 +48,9 @@ struct GpuOptions {
     // synced buffer until the host has handed over the next one, instead of running out of work
     // while the host groups the experts (start-up gaps). Same work, same results. 0: off
     int prefill_bridge = 0;
+    // round 59: in a short chunk (spin on), queue the shared expert before the router sync, so the GPU
+    // runs it while the host routes (same kernels and inputs; 0: after the routed experts, as before)
+    int prefill_overlap = 0;
     int prefill_ahead = 1;    // prompts: read the next N MoE layers' missing experts ahead (round 52 Mac: 3 was slower)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)

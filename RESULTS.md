@@ -637,6 +637,18 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 146 (round 60, code only): the shared expert runs while the host routes
+
+- Round 59 was stopped after about 6 minutes at the user's word (Mac in use), with no summary.
+- In a short prompt chunk each MoE router sync left the GPU with no work, and the next buffer
+  started 1.5 to 2.5 ms after hand-over (round 58). Decode avoids this by queueing the shared
+  expert after a mark and spinning only to the mark, so the GPU computes while the host routes.
+  `--prefill-overlap 1` does the same for prompt chunks when spin is on: same kernels on the same
+  inputs, queued before the routed experts instead of after. Toy "real" model on the shim, with the
+  normal and the 1-slot expert cache: same ids and follow-up reuse as without it. Off until measured;
+  pending/round60.sh compares it on OpenBot and 16k turns. Estimate, not measured: most of a short
+  turn's 0.2 to 0.3 s of start-up gaps.
+
 ## Iteration 145 (round 58 measured; one-pass tail on by default in round 59)
 
 - OpenBot short turns (17 to 38 new tokens): one pass 0.77 to 1.42 s against 0.89 to 1.74 s with three

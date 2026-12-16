@@ -2387,7 +2387,33 @@ void GpuModel::moe_batch(int il, int nt) {
                 dev_->launch(l);
             }
         }
-        flush();
+        // the shared expert (and its gate) over the chunk's rows: rows after the pair rows of PYS_
+        auto shared_rows = [&]() {
+            const uint32_t sff = (uint32_t)w.sh_gate.rows;
+            const uint64_t yo = (uint64_t)nt * topk * d * 4;
+            gemm(w.sh_gate, PB_, d, PHG_, 0, sff, nt);
+            gemm(w.sh_up, PB_, d, PHU_, 0, sff, nt);
+            swiglu(PHG_, 0, PHU_, 0, sff, sff, (uint32_t)nt);
+            gemm(w.sh_down, PHS_, sff, PYS_, yo, d, nt);
+            if (w.sh_gate_inp)
+                gemm_raw(T_F32, arena_, {&offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8}, {&GD_, 0}, {&IDN_, 0}, {&IDN_, 0}, 1, 1,
+                         (uint32_t)d, (uint64_t)d * 4, d, 1, {&PB_, 0}, {&PSG_, 0});
+        };
+        // round 59: a short chunk (spin on) runs the shared expert while the host routes, as decode
+        // does (sync_mode 2), so the GPU still has work when the experts arrive instead of going idle
+        // (round 58 Mac: 1.5 to 2.5 ms of start-up gap at each of a short turn's 40 router syncs).
+        // Same kernels on the same inputs, only queued earlier; its scratch rows are written before
+        // the routed experts reuse them, in queue order.
+        const bool sh_early = w.sh_gate && gopt_.prefill_overlap > 0 && dev_->spin_flush && gopt_.sync_mode >= 2 &&
+                              !dev_->per_kernel;
+        if (sh_early) {
+            static bool said = false;
+            if (!said) { said = true; std::fprintf(stderr, "gpu: shared expert runs while the host routes (short prompt chunks)\n"); }
+            const uint64_t mk = dev_->signal_mark();
+            shared_rows();
+            sync_to(mk);
+        } else
+            flush();
         // group the chunk's (token, expert) pairs by expert
         const int* ids = PIDS_.as<int>();
         if (opt_.tail_warm >= 0) note_tail(il, ids, nt, topk);
@@ -2513,15 +2539,9 @@ void GpuModel::moe_batch(int il, int nt) {
         }
         if (ecache_) ecache_->step();
         if (w.sh_gate) {
-            const uint32_t sff = (uint32_t)w.sh_gate.rows;
             const uint64_t yo = (uint64_t)nt * topk * d * 4;  // shared-expert rows after the pair rows
-            gemm(w.sh_gate, PB_, d, PHG_, 0, sff, nt);
-            gemm(w.sh_up, PB_, d, PHU_, 0, sff, nt);
-            swiglu(PHG_, 0, PHU_, 0, sff, sff, (uint32_t)nt);
-            gemm(w.sh_down, PHS_, sff, PYS_, yo, d, nt);
+            if (!sh_early) shared_rows();
             if (w.sh_gate_inp) {
-                gemm_raw(T_F32, arena_, {&offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8}, {&GD_, 0}, {&IDN_, 0}, {&IDN_, 0}, 1, 1,
-                         (uint32_t)d, (uint64_t)d * 4, d, 1, {&PB_, 0}, {&PSG_, 0});
                 if (gopt_.seq_kernels) {
                     Launch l;
                     l.fn = "add_sig_seq";
