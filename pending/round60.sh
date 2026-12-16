@@ -132,7 +132,7 @@ a16 a16_again
 outcmp a16_base a16_po "16k agent turns, defaults vs --prefill-overlap 1"
 outcmp a16_base a16_again "16k agent turns, defaults run twice"
 
-step "64k depth decode with --gr-upmix 1 (each gated-residual read in 2 launches instead of 5)"
+step "64k depth decode with --gr-upmix 1 (each gated-residual read in 3 launches instead of 5)"
 f64 f64_um --gr-upmix 1
 outcmp f64_a f64_um "64k decode choices, defaults vs --gr-upmix 1"
 
