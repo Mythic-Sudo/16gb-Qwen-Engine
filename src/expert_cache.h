@@ -84,7 +84,10 @@ public:
                                              std::vector<char>* ready = nullptr);
     void wait_slots(const std::vector<const uint8_t*>& slots);
     // prefill: queue loads (not guesses) for experts the next layer will need, without waiting
-    void load_ahead(int layer, const std::vector<int>& experts);
+    // hold: keep each started read pinned until acquire_many takes it (or release_ahead), so a read
+    // started several layers early is not evicted by the reads in between (round 52)
+    void load_ahead(int layer, const std::vector<int>& experts, bool hold = false);
+    void release_ahead();
     void step() { std::lock_guard<std::mutex> g(m_); pol_.tick(); }
     // after a prompt: cap every resident entry's score at s accesses, so next-layer guesses in decode
     // can displace prompt-loaded experts at once (they had many accesses and blocked the guesses)
@@ -133,6 +136,8 @@ private:
     std::vector<std::thread> io_;
     bool stop_ = false;
     bool prompt_mode_ = false;
+    std::unordered_map<uint64_t, int> ahead_;  // key -> slot pinned by load_ahead(hold)
+    std::vector<int> ahead_n_;                  // such pins per size class
 };
 
 }  // namespace qe

@@ -1963,9 +1963,11 @@ void GpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
         if (dev_eg_) engram_prefetch_start(pos0, toks, n, super_);
         for (int i = 0; i < n; i += super_) prefill_super(toks + i, std::min(super_, n - i), pos0 + i);
         engram_prefetch_end();
+        if (ecache_) ecache_->release_ahead();
         return;
     }
     for (int i = 0; i < n; i += pchunk_) prefill_chunk(toks + i, std::min(pchunk_, n - i), pos0 + i);
+    if (ecache_) ecache_->release_ahead();
 }
 
 // a span of up to super_ prompt tokens, layer by layer: every chunk of the span goes through layer il
@@ -2341,7 +2343,14 @@ void GpuModel::moe_batch(int il, int nt) {
                 if (b0 == 0 && nl >= 0 && opt_.prefetch && (int64_t)nt * topk >= 4 * E) {
                     std::vector<int> all((size_t)E);
                     std::iota(all.begin(), all.end(), 0);
-                    ecache_->load_ahead(nl, all);
+                    // round 52: several layers ahead, held until used, so the SSD keeps reading
+                    // through the attention layers' long compute in deep prompts
+                    const int depth = std::max(1, gopt_.prefill_ahead);
+                    for (int j = nl, got = 0; j < c.n_layer && got < depth; ++j) {
+                        if (!c.layers[j].moe()) continue;
+                        ecache_->load_ahead(j, all, depth > 1);
+                        ++got;
+                    }
                 }
             }
             uint32_t at = 0, maxc = 0;
@@ -2515,6 +2524,20 @@ void GpuModel::reset_state() {
         if (S_[il].host) std::memset(S_[il].host, 0, S_[il].bytes);
     }
     std::fill(eg_ring_.begin(), eg_ring_.end(), 0.f);
+}
+
+// round 52: the KV cache is position-major in host-visible buffers, so saved rows are read and
+// written in place (the device is idle between requests)
+size_t GpuModel::kv_row_bytes(int il, int w) const {
+    if (!opt_.kv_q8 || opt_.qsa || il >= (int)kc_.size() || !kc_[(size_t)il].host) return 0;
+    return CpuModel::kv_row_bytes(il, w);
+}
+
+uint8_t* GpuModel::kv_rows(int il, int w, int p0, int cnt) {
+    const DBuf& b = w == 0 ? kc_[(size_t)il] : w == 1 ? vc_[(size_t)il] : w == 2 ? ks_[(size_t)il] : vs_[(size_t)il];
+    const size_t r = CpuModel::kv_row_bytes(il, w);
+    QE_CHECK((size_t)(p0 + cnt) * r <= b.bytes, "KV rows out of range");
+    return b.as<uint8_t>() + (size_t)p0 * r;
 }
 
 CpuModel::Snapshot GpuModel::capture() {

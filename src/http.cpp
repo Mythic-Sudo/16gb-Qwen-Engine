@@ -57,6 +57,14 @@ bool HttpWriter::start_sse() {
 
 bool HttpWriter::send_event(const std::string& data) { return write_all("data: " + data + "\n\n"); }
 
+bool HttpWriter::peer_closed() {
+    if (!ok_) return true;
+    char c;
+    ssize_t n = ::recv(fd_, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0) { ok_ = false; return true; }
+    return false;  // data waiting or nothing yet (EAGAIN): still open
+}
+
 static bool read_request(int fd, HttpRequest* req) {
     std::string buf;
     char tmp[65536];

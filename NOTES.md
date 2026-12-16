@@ -175,6 +175,12 @@ library. Python is used for tooling and tests only.
 - Asking the OS scheduler for the interactive service class on latency-critical threads (--qos 1):
   Apple's documented pthread QoS API; own code.
 - Typing tool-call arguments by the tool's JSON schema: general practice for function calling; own code.
+- Saving prompt prefixes (attention KV and recurrent state) to disk and reloading the longest
+  matching one, as a tree of entries that each store only their own span: prefix caching, a known
+  serving idea (described in serving-system papers and docs); own code (src/prefix_store.cpp).
+- Stopping a request's work when the client disconnects: general web-server practice; own code.
+- Reading several layers of expert weights ahead in a prompt, pinned until used: deeper I/O
+  pipelining, a general systems idea; own code.
 
 ## Assumptions (to be checked against the round 1 dump)
 

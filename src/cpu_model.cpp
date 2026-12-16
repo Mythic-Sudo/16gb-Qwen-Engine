@@ -2,6 +2,7 @@
 // forms of hyper-connections and per-layer embeddings are assumptions until the real GGUF is seen
 // (the loader refuses to run if their tensors have shapes these forms do not expect).
 #include "cpu_model.h"
+#include <sys/stat.h>
 #include <cstdlib>
 #include "model_info.h"
 #include "io_pool.h"
@@ -44,6 +45,7 @@ CpuModel::~CpuModel() {
 
 bool CpuModel::load(const std::string& path, const CpuOptions& o, std::string* err) {
     opt_ = o;
+    model_path_ = path;
     if (!file_.open(path, err)) return false;
     TensorMap m;
     if (!load_tensor_map(o.map_path, &m, err)) return false;
@@ -1380,6 +1382,122 @@ void CpuModel::restore(const Snapshot& s) {
     // KV beyond pos is simply overwritten; truncate f32/q8 storage logically via cur_.size()
 }
 
+// ---------------------------------------------------------------- round 52: prefixes on the SSD
+size_t CpuModel::kv_row_bytes(int il, int w) const {
+    if (!opt_.kv_q8 || opt_.qsa) return 0;
+    const int nkv = cfg_.n_head_kv;
+    switch (w) {
+        case 0: return (size_t)nkv * cfg_.hd_k;
+        case 1: return (size_t)nkv * cfg_.hd_v;
+        default: return (size_t)nkv * 4;
+    }
+    (void)il;
+}
+
+uint8_t* CpuModel::kv_rows(int il, int w, int p0, int cnt) {
+    KVLayer& c = kv_[(size_t)il];
+    const size_t r = kv_row_bytes(il, w), need = (size_t)(p0 + cnt) * r;
+    switch (w) {
+        case 0: if (c.k8.size() < need) c.k8.resize(need); return (uint8_t*)c.k8.data() + (size_t)p0 * r;
+        case 1: if (c.v8.size() < need) c.v8.resize(need); return (uint8_t*)c.v8.data() + (size_t)p0 * r;
+        case 2: if (c.ks.size() * 4 < need) c.ks.resize(need / 4); return (uint8_t*)c.ks.data() + (size_t)p0 * r;
+        default: if (c.vs.size() * 4 < need) c.vs.resize(need / 4); return (uint8_t*)c.vs.data() + (size_t)p0 * r;
+    }
+}
+
+std::vector<const std::vector<float>*> CpuModel::snap_parts(const Snapshot& s) const {
+    std::vector<const std::vector<float>*> p;
+    for (const auto& d : s.delta) { p.push_back(&d.conv); p.push_back(&d.S); }
+    p.push_back(&s.eg);
+    p.push_back(&s.qring);
+    return p;
+}
+
+void CpuModel::store_init() {
+    if (store_tried_) return;
+    store_tried_ = true;
+    if (opt_.prefix_gb <= 0 || opt_.prefix_dir.empty()) return;
+    if (!opt_.kv_q8 || opt_.qsa) { std::fprintf(stderr, "prefix store: off (needs the 8-bit KV cache and dense attention)\n"); return; }
+    kv_layers_.clear();
+    std::vector<size_t> rows;
+    for (const LayerDesc& L : cfg_.layers)
+        if (L.kind == LayerKind::FULL_ATTN) {
+            kv_layers_.push_back(L.il);
+            for (int w = 0; w < 4; ++w) rows.push_back(kv_row_bytes(L.il, w));
+        }
+    {
+        std::vector<int32_t> t = tok_.encode("<|im_start|>", true);
+        if (t.size() == 1) im_start_ = t[0];
+        std::vector<int32_t> u = tok_.encode("<|im_start|>user\n", true);
+        if (u.size() >= 2 && u[0] == im_start_) user_seq_.assign(u.begin() + 1, u.end());
+    }
+    // the folder is keyed by everything that shapes the saved bytes: the model file, this engine's state
+    // layout, and which engine (device or reference) computed them
+    struct stat st;
+    std::memset(&st, 0, sizeof st);
+    ::stat(model_path_.c_str(), &st);
+    Snapshot probe = capture();
+    std::string fp = "qe-prefix v2|" + name() + "|" + model_path_ + "|" + std::to_string((long long)st.st_size) + "|" +
+                     std::to_string((long long)st.st_mtime) + "|layers " + std::to_string(cfg_.n_layer) + "|parts";
+    for (auto* p : snap_parts(probe)) fp += " " + std::to_string(p->size());
+    fp += "|rows";
+    for (size_t r : rows) fp += " " + std::to_string(r);
+    auto st_ = std::make_unique<PrefixStore>();
+    std::string err;
+    if (!st_->open(opt_.prefix_dir, fp, opt_.prefix_gb, rows, &err)) {
+        std::fprintf(stderr, "prefix store: off (%s)\n", err.c_str());
+        return;
+    }
+    std::fprintf(stderr, "prefix store: %s, %zu saved prefixes (%.2f GB of %.1f GB)\n", st_->dir().c_str(), st_->count(),
+                 st_->total_bytes() / 1e9, opt_.prefix_gb);
+    pstore_ = std::move(st_);
+}
+
+uint64_t CpuModel::store_save(const Snapshot& s, PrefillStats* ps) {
+    if (!pstore_ || s.pos <= 0 || (size_t)s.pos > cur_.size()) return 0;
+    if (pstore_->has(cur_.data(), (size_t)s.pos)) return 0;
+    const double t0 = now_sec();
+    auto kv = [&](int k, int w, int p0, int cnt) { return kv_rows(kv_layers_[(size_t)k], w, p0, cnt); };
+    const uint64_t b = pstore_->save(cur_.data(), s.pos, snap_parts(s), kv);
+    if (ps) {
+        ps->save_s += now_sec() - t0;
+        ps->disk_written += b;
+        ps->saves += b > 0;
+    }
+    return b;
+}
+
+bool CpuModel::store_restore(int ei, PrefillStats* ps) {
+    const PrefixStore::Entry& e = pstore_->entry(ei);
+    // KV rows below the common prefix of the live tokens and the entry's are already right
+    size_t valid = 0;
+    while (valid < cur_.size() && valid < e.toks.size() && cur_[valid] == e.toks[valid]) ++valid;
+    const std::vector<int32_t> toks = e.toks;  // the store may reorder entries
+    const double t0 = now_sec();
+    std::vector<std::vector<float>> parts;
+    uint64_t rd = 0;
+    auto kv = [&](int k, int w, int p0, int cnt) { return kv_rows(kv_layers_[(size_t)k], w, p0, cnt); };
+    if (!pstore_->load(ei, (int)valid, &parts, kv, &rd)) {
+        // rows past `valid` may be half written: the live state ends at `valid` with no state for it
+        cur_.resize(valid);
+        return false;
+    }
+    Snapshot s;
+    s.pos = (int)toks.size();
+    const size_t nl = parts.size() >= 2 ? (parts.size() - 2) / 2 : 0;
+    s.delta.resize(nl);
+    for (size_t l = 0; l < nl; ++l) { s.delta[l].conv = std::move(parts[2 * l]); s.delta[l].S = std::move(parts[2 * l + 1]); }
+    if (parts.size() >= 2) { s.eg = std::move(parts[parts.size() - 2]); s.qring = std::move(parts.back()); }
+    restore(s);
+    cur_ = toks;
+    if (eg_hist_.size() < toks.size()) eg_hist_.resize(toks.size(), 0);
+    std::copy(toks.begin(), toks.end(), eg_hist_.begin());
+    ps->restore_s += now_sec() - t0;
+    ps->disk_read += rd;
+    ps->disk_tokens = (int)toks.size();
+    return true;
+}
+
 PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     PrefillStats ps;
     ps.prompt_tokens = (int)tokens.size();
@@ -1388,26 +1506,62 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     double t0 = now_sec();
     QE_CHECK(!tokens.empty(), "empty prompt");
     QE_CHECK((int)tokens.size() <= opt_.n_ctx, "prompt longer than the context (%d)", opt_.n_ctx);
+    store_init();
     size_t lcp = 0;
     while (lcp < cur_.size() && lcp < tokens.size() && cur_[lcp] == tokens[lcp]) ++lcp;
     // need at least one token to run for logits
     const size_t limit = std::min(lcp, tokens.size() - 1);
-    if (cur_.size() > limit) {
-        // the live state is past the reusable point: restore the best checkpoint at or below it
-        int best = -1;
+    // the live state's best reusable point: all of it, a checkpoint, or nothing
+    size_t live = 0;
+    int live_snap = -1;
+    bool live_spec = false;
+    if (cur_.size() <= limit) {
+        live = cur_.size();
+    } else {
         for (int i = 0; i < (int)snaps_.size(); ++i)
-            if ((size_t)snaps_[i].pos <= limit && (best < 0 || snaps_[i].pos > snaps_[best].pos)) best = i;
-        // every snapshot must still describe a prefix of the old token list; the state saved before
-        // the last speculative verify pass counts too (generation that ran past the caller's output)
-        if (spec_valid_ && (size_t)spec_save_.pos <= limit && (best < 0 || spec_save_.pos > snaps_[best].pos)) restore(spec_save_);
-        else if (best >= 0) restore(snaps_[best]);
+            if ((size_t)snaps_[i].pos <= limit && (live_snap < 0 || snaps_[i].pos > snaps_[live_snap].pos)) live_snap = i;
+        if (live_snap >= 0) live = (size_t)snaps_[live_snap].pos;
+        // the state saved before the last speculative verify pass counts too (generation that ran past
+        // the caller's output)
+        if (spec_valid_ && (size_t)spec_save_.pos <= limit && (size_t)spec_save_.pos > live) { live_spec = true; live = (size_t)spec_save_.pos; }
+    }
+    // the store's longest saved prefix of this prompt
+    const int de = pstore_ ? pstore_->find(tokens.data(), tokens.size(), tokens.size() - 1) : -1;
+    const size_t disk = de >= 0 ? (size_t)pstore_->entry(de).n : 0;
+    const bool use_disk = de >= 0 && disk > live + 32;
+    if (pstore_ && cur_.size() > limit) {
+        // this request replaces the live chat past `limit`: keep its furthest checkpoint on the SSD first
+        // (worth it past 32 tokens: on the real model even a short re-read costs a second of expert reads),
+        // so going back to it (after a side request or another chat) does not recompute it
+        int far = -1;
+        for (int i = 0; i < (int)snaps_.size(); ++i)
+            if (far < 0 || snaps_[i].pos > snaps_[far].pos) far = i;
+        const size_t kept = use_disk ? disk : live;
+        if (far >= 0 && snaps_[far].pos >= opt_.prefix_min && (size_t)snaps_[far].pos > kept + 32) store_save(snaps_[far], &ps);
+    }
+    if (use_disk) {
+        if (store_restore(de, &ps)) {
+            ps.source = "disk";
+            snaps_.erase(std::remove_if(snaps_.begin(), snaps_.end(), [&](const Snapshot& s) { return (size_t)s.pos > disk; }), snaps_.end());
+        } else {
+            std::fprintf(stderr, "prefix store: restore failed, recomputing\n");
+            reset_state();
+            cur_.clear();
+            snaps_.clear();
+        }
+    } else if (cur_.size() > limit) {
+        if (live_spec) restore(spec_save_);
+        else if (live_snap >= 0) restore(snaps_[live_snap]);
         else {
             reset_state();
             cur_.clear();
         }
+        ps.source = cur_.empty() ? "none" : live_spec || live_snap >= 0 ? "memory" : "live";
+    } else {
+        ps.source = cur_.empty() ? "none" : "live";
     }
     // drop snapshots that no longer describe a prefix of the new token list
-    snaps_.erase(std::remove_if(snaps_.begin(), snaps_.end(), [&](const Snapshot& s) { return (size_t)s.pos > lcp; }), snaps_.end());
+    snaps_.erase(std::remove_if(snaps_.begin(), snaps_.end(), [&](const Snapshot& s) { return (size_t)s.pos > lcp && (size_t)s.pos > (size_t)ps.disk_tokens; }), snaps_.end());
     ps.reused_tokens = (int)cur_.size();
     tail_ids_.clear();
     const size_t last = tokens.size() - 1;
@@ -1415,20 +1569,58 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
         size_t i0 = cur_.size();
         const bool stream = ecache_ && opt_.prompt_stream > 0 && last - i0 >= 64;
         if (stream) ecache_->set_prompt_mode(true);
-        // also checkpoint before the last special token near the end (the start of the assistant
-        // header in a chat prompt): the next turn re-renders this turn's reply and can diverge
-        // right after it, before the last prompt token
-        size_t sp = last;
+        // stops: 1 = checkpoint in memory, 2 = save to the store, 4 = abort check
+        std::vector<std::pair<size_t, int>> cuts;
+        // checkpoint before the last special token near the end (the start of the assistant header in a
+        // chat prompt): the next turn re-renders this turn's reply and can diverge right after it,
+        // before the last prompt token
         for (size_t i = last; i-- > i0 + 1 && i + 64 > last;)
-            if (tok_.is_special(tokens[i])) { sp = i; break; }
-        if (sp < last) {
-            forward_batch(tokens.data() + i0, (int)(sp - i0), (int)i0);
-            cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + sp);
-            take_snapshot();
-            i0 = sp;
+            if (tok_.is_special(tokens[i])) { cuts.push_back({i, 1}); break; }
+        if (pstore_ && im_start_ >= 0) {
+            // store boundaries: the start of the second message (after the system prompt and tools), then
+            // message starts at least prefix_gap tokens past the last saved one
+            const int ds = pstore_->find(tokens.data(), tokens.size(), last);
+            size_t prev = ds >= 0 ? (size_t)pstore_->entry(ds).n : 0;
+            bool first = true, first_user = true;
+            for (size_t i = 1; i < last; ++i) {
+                if (tokens[i] != im_start_) continue;
+                // the start of the first user message ends everything an agent sends the same way in
+                // every chat (effort line, tools, its own system prompt): always a store boundary
+                const bool is_user = !user_seq_.empty() && i + user_seq_.size() < tokens.size() &&
+                                     std::equal(user_seq_.begin(), user_seq_.end(), tokens.begin() + (long)i + 1);
+                const bool want = (first || (is_user && first_user)) ? i >= (size_t)opt_.prefix_min
+                                                                     : i >= prev + (size_t)std::max(1, opt_.prefix_gap);
+                first = false;
+                if (is_user) first_user = false;
+                if (!want) continue;
+                prev = i;
+                if (i > i0 && !pstore_->has(tokens.data(), i)) cuts.push_back({i, 2});
+            }
         }
-        forward_batch(tokens.data() + i0, (int)(last - i0), (int)i0);
-        cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + last);
+        if (abort_ && opt_.abort_every > 0)
+            for (size_t p = i0 + (size_t)opt_.abort_every; p < last; p += (size_t)opt_.abort_every) cuts.push_back({p, 4});
+        std::sort(cuts.begin(), cuts.end());
+        cuts.push_back({last, 0});
+        for (size_t c = 0; c < cuts.size(); ++c) {
+            const size_t at = cuts[c].first;
+            int kind = cuts[c].second;
+            while (c + 1 < cuts.size() && cuts[c + 1].first == at) kind |= cuts[++c].second;
+            if (at > i0) {
+                forward_batch(tokens.data() + i0, (int)(at - i0), (int)i0);
+                cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + at);
+                i0 = at;
+            }
+            if (kind & 2) store_save(capture(), &ps);
+            if (kind & 1) take_snapshot();
+            if ((kind & 4) && abort_ && abort_()) {
+                // the client went away: keep what is done (the live state ends here) and stop
+                if (stream) ecache_->set_prompt_mode(false);
+                ps.aborted = true;
+                ps.seconds = now_sec() - t0;
+                spec_valid_ = false;
+                return ps;
+            }
+        }
         // round 13 Mac: decode after a 3k prompt read experts for 25 ms a token against 14 cold, the
         // prompt's many-times-used experts kept the next-layer guesses from finding a slot
         if (stream) {

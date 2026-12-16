@@ -5,8 +5,10 @@
 #include "arch.h"
 #include "backend.h"
 #include "expert_cache.h"
+#include "prefix_store.h"
 #include "thread_pool.h"
 #include "tokenizer.h"
+#include <functional>
 #include <memory>
 #include <random>
 
@@ -36,6 +38,15 @@ struct CpuOptions {
                                   // 256 tokens used ranked above the rest; N > 0 = also read up to N of the
                                   // most used missing ones per layer in the background
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
+    // round 52: prompt prefixes on the SSD (prefix_store.h). prefix_gb 0: off. Saved at the end of the
+    // first message (system prompt and tools) when it is at least prefix_min tokens, then at message
+    // starts every prefix_gap tokens, and the live chat's last checkpoint before another request
+    // replaces it (a side request, a new chat)
+    std::string prefix_dir;
+    double prefix_gb = 0;
+    int prefix_gap = 8192;
+    int prefix_min = 1024;
+    int abort_every = 8192;       // prompt tokens between abort checks
     int spec_k = 0;               // greedy decode: up to this many draft tokens from prompt lookup (0 = off)
     int spec_keep = 1;            // verify passes keep the recurrent state after each token on the device (no capture, no re-run)
     // round 40: the model's sparse attention picker (QSA indexer). 0: dense attention (as before);
@@ -75,6 +86,12 @@ public:
     int32_t sample(const SampleParams& p) override;
     void feed(int32_t tok) override;
     void set_feed_room(int n) override { spec_room = n; }
+    void set_abort(std::function<bool()> f) override { abort_ = std::move(f); }
+    // test aid: change the prefix store settings and open it again on the next prompt
+    void set_prefix_options(const CpuOptions& o) {
+        opt_.prefix_dir = o.prefix_dir; opt_.prefix_gb = o.prefix_gb; opt_.prefix_gap = o.prefix_gap; opt_.prefix_min = o.prefix_min;
+        pstore_.reset(); store_tried_ = false;
+    }
 
     const std::vector<float>& logits() const { return logits_; }
     const ArchConfig& arch() const { return cfg_; }
@@ -214,6 +231,21 @@ protected:
     virtual void restore(const Snapshot& s);
     virtual Snapshot capture();  // recurrent state at cur_.size()
     void take_snapshot();
+    // round 52: KV rows of attention layer il, array w (0 K, 1 V, 2 K scales, 3 V scales): bytes per
+    // position (0: not stored as rows) and a pointer to cnt rows from p0 (storage grown to fit)
+    virtual size_t kv_row_bytes(int il, int w) const;
+    virtual uint8_t* kv_rows(int il, int w, int p0, int cnt);
+    void store_init();
+    uint64_t store_save(const Snapshot& s, PrefillStats* ps);
+    bool store_restore(int e, PrefillStats* ps);
+    std::vector<const std::vector<float>*> snap_parts(const Snapshot& s) const;
+    std::unique_ptr<PrefixStore> pstore_;
+    bool store_tried_ = false;
+    std::vector<int> kv_layers_;  // attention layers with KV rows, in store order
+    int32_t im_start_ = -1;       // message start token (store boundaries)
+    std::vector<int32_t> user_seq_;  // the tokens after it that start a user message
+    std::string model_path_;
+    std::function<bool()> abort_;
 
     CpuOptions opt_;
     GGUFFile file_;

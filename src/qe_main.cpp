@@ -27,6 +27,7 @@ static void usage() {
     std::fprintf(stderr,
         "usage: qe <command> [args]\n"
         "  info <model.gguf> [--all-kv]        metadata, tensor families, expert layout\n"
+        "  prefix-test <model.gguf> [--gpu|--gpu-shim] [--tokens 3000]  SSD prefix store gives bit-identical logits\n"
         "  tensors <model.gguf>                every tensor: name type shape offset bytes\n"
         "  plan <model.gguf> [--budget-gb 10] [--ctx 65536] [--kv-bits 8]\n"
         "                                      memory budget split (estimates from header)\n"
@@ -519,6 +520,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         dev->concurrent = has_flag(argc, argv, "--concurrent");
         go.fast_q6k = !has_flag(argc, argv, "--no-fast-q6k");
         go.overlap_io = !has_flag(argc, argv, "--no-overlap-io");
+        go.prefill_ahead = std::atoi(arg_after(argc, argv, "--prefill-ahead", "3").c_str());
         go.gemv1_rows = std::atoi(arg_after(argc, argv, "--gemv1-rows", "4096").c_str());
         go.flash_attn = !has_flag(argc, argv, "--no-flash-attn");
         go.flash_chunk = std::atoi(arg_after(argc, argv, "--flash-chunk", "2048").c_str());
@@ -880,7 +882,9 @@ static int cmd_run(int argc, char** argv) {
             if ((int)fp.size() + n > o.n_ctx) { std::fprintf(stderr, "follow-up turn: %zu tokens would pass the context, stopped\n", fp.size()); break; }
             PrefillStats ps2;
             double a = 0, b = 0;
+            const double io0 = G ? G->io_s : 0.0;
             generate(fp, o2, ps2, a, b);
+            const double f_io = G ? G->io_s - io0 : 0.0;  // waiting on expert reads, prompt and decode
             std::printf("[");
             for (size_t i = 0; i < o2.size(); ++i) std::printf("%s%d", i ? "," : "", o2[i]);
             std::printf("]\n");
@@ -890,8 +894,8 @@ static int cmd_run(int argc, char** argv) {
                          ps2.prompt_tokens, f_reused, f_run, f_ttft, f_tps);
             print_prefill(ps2, a);
             char b2[200];
-            std::snprintf(b2, sizeof b2, "%s{\"new\":%d,\"prompt\":%d,\"reused\":%d,\"ran\":%d,\"ttft_s\":%.4f,\"decode_tps\":%.3f}",
-                          f_json.empty() ? "" : ",", nn, ps2.prompt_tokens, f_reused, f_run, f_ttft, f_tps);
+            std::snprintf(b2, sizeof b2, "%s{\"new\":%d,\"prompt\":%d,\"reused\":%d,\"ran\":%d,\"ttft_s\":%.4f,\"decode_tps\":%.3f,\"io_s\":%.3f}",
+                          f_json.empty() ? "" : ",", nn, ps2.prompt_tokens, f_reused, f_run, f_ttft, f_tps, f_io);
             f_json += b2;
             last_out = o2;
         }
@@ -1163,6 +1167,87 @@ static int cmd_mtp_test(int argc, char** argv) {
     return 0;
 }
 
+// round 52: prefixes saved on the SSD give back the exact state. Prompt A (messages of random text),
+// then prompt B that leaves A after its first message (A's last checkpoint goes to the store), then A
+// again (restored from the store): A's last logits must be bit-identical both times. Then a new store
+// instance over the same folder (a restart) serves A again.
+static int cmd_prefix_test(int argc, char** argv) {
+    std::unique_ptr<Device> dev;
+    std::unique_ptr<CpuModel> model;
+    CpuOptions o;
+    const std::string dir = arg_after(argc, argv, "--prefix-dir", "/tmp/qe-prefix-test");
+    if (!load_cli_model(argc, argv, dev, model, &o, false)) return 1;
+    const int n = std::atoi(arg_after(argc, argv, "--tokens", "3000").c_str());
+    const int msg = std::atoi(arg_after(argc, argv, "--msg", "600").c_str());
+    std::vector<int32_t> ims = model->tokenize("<|im_start|>");
+    if (ims.size() != 1) { std::fprintf(stderr, "prefix-test: model has no <|im_start|> token\n"); return 1; }
+    std::string words;
+    {   // ordinary text, so the tokenizer gives ordinary ids
+        const char* w[] = {"the", "engine", "reads", "experts", "from", "disk", "while", "attention", "keeps", "eight", "bit",
+                           "keys", "agent", "calls", "tools", "and", "waits", "for", "results", "in", "a", "loop", "of", "turns"};
+        std::mt19937 r(5);
+        for (int i = 0; i < n * 2; ++i) { words += w[r() % 24]; words += i % 13 == 12 ? ".\n" : " "; }
+    }
+    std::vector<int32_t> body = model->tokenize_plain(words);
+    auto make = [&](int first_len, int seed) {
+        std::vector<int32_t> t;
+        size_t at = (size_t)seed * 97 % 500;
+        while ((int)t.size() < n) {
+            t.push_back(ims[0]);
+            const int len = t.size() == 1 ? first_len : msg;
+            for (int i = 0; i < len && (int)t.size() < n; ++i) t.push_back(body[(at++) % body.size()]);
+        }
+        return t;
+    };
+    std::vector<int32_t> A = make(1200, 1), B = A;
+    B.resize(1205);  // leaves A right after its first message
+    B.push_back(ims[0]);
+    for (int i = 0; i < 300; ++i) B.push_back(body[(size_t)(i * 7) % body.size()]);
+    // a fresh store folder
+    std::string cmd = "rm -rf '" + dir + "'";
+    if (std::system(cmd.c_str()) != 0) {}
+    auto reopen = [&]() {
+        CpuOptions oo = o;
+        oo.prefix_dir = dir;
+        oo.prefix_gb = 2;
+        oo.prefix_min = std::atoi(arg_after(argc, argv, "--prefix-min", "512").c_str());
+        oo.prefix_gap = std::atoi(arg_after(argc, argv, "--prefix-gap", "1024").c_str());
+        return oo;
+    };
+    model->set_prefix_options(reopen());
+    auto run = [&](const std::vector<int32_t>& t, const char* what) {
+        PrefillStats ps = model->prefill(t);
+        std::fprintf(stderr, "prefix-test %-10s prompt %d reused %d (%s) %.2fs, store read %.1f MB in %.3fs, wrote %d (%.1f MB, %.3fs)\n", what,
+                     ps.prompt_tokens, ps.reused_tokens, ps.source.c_str(), ps.seconds, ps.disk_read / 1e6, ps.restore_s, ps.saves,
+                     ps.disk_written / 1e6, ps.save_s);
+        return std::make_pair(ps, model->logits());
+    };
+    auto a1 = run(A, "A");
+    auto b1 = run(B, "B");
+    auto a2 = run(A, "A again");
+    // a restart: a new store instance over the same folder; the live state is cleared by prompt B
+    // first (it diverges after A's first message), then A must come from the store
+    model->set_prefix_options(reopen());
+    auto b2 = run(B, "B again");
+    auto a3 = run(A, "A, restart");
+    const bool same2 = a1.second == a2.second, same3 = a1.second == a3.second, sameb = b1.second == b2.second;
+    const bool disk2 = a2.first.source == "disk", disk3 = a3.first.source == "disk";
+    auto maxdiff = [](const std::vector<float>& x, const std::vector<float>& y) {
+        double m = x.size() == y.size() ? 0.0 : 1e30;
+        for (size_t i = 0; i < x.size() && i < y.size(); ++i) m = std::max(m, (double)std::fabs(x[i] - y[i]));
+        return m;
+    };
+    auto amax = [](const std::vector<float>& x) { return (int)(std::max_element(x.begin(), x.end()) - x.begin()); };
+    std::printf("{\"max_abs_diff_again\":%g,\"max_abs_diff_restart\":%g,\"same_top_token\":%s,", maxdiff(a1.second, a2.second),
+                maxdiff(a1.second, a3.second), amax(a1.second) == amax(a2.second) && amax(a1.second) == amax(a3.second) ? "true" : "false");
+    std::printf("\"a_again_bitwise\":%s,\"a_again_from\":\"%s\",\"a_again_reused\":%d,\"a_restart_bitwise\":%s,\"a_restart_from\":\"%s\","
+                "\"b_again_bitwise\":%s,\"tokens\":%d,\"ok\":%s}\n",
+                same2 ? "true" : "false", a2.first.source.c_str(), a2.first.reused_tokens, same3 ? "true" : "false",
+                a3.first.source.c_str(), sameb ? "true" : "false", (int)A.size(),
+                same2 && same3 && sameb && disk2 && disk3 ? "true" : "false");
+    return same2 && same3 && sameb && disk2 && disk3 ? 0 : 2;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) { usage(); return 1; }
     thread_qos_level() = std::atoi(arg_after(argc, argv, "--qos", "0").c_str());
@@ -1180,6 +1265,7 @@ int main(int argc, char** argv) {
     if (c == "run") return cmd_run(argc, argv);
     if (c == "ppl") return cmd_ppl(argc, argv);
     if (c == "mtp-test") return cmd_mtp_test(argc, argv);
+    if (c == "prefix-test") return cmd_prefix_test(argc, argv);
     usage();
     return 1;
 }

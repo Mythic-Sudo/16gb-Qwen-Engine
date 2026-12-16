@@ -4,6 +4,17 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
+### Round 52 (work reopened 2026-12-16 for agent turns; unmeasured on Metal until its summary)
+
+- Prompt reuse across chats, side requests and restarts: SSD prefix store (src/prefix_store.cpp,
+  `--prefix-dir/--prefix-gb/--no-prefix-store`), see USAGE "Prompt reuse". Prompt read-ahead
+  `--prefill-ahead 3` (was 1). Client hang-up stops long prompts. `--log-requests DIR` and the
+  departure point in each log line show why a real agent's prompt was not reused.
+- Run `./run_round52.sh`; tests/test_openbot.py is the OpenBot/Pi-shaped check. Keep read-ahead 3
+  only if the 16k and 60k agent turns are faster than with 1 and ids match.
+- Next if turns are still slow: read the user's own request log for where OpenBot prompts depart;
+  faster deep prompt attention; decode at 64k (attention at full bandwidth).
+
 ### Final state (round 51, measured on the Mac)
 
 - Numbers per target: LIMITS.md, first table. Warm decode at 64k 22.9 to 23.3 t/s; 60k prompt 404

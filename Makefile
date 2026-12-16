@@ -14,7 +14,7 @@ else
 endif
 LDFLAGS += -lpthread
 
-CORE = src/gguf.cpp src/quant.cpp src/model_info.cpp src/io_pool.cpp src/tokenizer.cpp src/arch.cpp src/expert_cache.cpp src/cpu_model.cpp \
+CORE = src/prefix_store.cpp src/gguf.cpp src/quant.cpp src/model_info.cpp src/io_pool.cpp src/tokenizer.cpp src/arch.cpp src/expert_cache.cpp src/cpu_model.cpp \
        src/gpu_model.cpp src/device_stubs.cpp
 CORE_OBJ = $(CORE:src/%.cpp=build/%.o)
 SERVER_SRC = src/json.cpp src/http.cpp src/chat.cpp

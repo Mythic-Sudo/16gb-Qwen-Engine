@@ -39,6 +39,16 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 52 run (agent turns, OpenBot / Pi traffic)
+
+    ./run_round52.sh /path/to/model-00001-of-00002.gguf
+
+About 25 minutes (estimate). Checks the SSD prefix store bit for bit on the real model, runs
+OpenBot-shaped traffic through qe-server (`tests/test_openbot.py`: ~20k-token system prompt, Pi's
+tools, thinking, tool turns, a new message, a second chat, a side request, then a restart), times
+agent turns after a real 16k and 60k prompt with prompt read-ahead 3 vs 1, the 64k decode, perplexity
+and the round 51 agent checks. Paste `results/round52_*/summary.txt` back.
+
 ## Round 51 run (the final round: M6 options, agent-ready server)
 
     ./run_round51.sh /path/to/model-00001-of-00002.gguf
@@ -57,6 +67,22 @@ Defaults: Metal, 64k context, 8-bit KV, automatic expert cache (7.0 GB at the 10
 about 9.4 GB measured with 7.0 GB), 4 next-layer guesses, prompt-lookup drafts off, bf16 decode
 routers when exact. `--mem-budget-gb N` moves the cache size; `--expert-cache-gb G` sets it.
 `--dec-kernel 13` selects the batched-load attention kernel (same sums as the default kernel 11).
+
+Prompt reuse (round 52). The server keeps the live chat in memory and saves prompt prefixes to the
+SSD (`~/.cache/qe-prefix`, 4 GB by default, least recently used dropped first, never below 2 GB of
+free disk): the end of an agent's fixed part (tools and system prompt, at the first user message),
+message starts every 8192 tokens, and the live chat whenever another request replaces it. A new
+chat with the same system prompt, a side request (a title, a summary) or a server restart then
+reloads the shared part instead of recomputing it. Restored state gives bit-identical logits.
+
+- `--prefix-dir D`, `--prefix-gb G`, `--no-prefix-store`: where, how much, or off
+- `--prefix-min N` (1024), `--prefix-gap N` (8192): smallest saved prefix, spacing of saves
+- `--abort-every N` (8192): a streamed prompt stops at the next N-token step once the client hangs up
+- `--log-requests DIR`: writes every request body as JSON (to see why a prompt was not reused);
+  each request's log line already says where its prompt departs from the last one
+- `--prefill-ahead N` (3): prompts read the next N MoE layers' missing experts ahead
+- responses carry `timings.cache_source` (none, live, memory, disk) and the store's read and write
+  times; `usage.prompt_tokens_details.cached_tokens` counts reused tokens
 
 ## Round 50 run (the final round; holds round 49)
 

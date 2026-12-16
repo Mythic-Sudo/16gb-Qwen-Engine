@@ -1,6 +1,7 @@
 // Interface between the HTTP server and the inference engine. Original code.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,15 @@ struct PrefillStats {
     int prompt_tokens = 0;
     int reused_tokens = 0;    // served from the prefix/KV cache
     double seconds = 0;
+    // round 52: where the reused prefix came from ("none", "live", "memory" checkpoint, "disk" store),
+    // seconds spent restoring it and saving prefixes to the store, and whether the caller's abort
+    // check stopped the prompt early (the tokens done so far stay reusable)
+    std::string source = "none";
+    int disk_tokens = 0;
+    double restore_s = 0, save_s = 0;
+    uint64_t disk_read = 0, disk_written = 0;
+    int saves = 0;
+    bool aborted = false;
 };
 
 class Backend {
@@ -37,6 +47,9 @@ public:
     // how many more tokens the caller will feed after the next one (lets an engine that decodes
     // ahead stop where the caller's output stops); optional
     virtual void set_feed_room(int) {}
+    // checked between prompt pieces; returning true stops the prompt early (prefill then returns
+    // with aborted set and no logits)
+    virtual void set_abort(std::function<bool()>) {}
 };
 
 }  // namespace qe

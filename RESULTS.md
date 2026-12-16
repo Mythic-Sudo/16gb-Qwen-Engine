@@ -637,6 +637,33 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 133 (round 52, unmeasured on Metal): agent turns and new messages
+
+- Why turns and new messages were slow (reading of the server code; OpenBot traffic not yet logged):
+  the server kept one live chat with checkpoints near the prompt end. Any request that left it (a
+  second OpenBot thread with the same ~20k system prompt, a side request, a restart) recomputed the
+  whole prompt, about 36 s for 20k tokens at 560 t/s (estimate from round 51's 16k rate). Inside
+  one chat, turns already extended the last prompt (round 51: 0.5 to 0.9 s warm, 13 of 13).
+- 133a: SSD prefix store (src/prefix_store.cpp). Entries form a tree: each file holds the KV rows
+  of its own span, the recurrent state at its end and its tokens, and names its parent. Saved at the
+  first user message (end of tools and system prompt), at message starts every 8192 tokens, and for
+  the live chat whenever a request replaces it by more than 32 tokens. Restore reads only the rows
+  past what the live state already shares. 4 GB budget, least recently used leaf dropped first,
+  kept across restarts, keyed by model file, size, time and state layout.
+- 133b: streamed prompts stop every 8192 tokens if the client has closed the connection.
+- 133c: prompts read the next 3 MoE layers' missing experts ahead (was 1), pinned until used (a
+  quarter of each cache class at most). Round 31 split a +300 agent turn at 60k depth into device
+  2.06 s and reads 1.85 s; deeper read-ahead should let the reads run during the deep attention
+  layers (estimate, timed against 1 in round 52).
+- 133d: request log (`--log-requests`), the point where each prompt departs from the last one, and
+  `timings.cache_source` / store times in responses.
+- Checks here: `qe prefix-test` bit-identical logits after a disk restore and after a restart on 3
+  toy models (CPU) and on the GPU shim; toy-model qe-server with tests/test_openbot.py: new chat
+  reuses 9880 of 9953 tokens from disk (0.32 s against 28 s), back to chat A after another chat and
+  a side request 10131 cached, restart reuses the shared prefix, repeated request same reply; shim
+  ids unchanged; read-ahead 1, 3, 5 same ids with 3 to 114 cache slots; protocol test, GPU glue,
+  kernel names ok.
+
 ## Iteration 132 (round 51 measured on the Mac; final state)
 
 - Round 51, true defaults, 64k depth, 512 forced real tokens: 22.9 / 23.3 t/s (43.6 ms: busy 32.5,

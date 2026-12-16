@@ -264,6 +264,14 @@ std::vector<const uint8_t*> ExpertCache::acquire_many(int layer, const std::vect
         }
         if (!prompt_mode_) pol_.touch(s);
         pol_.pin(s);
+        if (!ahead_.empty()) {
+            auto it = ahead_.find(k);
+            if (it != ahead_.end()) {
+                pol_.unpin(it->second);
+                --ahead_n_[(size_t)cls_of_key(k)];
+                ahead_.erase(it);
+            }
+        }
         slot[i] = s;
     }
     // demand loads go ahead of queued prefetch guesses (their order among themselves is kept)
@@ -331,13 +339,35 @@ void ExpertCache::warm(int layer, int expert, double w, bool load) {
     io_cv_.notify_all();
 }
 
-void ExpertCache::load_ahead(int layer, const std::vector<int>& experts) {
+void ExpertCache::load_ahead(int layer, const std::vector<int>& experts, bool hold) {
     std::lock_guard<std::mutex> g(m_);
+    const int c = layer_cls_[(size_t)layer];
+    if (hold) {
+        if (ahead_n_.size() != class_slots_.size()) ahead_n_.assign(class_slots_.size(), 0);
+        // held pins never take more than a quarter of the class, so demand reads always find slots
+        if (ahead_n_[(size_t)c] + (int)experts.size() > class_slots_[(size_t)c] / 4) return;
+    }
     for (int e : experts) {
         uint64_t k = CachePolicy::key(layer, e);
         if (pol_.find(k) >= 0) continue;
-        if (start_load(k, false) < 0) break;  // nothing evictable left: stop, the demand path will load the rest
+        const int s = start_load(k, false);
+        if (s < 0) break;  // nothing evictable left: stop, the demand path will load the rest
+        if (hold) {
+            pol_.pin(s);
+            ahead_[k] = s;
+            ++ahead_n_[(size_t)c];
+        }
     }
+}
+
+void ExpertCache::release_ahead() {
+    {
+        std::lock_guard<std::mutex> g(m_);
+        for (auto& kv : ahead_) pol_.unpin(kv.second);
+        ahead_.clear();
+        std::fill(ahead_n_.begin(), ahead_n_.end(), 0);
+    }
+    cv_.notify_all();
 }
 
 }  // namespace qe

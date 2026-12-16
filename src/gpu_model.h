@@ -31,6 +31,7 @@ struct GpuOptions {
     bool fuse_gr = true;      // run each gated-residual post step inside the next sublayer's norm launch
     bool dn_reg = true;       // prompt-chunk delta-net scan with the state in registers (false: threadgroup-memory dn_scan)
     int mma_attn = 8;         // prompt-chunk attention on the matrix units, query tokens per threadgroup (4 or 8; 0: off)
+    int prefill_ahead = 3;    // prompts: read the next N MoE layers' missing experts ahead (1 = round 51)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
     int dec_splits = 256;     // long-context decode attention (attn_dec): about this many key chunks per kv head, 0 = off
@@ -79,6 +80,8 @@ protected:
     void reset_state() override;
     void restore(const Snapshot& s) override;
     Snapshot capture() override;
+    size_t kv_row_bytes(int il, int w) const override;
+    uint8_t* kv_rows(int il, int w, int p0, int cnt) override;
     void forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) override;
     bool verify_keep(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) override;
     void verify_take(int j) override;

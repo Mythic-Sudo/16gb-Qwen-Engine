@@ -20,6 +20,8 @@ public:
     bool start_sse();
     bool send_event(const std::string& data);  // writes "data: <data>\n\n"
     bool alive() const { return ok_; }
+    // the client closed its side (checked without writing; a request body is already read)
+    bool peer_closed();
     bool responded() const { return started_; }
 
 private:
