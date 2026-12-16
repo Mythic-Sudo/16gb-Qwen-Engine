@@ -9,6 +9,9 @@ code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` an
 - Turns that come back without their reasoning (Pi without the Qwen format) get it restored, so the
   reply is reused instead of computed again each turn. `~/.cache/qe-requests.log` holds one line per
   request: after the user has used the agent, its last lines show where real turns spend time.
+- A client that turns `preserve_thinking` off is named in the request log ("client asked to drop
+  earlier reasoning"); `--preserve-thinking always` (off by default) keeps it. Use it only if the log
+  shows that line and the agent's answers look the same.
 - The next run should run OpenBot with and without `--no-reasoning-back`, and paste the tail of the
   user's own request log.
 

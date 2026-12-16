@@ -604,7 +604,10 @@ the first piece names the call as soon as `<function=name>` is generated, then e
 added to `arguments` once it is complete) with `finish_reason` `tool_calls`; arguments are typed by each tool's JSON schema. An assistant
 turn sent back without its reasoning, if it matches a reply this server generated, gets that
 reasoning back (`--no-restore-reasoning` turns this off); reasoning sent back as `<think>...</think>`
-text in the content goes to the think block. Each request adds one line to
+text in the content goes to the think block. A client that sets
+`chat_template_kwargs.preserve_thinking` to false drops earlier turns' reasoning, so each new user
+message computes the history again; the request log says so, and `--preserve-thinking always` keeps
+the reasoning (the template's own default) whatever the client asks. Each request adds one line to
 `~/.cache/qe-requests.log` (`--request-log F`, `--no-request-log`): reuse, prompt time, the first
 token's parts, when the answer started after the reasoning, and the total. Send
 the assistant turn back with its `reasoning_content` and `tool_calls` and the next request reuses

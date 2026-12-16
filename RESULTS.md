@@ -637,6 +637,15 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 139 (round 56, code only): clients that drop earlier reasoning
+
+- A client that sends `chat_template_kwargs.preserve_thinking: false` makes the template drop the
+  reasoning of every turn before the last user message. Each new user message then departs from the
+  live tokens at the first earlier reply, and the whole history after the system prompt is computed
+  again. The request log now names this case. `--preserve-thinking always` keeps the reasoning (the
+  template's default) whatever the client asks; off by default, because it changes the prompt the
+  client chose. Built on Linux; not run (the user asked for code only).
+
 ## Iteration 138 (round 56, code only: the user is using the Mac): agents that drop the reasoning
 
 - The user tested the latest build with a real agent at about 20k context: turns still feel slow.

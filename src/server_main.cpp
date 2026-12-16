@@ -114,6 +114,11 @@ struct ServerCfg {
     // round 56: one line per request (the stderr line) appended to this file (--request-log F,
     // --no-request-log); empty: off
     std::string req_log;
+    // round 56: --preserve-thinking always: keep earlier turns' reasoning even when a client asks the
+    // template to drop it (chat_template_kwargs.preserve_thinking false). Dropping it makes every new
+    // user message depart from the live tokens at the first earlier reply, so the whole history after
+    // the system prompt is computed again. Off by default: the client's choice is followed.
+    bool force_preserve = false;
 };
 
 // round 52: what the previous request's prompt was, to log where a new one departs from it
@@ -368,6 +373,7 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     // thinking controls: reasoning_effort (OpenAI words or the template's), enable_thinking,
     // thinking_budget_tokens (top level, in chat_template_kwargs, or thinking.budget_tokens)
     ChatOptions co;
+    std::string preserve_note;
     int think_budget = (int)body.get_num("thinking_budget_tokens", -1);
     bool enable_thinking = true;
     std::string effort_in = body.get_str("reasoning_effort");
@@ -377,6 +383,11 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         enable_thinking = kw->get_bool("enable_thinking", true);
         think_budget = (int)kw->get_num("thinking_budget_tokens", think_budget);
         co.preserve_thinking = kw->get_bool("preserve_thinking", true);
+        if (!co.preserve_thinking) {
+            preserve_note = cfg.force_preserve ? " | client asked to drop earlier reasoning (kept: --preserve-thinking always)"
+                                               : " | client asked to drop earlier reasoning (history recomputed on each new user message)";
+            if (cfg.force_preserve) co.preserve_thinking = true;
+        }
         if (!kw->get_str("reasoning_effort").empty()) effort_in = kw->get_str("reasoning_effort");
     }
     if (const JValue* th = body.get("thinking")) {  // {"type":"enabled","budget_tokens":N}
@@ -656,7 +667,8 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     remember_reply(all_reasoning, all_content, all_calls);
     if (t_answer == 0) t_answer = t_end;
     appendf(&L, " | answer after %.3fs (%d reasoning tokens), total %.2fs%s", t_answer - t_arrive, n_think, t_end - t_arrive,
-            restored ? (" | restored the reasoning of " + std::to_string(restored) + " earlier repl" + (restored == 1 ? "y" : "ies")).c_str() : "");
+            (restored ? (" | restored the reasoning of " + std::to_string(restored) + " earlier repl" + (restored == 1 ? "y" : "ies")) : std::string()).c_str());
+    L += preserve_note;
     std::fprintf(stderr, "%s\n", L.c_str());
     if (!cfg.req_log.empty()) {
         struct stat st;
@@ -820,6 +832,12 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-guess" && i + 1 < argc) gopt.prefill_guess = std::atoi(argv[++i]);
         else if (a == "--no-keep-reply-tokens") cfg.keep_reply_tokens = false;
         else if (a == "--no-restore-reasoning") cfg.restore_reasoning = false;
+        else if (a == "--preserve-thinking") {
+            const std::string v = next();
+            if (v == "always") cfg.force_preserve = true;
+            else if (v == "client") cfg.force_preserve = false;
+            else { std::fprintf(stderr, "--preserve-thinking takes always or client\n"); return 1; }
+        }
         else if (a == "--request-log") cfg.req_log = next();
         else if (a == "--no-request-log") cfg.req_log.clear();
         else if (a == "--reply-checkpoints" && i + 1 < argc) cfg.reply_checkpoints = std::atoi(argv[++i]);
@@ -864,7 +882,7 @@ int main(int argc, char** argv) {
         else if (a == "--abort-every") copt.abort_every = std::atoi(next().c_str());
         else if (a == "--log-requests") cfg.log_dir = next();
         else if (a == "--qos") thread_qos_level() = std::atoi(next().c_str());
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 1] [--prefill-guess 1|0] [--no-keep-reply-tokens] [--reply-checkpoints 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--idle-advise-mb 0] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR] [--no-restore-reasoning] [--request-log FILE] [--no-request-log]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 1] [--prefill-guess 1|0] [--no-keep-reply-tokens] [--reply-checkpoints 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--idle-advise-mb 0] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR] [--no-restore-reasoning] [--preserve-thinking client|always] [--request-log FILE] [--no-request-log]\n", a.c_str()); return 1; }
     }
     apply_thread_qos();
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
