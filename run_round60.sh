@@ -1,6 +1,4 @@
 #!/bin/bash
-# (Held: rename to run_round60.sh in the repo root when the user says the Mac is free. Round 59 was
-# stopped early with no summary; this script repeats its checks.)
 # Round 60: the GPU runs the shared expert while the host routes a short prompt chunk.
 #   - round 58: at each of a short turn's 40 router syncs the GPU went idle and took 1.5 to 2.5 ms to
 #     start the next buffer. --prefill-overlap 1 queues the shared expert before the sync (as decode
@@ -17,7 +15,7 @@
 # About 20 minutes, an estimate; every step has a hard limit and the run stops starting steps after
 # 35 minutes. Output: results/round60_<host>_<time>/summary.txt (paste that file back).
 cd "$(dirname "$0")"
-if [ $# -lt 1 ]; then sed -n 4,18p "$0"; exit 1; fi
+if [ $# -lt 1 ]; then sed -n 2,16p "$0"; exit 1; fi
 TS=$(date +%Y%m%d_%H%M%S)
 HOST=$(hostname -s 2>/dev/null || echo mac)
 OUT="results/round60_${HOST}_${TS}"

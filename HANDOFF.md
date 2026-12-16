@@ -4,7 +4,7 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
-### Round 60 (pending/round60.sh, held: the user said no testing at 21:26 Kyiv)
+### Round 60 (run_round60.sh, released 21:59 Kyiv when the user allowed testing)
 
 - Round 59 was stopped early with no summary. Round 60 adds `--prefill-overlap 1` (the GPU runs the
   shared expert while the host routes a short chunk) and compares it with the defaults. It also

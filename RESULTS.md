@@ -647,7 +647,7 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   Each row's sum is formed in the same lane and block order as gemv_q8_0_fast, so the sums match.
   162 fewer dependent launches and no G round trip a token. Toy "real" model with a Q8_0 up matrix
   (new test switch QE_TOY_HC_UP=q8), shim with the normal and the 1-slot cache: logits bit-identical
-  to the three-launch path, same 24 ids. Off until measured; pending/round60.sh times it at 64k and
+  to the three-launch path, same 24 ids. Off until measured; run_round60.sh times it at 64k and
   compares the decode choices. Estimate, not measured: 0.5 to 1.5 ms a token.
 - 148: `--pair-gemv 1` (decode): this layer's router and the guessed next routers run as one launch
   (grid z picks the matrix, rows of pred_logits_ by E), and the shared expert's gate and up run as
@@ -667,7 +667,7 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   `--prefill-overlap 1` does the same for prompt chunks when spin is on: same kernels on the same
   inputs, queued before the routed experts instead of after. Toy "real" model on the shim, with the
   normal and the 1-slot expert cache: same ids and follow-up reuse as without it. Off until measured;
-  pending/round60.sh compares it on OpenBot and 16k turns. Estimate, not measured: most of a short
+  run_round60.sh compares it on OpenBot and 16k turns. Estimate, not measured: most of a short
   turn's 0.2 to 0.3 s of start-up gaps.
 
 ## Iteration 145 (round 58 measured; one-pass tail on by default in round 59)
