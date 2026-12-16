@@ -637,6 +637,25 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 120 (round 40, unmeasured on Metal)
+
+- 120: `--qsa 1`, the sparse attention picker on the 10 attention layers in decode. Device kernels
+  qsa_pool (block mean, norm, rope from a table worked out in double at load), qsa_ring (raw keys of
+  the open block), qsa_score (4 heads, relu dots summed), qsa_topk (one threadgroup of 1024 threads,
+  bitwise search for the k-th score, ties to the lower block, output in block order), and
+  attn_decs_256 / attn_decode_partial_sp (attention through a key list; same arithmetic as
+  attn_dec / attn_decode_partial). Prompt GEMMs add the indexer keys (BF16, 2048 x 128) and pool them.
+- Checks here: test_msl_exec (pooled keys in 4 readings across a ring split, scores, top-k of
+  1/17/100/255/299 of 300 with ties, 512 of 16383, sparse attention at hd 256 and 16 against
+  double references: all ok). Toy model: shim GPU ids equal the CPU picker ids over 60 tokens
+  (sparse from token 64); the prompt path gives the same ids at chunks of 7, 32 and 64; shim ids
+  with `--qsa 0` unchanged.
+- Estimate (not measured): at 64k decode attention reads about 2050 of 64000 keys per layer, so
+  most of attn_decv's 14.1 ms per token (round 35 profile) goes; a guess of 55 to about 42 ms per
+  token. Picker cost: about 10 x (score 16000 blocks + top-k), well under 1 ms, also a guess.
+- Round 40 gates readings 0, 16, 2, 1, 8 on 16k text (rule unchanged, first pass wins) and times
+  64k decode with the best one.
+
 ## Iteration 119 (round 39, unmeasured on Metal)
 
 - 119: attm3_256 (`--attm 3`; `--attm 4` = past 4096 keys). Same partials and half-precision math as

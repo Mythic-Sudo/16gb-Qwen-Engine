@@ -346,7 +346,7 @@ bool ArchConfig::load(GGUFFile& f, const TensorMap& m, std::string* err) {
                       eg_reset_eos ? "resets history" : "ignored");
         log.push_back(b);
     }
-    if (idx_topk > 0) log.push_back("sparse attention indexer present (top " + std::to_string(idx_topk) + "): attention runs dense; exact only up to " +
+    if (idx_topk > 0) log.push_back("sparse attention indexer present (top " + std::to_string(idx_topk) + "): attention runs dense unless --qsa 1; dense is exact only up to " +
                                     std::to_string(idx_topk) + " tokens of context (see LIMITS.md)");
 
     // derive delta-net sizes from tensors when metadata is missing

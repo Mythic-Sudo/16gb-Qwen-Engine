@@ -278,7 +278,9 @@ void CpuModel::attn_full(int il, const float* a, int pos, float* out, int rope_p
         std::memcpy(&c.vf[(size_t)pos * nkv * hdv], v.data(), v.size() * 4);
     }
     std::vector<float> o((size_t)nh * hdv, 0.f);
-    const int T = pos + 1;
+    std::vector<int> keys;  // round 40: positions the sparse picker chose (empty: all)
+    if (qsa_at(il)) qsa_pick(il, a, pos, keys);
+    const int T = keys.empty() ? pos + 1 : (int)keys.size();
     const float scale = 1.0f / std::sqrt((float)hd);
     pool_->parallel_for(nh, [&](int64_t hb, int64_t he, int) {
         std::vector<float> sc((size_t)T);
@@ -286,7 +288,8 @@ void CpuModel::attn_full(int il, const float* a, int pos, float* out, int rope_p
             const int kh = (int)(h / (nh / nkv));
             const float* qh = &q[(size_t)h * hd];
             float mx = -1e30f;
-            for (int t = 0; t < T; ++t) {
+            for (int j = 0; j < T; ++j) {
+                const int t = keys.empty() ? j : keys[(size_t)j];
                 float s = 0;
                 if (opt_.kv_q8) {
                     const int8_t* kr = &c.k8[((size_t)t * nkv + kh) * hd];
@@ -296,14 +299,15 @@ void CpuModel::attn_full(int il, const float* a, int pos, float* out, int rope_p
                     const float* kr = &c.kf[((size_t)t * nkv + kh) * hd];
                     for (int i = 0; i < hd; ++i) s += qh[i] * kr[i];
                 }
-                sc[t] = s * scale;
-                mx = std::max(mx, sc[t]);
+                sc[j] = s * scale;
+                mx = std::max(mx, sc[j]);
             }
             double sum = 0;
-            for (int t = 0; t < T; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+            for (int j = 0; j < T; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
             float* oh = &o[(size_t)h * hdv];
-            for (int t = 0; t < T; ++t) {
-                float p = (float)(sc[t] / sum);
+            for (int j = 0; j < T; ++j) {
+                const int t = keys.empty() ? j : keys[(size_t)j];
+                float p = (float)(sc[j] / sum);
                 if (opt_.kv_q8) {
                     const int8_t* vr = &c.v8[((size_t)t * nkv + kh) * hdv];
                     float pv = p * c.vs[(size_t)t * nkv + kh];
@@ -319,6 +323,101 @@ void CpuModel::attn_full(int il, const float* a, int pos, float* out, int rope_p
         for (size_t i = 0; i < o.size(); ++i) o[i] *= sigm(gate[i]);
     const GTensor* wo = L.get("wo");
     matvec(wo, 0, wo->ne[1], o.data(), out);
+}
+
+// ---------------------------------------------------------------- sparse attention picker (round 40)
+// The model's QSA indexer, from its public description (NOTES.md): per attention layer, a raw key per
+// token (k_proj); every bs tokens (attention.compress_ratios) the block's mean raw key, normed (k_norm)
+// and rotated at the block's position, is one pooled key. The query (q_proj: idx_heads heads of
+// idx_dim, q_norm per head, rotated at its position) scores each finished block as the sum over heads
+// of relu(q_h . key_b). When there are more finished blocks than top_k / bs, attention reads only the
+// best top_k / bs blocks (ties to the lower block) and the unfinished block's tokens; otherwise all.
+bool CpuModel::qsa_at(int il) const {
+    if (!opt_.qsa || il >= cfg_.n_layer || cfg_.idx_dim <= 0 || cfg_.idx_heads <= 0 || cfg_.idx_dim % 4 || cfg_.idx_heads > 8 ||
+        cfg_.idx_dim > 256 || qsa_keep() <= 0)
+        return false;
+    const LayerDesc& L = lay(il);
+    return L.kind == LayerKind::FULL_ATTN && L.has("idx_q") && L.has("idx_k") && L.has("idx_q_norm") && L.has("idx_k_norm") &&
+           qsa_bs(il) > 0;
+}
+int CpuModel::qsa_bs(int il) const {
+    return il < (int)cfg_.compress.size() && cfg_.compress[(size_t)il] > 0 ? cfg_.compress[(size_t)il] : 4;
+}
+int CpuModel::qsa_rd() const { return std::max(0, std::min(cfg_.rope_dims, cfg_.idx_dim / 2) / 2 * 2); }
+
+void CpuModel::qsa_rope(float* x, int p) {
+    const int rd = qsa_rd(), h = rd / 2, off = qsa_roff();
+    const bool neox = qsa_neox();
+    for (int i = 0; i < h; ++i) {
+        const double th = p * std::pow((double)cfg_.rope_base, -2.0 * i / rd);
+        const float c = (float)std::cos(th), s = (float)std::sin(th);
+        const int i0 = off + (neox ? i : 2 * i), i1 = off + (neox ? i + h : 2 * i + 1);
+        const float x0 = x[i0], x1 = x[i1];
+        x[i0] = x0 * c - x1 * s;
+        x[i1] = x0 * s + x1 * c;
+    }
+}
+
+void CpuModel::qsa_pick(int il, const float* a, int pos, std::vector<int>& keys) {
+    const LayerDesc& L = lay(il);
+    const int nhi = cfg_.idx_heads, dim = cfg_.idx_dim, bs = qsa_bs(il);
+    KVLayer& c = kv_[il];
+    if (c.iring.size() != (size_t)bs * dim) c.iring.assign((size_t)bs * dim, 0.f);
+    std::vector<float> ik((size_t)dim);
+    matvec(L.get("idx_k"), 0, dim, a, ik.data());
+    std::memcpy(&c.iring[(size_t)(pos % bs) * dim], ik.data(), (size_t)dim * 4);
+    if ((pos + 1) % bs == 0) {  // block pos / bs is finished: pool it
+        const int b = pos / bs;
+        std::vector<float> x((size_t)dim);
+        for (int d = 0; d < dim; ++d) {
+            float s = 0;
+            for (int j = 0; j < bs; ++j) s += c.iring[(size_t)j * dim + d];
+            x[(size_t)d] = s / (float)bs;
+        }
+        double mu = 0, ss = 0;
+        if (opt_.qsa_var & 1) {
+            for (float v : x) mu += v;
+            mu /= dim;
+        }
+        for (float v : x) ss += ((double)v - mu) * ((double)v - mu);
+        const float sc = 1.0f / std::sqrt((float)(ss / dim) + cfg_.rms_eps);
+        const std::vector<float>& w = vec(L.get("idx_k_norm"));
+        const float add = qsa_plus_one(L.get("idx_k_norm")) ? 1.0f : 0.0f;
+        for (int d = 0; d < dim; ++d) x[(size_t)d] = (float)(x[(size_t)d] - mu) * sc * (w[(size_t)d % w.size()] + add);
+        qsa_rope(x.data(), b * bs + ((opt_.qsa_var & 8) ? bs - 1 : 0));
+        if (c.ipool.size() < (size_t)(b + 1) * dim) c.ipool.resize((size_t)(b + 1) * dim);
+        std::memcpy(&c.ipool[(size_t)b * dim], x.data(), (size_t)dim * 4);
+    }
+    const int npool = (pos + 1) / bs, keep = qsa_keep() / bs;
+    if (npool <= keep) return;  // everything fits: dense
+    std::vector<float> iq((size_t)nhi * dim);
+    matvec(L.get("idx_q"), 0, nhi * dim, a, iq.data());
+    const bool po = qsa_plus_one(L.get("idx_q_norm"));
+    for (int h = 0; h < nhi; ++h) {
+        rmsnorm(&iq[(size_t)h * dim], L.get("idx_q_norm"), &iq[(size_t)h * dim], dim, po);
+        qsa_rope(&iq[(size_t)h * dim], pos);
+    }
+    std::vector<float> sc((size_t)npool);
+    for (int b = 0; b < npool; ++b) {
+        float tot = 0;
+        for (int h = 0; h < nhi; ++h) {
+            float s = 0;  // in groups of 4, as the device kernel adds
+            const float* x = &iq[(size_t)h * dim];
+            const float* k = &c.ipool[(size_t)b * dim];
+            for (int d = 0; d < dim; d += 4) s += x[d] * k[d] + x[d + 1] * k[d + 1] + x[d + 2] * k[d + 2] + x[d + 3] * k[d + 3];
+            tot += std::max(s, 0.0f);
+        }
+        sc[(size_t)b] = tot;
+    }
+    std::vector<int> idx((size_t)npool);
+    for (int b = 0; b < npool; ++b) idx[(size_t)b] = b;
+    std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return sc[(size_t)x] > sc[(size_t)y]; });
+    idx.resize((size_t)keep);
+    std::sort(idx.begin(), idx.end());
+    keys.clear();
+    keys.reserve((size_t)keep * bs + bs);
+    for (int b : idx) for (int j = 0; j < bs; ++j) keys.push_back(b * bs + j);
+    for (int t = npool * bs; t <= pos; ++t) keys.push_back(t);
 }
 
 // ---------------------------------------------------------------- gated delta net
@@ -1184,6 +1283,8 @@ CpuModel::Snapshot CpuModel::capture() {
     s.pos = (int)cur_.size();
     s.delta = ds_;
     s.eg = eg_ring_;
+    for (int il = 0; il < cfg_.n_layer; ++il)
+        if (qsa_at(il) && !kv_[il].iring.empty()) s.qring.insert(s.qring.end(), kv_[il].iring.begin(), kv_[il].iring.end());
     return s;
 }
 
@@ -1201,6 +1302,12 @@ void CpuModel::reset_state() {
 void CpuModel::restore(const Snapshot& s) {
     ds_ = s.delta;
     if (!s.eg.empty()) eg_ring_ = s.eg;
+    size_t at = 0;
+    for (int il = 0; il < cfg_.n_layer; ++il)
+        if (qsa_at(il) && !kv_[il].iring.empty() && at + kv_[il].iring.size() <= s.qring.size()) {
+            std::copy(s.qring.begin() + (long)at, s.qring.begin() + (long)(at + kv_[il].iring.size()), kv_[il].iring.begin());
+            at += kv_[il].iring.size();
+        }
     cur_.resize((size_t)s.pos);
     // KV beyond pos is simply overwritten; truncate f32/q8 storage logically via cur_.size()
 }
@@ -1338,7 +1445,7 @@ void CpuModel::feed(int32_t tok) {
     }
     QE_CHECK((int)cur_.size() < opt_.n_ctx, "context full");
     const int room = std::min({spec_room, spec_cur_k_, opt_.n_ctx - (int)cur_.size() - 1});
-    std::vector<int32_t> d = greedy_ && opt_.spec_k > 0 ? draft(tok, room) : std::vector<int32_t>();
+    std::vector<int32_t> d = greedy_ && opt_.spec_k > 0 && !opt_.qsa ? draft(tok, room) : std::vector<int32_t>();
     if (d.empty()) {
         forward(tok, (int)cur_.size(), true);
         cur_.push_back(tok);

@@ -117,6 +117,11 @@ library. Python is used for tooling and tests only.
   budget: NVIDIA Megatron-Bridge API docs (`modeling_qwen4_exp`: model, per_layer_embedding,
   qsa, gated_residual) and NeMo AutoModel API docs (`qwen3_8_flash_next`: engram, layers, model).
   Docstrings and prose only, no code read.
+- Sparse attention picker (round 40: pooled indexer keys per 4-token block, relu head scores,
+  top 2048 keys): Sebastian Raschka's Qwen sparse attention write-up
+  (sebastianraschka.com/llm-architecture-gallery/qwen-sparse-attention), a dev.to article on what
+  changed in Qwen4-35B-A3B (huang_stephen), and psionic issue 1168 (OpenAgentsInc). Prose only;
+  the kernels, top-k search and host code are this repo's own.
 - Picking unknown layout details by perplexity on plain text: a standard model-debugging
   practice; the search tool is this repo's own.
 - Leave-one-layer-out scan, best logit scale and error by position as bug locators: general

@@ -13,10 +13,12 @@ These are facts about the code, not estimates.
   sparse indexer (top 2048). The 15k-token prompt test measures speed and memory, not exactness.
 - Round 10: prompts now run layer-major in chunks on the device for this layout (round 9: 87 t/s
   on 2544 tokens). The items below marked round 8 are kept for history.
-- The sparse attention indexer (top 2048 cells per query) is not implemented. Attention runs
-  dense, which equals the sparse result only while the context is at most 2048 tokens. Past
-  that the outputs differ from the reference. The indexer scoring rule is not in any public
-  description found so far.
+- Round 40: `--qsa 1` runs a sparse attention picker built from public descriptions of Qwen4's
+  indexer (block mean of indexer keys, norm, rope; per-head relu dot scores summed; top 512
+  blocks of 4 plus the open block). It runs in decode only; prompts stay dense, and speculative
+  decoding is off when it is on. Some details are guesses (see `--qsa-var`), so it is off by
+  default until a reading passes the 16k quality gate. Without it, attention runs dense, which
+  equals the sparse result only while the context is at most 2048 tokens.
 - Gated residual streams and the n-gram memory run on the host CPU between device steps. Decode
   pays several syncs per layer for them, so round 6 decode speed is not representative.
 - Prefill on this layout falls back to token-by-token; the layer-major chunk path does not

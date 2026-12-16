@@ -715,12 +715,18 @@ struct AttnArgs { uint nh; uint nkv; uint hd; uint hdv; uint T; uint chunk; floa
 // row is read once per token, not G times. Lanes split keys for the scores and split dims for
 // the output. Writes unnormalized partial outputs plus (max, sum) per (head, chunk).
 // Threadgroup memory: G*hd (queries) + G*chunk (probabilities) floats. G <= 16.
-kernel void attn_decode_partial(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
-                                device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
-                                device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
-                                device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
-                                uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-                                threadgroup float* sm [[threadgroup(0)]]) {
+struct QsaMap { uint n4; uint tail0; uint bs; };
+// Round 40, the model's sparse attention picker (QSA): with SP a kernel reads a list of keys instead of
+// positions 0..T-1. Key i of the list is position bs sel[i / bs] + i % bs (blocks chosen by qsa_topk)
+// for i < n4, then the tail of the unfinished block: tail0 + (i - n4).
+inline uint qe_kmap(uint t, device const uint* sel, QsaMap m) {
+    return t < m.n4 ? sel[t / m.bs] * m.bs + t % m.bs : t - m.n4 + m.tail0;
+}
+template <bool SP>
+inline void attn_decode_partial_impl(device const float* q, device const char* kc, device const float* ks,
+                                     device const char* vc, device const float* vs, device float* po, device float* pml,
+                                     constant AttnArgs& a, uint2 tg, uint lane, threadgroup float* sm,
+                                     device const uint* sel, QsaMap mp) {
     const uint kh = tg.x, c = tg.y, G = a.nh / a.nkv;
     const uint nch = (a.T + a.chunk - 1) / a.chunk;
     const uint t0 = c * a.chunk, t1 = min(a.T, t0 + a.chunk);
@@ -734,14 +740,15 @@ kernel void attn_decode_partial(device const float* q [[buffer(0)]], device cons
     float lmax[16];
     for (uint g = 0; g < 16; ++g) lmax[g] = -INFINITY;
     for (uint t = t0 + lane; t < t1; t += 32) {
-        device const char* kr = kc + (ulong(t) * a.nkv + kh) * a.hd;
+        const ulong tr = SP ? qe_kmap(t, sel, mp) : t;
+        device const char* kr = kc + (tr * a.nkv + kh) * a.hd;
         float acc[16];
         for (uint g = 0; g < G; ++g) acc[g] = 0.0f;
         for (uint d = 0; d < a.hd; ++d) {
             const float kv = float(kr[d]);
             for (uint g = 0; g < G; ++g) acc[g] += qs[g * a.hd + d] * kv;
         }
-        const float sk = ks[ulong(t) * a.nkv + kh] * a.scale;
+        const float sk = ks[tr * a.nkv + kh] * a.scale;
         for (uint g = 0; g < G; ++g) {
             const float sc = acc[g] * sk;
             ps[g * a.chunk + (t - t0)] = sc;
@@ -768,11 +775,31 @@ kernel void attn_decode_partial(device const float* q [[buffer(0)]], device cons
         float acc[16];
         for (uint g = 0; g < G; ++g) acc[g] = 0.0f;
         for (uint t = t0; t < t1; ++t) {
-            const float vv = float(vc[(ulong(t) * a.nkv + kh) * a.hdv + d]) * vs[ulong(t) * a.nkv + kh];
+            const ulong tr = SP ? qe_kmap(t, sel, mp) : t;
+            const float vv = float(vc[(tr * a.nkv + kh) * a.hdv + d]) * vs[tr * a.nkv + kh];
             for (uint g = 0; g < G; ++g) acc[g] += ps[g * a.chunk + (t - t0)] * vv;
         }
         for (uint g = 0; g < G; ++g) po[(ulong(kh * G + g) * nch + c) * a.hdv + d] = acc[g];
     }
+}
+
+kernel void attn_decode_partial(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
+                                device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
+                                device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
+                                device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                                uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                threadgroup float* sm [[threadgroup(0)]]) {
+    attn_decode_partial_impl<false>(q, kc, ks, vc, vs, po, pml, a, tg, lane, sm, nullptr, QsaMap{0, 0, 1});
+}
+// sparse form (round 40): a.T is the length of the key list
+kernel void attn_decode_partial_sp(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
+                                   device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
+                                   device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
+                                   device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                                   device const uint* sel [[buffer(8)]], constant QsaMap& mp [[buffer(9)]],
+                                   uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                   threadgroup float* sm [[threadgroup(0)]]) {
+    attn_decode_partial_impl<true>(q, kc, ks, vc, vs, po, pml, a, tg, lane, sm, sel, QsaMap{mp.n4, mp.tail0, mp.bs});
 }
 
 struct CombArgs { uint nh; uint hdv; uint nch; uint has_gate; uint gate_stride; };
@@ -1522,14 +1549,12 @@ inline float qe_b0(uint w) { return float(int(w << 24) >> 24); }
 inline float qe_b1(uint w) { return float(int(w << 16) >> 24); }
 inline float qe_b2(uint w) { return float(int(w << 8) >> 24); }
 inline float qe_b3(uint w) { return float(int(w) >> 24); }
-template <uint HD, uint HDV>
-kernel void attn_dec(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
-                     device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
-                     device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
-                     device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
-                     constant SeqArgs& s [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
-                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]], threadgroup float* qs [[threadgroup(0)]]) {
+// Round 40: SP reads the key list of the sparse attention picker (qe_kmap, see attn_decode_partial_impl).
+template <uint HD, uint HDV, bool SP>
+inline void attn_dec_impl(device const float* q, device const char* kc, device const float* ks, device const char* vc,
+                          device const float* vs, device float* po, device float* pml, constant AttnArgs& a,
+                          constant SeqArgs& s, uint3 tg, uint tid, uint sg, uint lane, threadgroup float* qs,
+                          device const uint* sel, QsaMap mp) {
     constexpr uint NV = HDV / 32;  // output dims per lane (HDV a multiple of 128: whole words per lane)
     const uint kh = tg.x, G = a.nh / a.nkv, nchs = s.y_stride;
     for (uint e = tid; e < 8 * HD; e += 128) {
@@ -1553,7 +1578,7 @@ kernel void attn_dec(device const float* q [[buffer(0)]], device const char* kc 
         float sc[8];
         for (uint g = 0; g < 8; ++g) sc[g] = 0.0f;
         if (ok) {
-            const ulong row = ulong(t) * a.nkv + kh;
+            const ulong row = ulong(SP ? qe_kmap(t, sel, mp) : t) * a.nkv + kh;
             device const uint* kr = (device const uint*)(kc + row * HD);
             for (uint i = 0; i < HD / 4; ++i) {
                 const uint w = kr[i];
@@ -1578,7 +1603,7 @@ kernel void attn_dec(device const float* q [[buffer(0)]], device const char* kc 
         }
         const uint nb = min(32u, t1 - b0);
         for (uint j = 0; j < nb; ++j) {
-            const ulong row = ulong(b0 + j) * a.nkv + kh;
+            const ulong row = ulong(SP ? qe_kmap(b0 + j, sel, mp) : b0 + j) * a.nkv + kh;
             device const uint* vr = (device const uint*)(vc + row * HDV) + lane * (NV / 4);
             const float svs = vs[row];
             float vv[NV];
@@ -1602,12 +1627,41 @@ kernel void attn_dec(device const float* q [[buffer(0)]], device const char* kc 
         if (lane == 0) { pml[hc * 2] = m[g]; pml[hc * 2 + 1] = L; }
     }
 }
+template <uint HD, uint HDV>
+kernel void attn_dec(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
+                     device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
+                     device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
+                     device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                     constant SeqArgs& s [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], threadgroup float* qs [[threadgroup(0)]]) {
+    attn_dec_impl<HD, HDV, false>(q, kc, ks, vc, vs, po, pml, a, s, tg, tid, sg, lane, qs, nullptr, QsaMap{0, 0, 1});
+}
+// sparse form: a.T is the length of the key list; buffer 9 the chosen blocks, buffer 10 the list map
+template <uint HD, uint HDV>
+kernel void attn_decs(device const float* q [[buffer(0)]], device const char* kc [[buffer(1)]],
+                      device const float* ks [[buffer(2)]], device const char* vc [[buffer(3)]],
+                      device const float* vs [[buffer(4)]], device float* po [[buffer(5)]],
+                      device float* pml [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                      constant SeqArgs& s [[buffer(8)]], device const uint* sel [[buffer(9)]],
+                      constant QsaMap& mp [[buffer(10)]], uint3 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], threadgroup float* qs [[threadgroup(0)]]) {
+    attn_dec_impl<HD, HDV, true>(q, kc, ks, vc, vs, po, pml, a, s, tg, tid, sg, lane, qs, sel, QsaMap{mp.n4, mp.tail0, mp.bs});
+}
 #define QE_ATTN_DEC(HD, HDV, name) \
     template [[host_name(name)]] kernel void attn_dec<HD, HDV>( \
         device const float*, device const char*, device const float*, device const char*, device const float*, \
         device float*, device float*, constant AttnArgs&, constant SeqArgs&, uint3, uint, uint, uint, threadgroup float*);
 QE_ATTN_DEC(256, 256, "attn_dec_256")
 QE_ATTN_DEC(128, 128, "attn_dec_128")
+#define QE_ATTN_DECS(HD, HDV, name) \
+    template [[host_name(name)]] kernel void attn_decs<HD, HDV>( \
+        device const float*, device const char*, device const float*, device const char*, device const float*, \
+        device float*, device float*, constant AttnArgs&, constant SeqArgs&, device const uint*, constant QsaMap&, \
+        uint3, uint, uint, uint, threadgroup float*);
+QE_ATTN_DECS(256, 256, "attn_decs_256")
+QE_ATTN_DECS(128, 128, "attn_decs_128")
 
 // Round 34: attn_dec with the same arithmetic in the same order per lane (kernel 10), aimed at the
 // same partials bit for bit. Differences from attn_dec: the head count is a compile-time 8 (the host
@@ -2522,3 +2576,171 @@ QE_GEMM_N(DQ_IQ3_XXS, "iq3_xxs")
 QE_GEMM_N(DQ_IQ3_S, "iq3_s")
 QE_GEMM_N(DQ_IQ1_S, "iq1_s")
 QE_GEMM_N(DQ_IQ1_M, "iq1_m")
+
+// ---------------------------------------------------------------- round 40: QSA sparse attention picker
+// Each attention layer has a small indexer. Per token: a raw key (k_proj, dim floats). Every bs tokens:
+// the mean of the block's raw keys, normed with k_norm (RMS, or layer norm when a.ln) and rotated at
+// the block's position (bcs row b), is one pooled key. A query (q_proj: nhi heads of dim, q_norm per
+// head, rotated at its own position; rms_norm_rows and rope) scores every finished block as the sum
+// over heads of relu(q_h . key_b); the k best blocks and the unfinished block's tokens are the keys the
+// attention reads (attn_decs / attn_decode_partial_sp).
+struct QsaArgs { uint dim; uint bs; uint b0; uint pos0; uint nt; uint rd; uint roff; uint neox;
+                 uint ln; float eps; float add; uint nb; uint k; uint nhi; };
+
+// pooled keys of blocks b0 + group: raw rows from src (token t >= pos0: row t - pos0) or from the ring
+// (tokens of a block that began before this call). One simdgroup per block; dim <= 256.
+kernel void qsa_pool(device const float* src [[buffer(0)]], device const float* ring [[buffer(1)]],
+                     device float* pool [[buffer(2)]], device const float* w [[buffer(3)]],
+                     device const float* bcs [[buffer(4)]], constant QsaArgs& a [[buffer(5)]],
+                     uint gx [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                     threadgroup float* xs [[threadgroup(0)]]) {
+    const uint b = a.b0 + gx;
+    for (uint d = lane; d < a.dim; d += 32) {
+        float s = 0;
+        for (uint j = 0; j < a.bs; ++j) {
+            const uint t = b * a.bs + j;
+            s += t >= a.pos0 ? src[ulong(t - a.pos0) * a.dim + d] : ring[(t % a.bs) * a.dim + d];
+        }
+        xs[d] = s / float(a.bs);
+    }
+    float mu = 0;
+    if (a.ln) {
+        for (uint d = lane; d < a.dim; d += 32) mu += xs[d];
+        mu = simd_sum(mu) / float(a.dim);
+    }
+    float ss = 0;
+    for (uint d = lane; d < a.dim; d += 32) ss += (xs[d] - mu) * (xs[d] - mu);
+    ss = simd_sum(ss);
+    const float sc = rsqrt(ss / float(a.dim) + a.eps);
+    for (uint d = lane; d < a.dim; d += 32) xs[d] = (xs[d] - mu) * sc * (w[d] + a.add);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* out = pool + ulong(b) * a.dim;
+    device const float* cs = bcs + ulong(b) * a.rd;
+    const uint h = a.rd / 2;
+    for (uint d = lane; d < a.dim; d += 32) {
+        float y = xs[d];
+        if (d >= a.roff && d - a.roff < a.rd) {
+            const uint r = d - a.roff;
+            const uint i = a.neox ? r % h : r / 2;
+            const uint i0 = a.neox ? i : 2 * i, i1 = a.neox ? i + h : 2 * i + 1;
+            const bool first = a.neox ? r < h : (r & 1u) == 0;
+            const float c = cs[i], sn = cs[h + i];
+            const float x0 = xs[a.roff + i0], x1 = xs[a.roff + i1];
+            y = first ? x0 * c - x1 * sn : x0 * sn + x1 * c;
+        }
+        out[d] = y;
+    }
+}
+
+// the raw keys of the last min(nt, bs) tokens go to ring row t % bs (the unfinished block). Grid (dim, rows) threads.
+kernel void qsa_ring(device const float* src [[buffer(0)]], device float* ring [[buffer(1)]],
+                     constant QsaArgs& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint d = gid.x, j = gid.y, m = min(a.nt, a.bs);
+    if (d >= a.dim || j >= m) return;
+    const uint t = a.pos0 + a.nt - m + j;
+    ring[(t % a.bs) * a.dim + d] = src[ulong(t - a.pos0) * a.dim + d];
+}
+
+// score of finished block b = group * 256 + thread: sum over the nhi (<= 8) query heads of relu(q_h . key_b).
+// The queries sit in threadgroup memory (nhi * dim floats, dim a multiple of 4).
+kernel void qsa_score(device const float* q [[buffer(0)]], device const float* pool [[buffer(1)]],
+                      device float* sc [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
+                      uint gx [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      threadgroup float* qs [[threadgroup(0)]]) {
+    for (uint e = tid; e < a.nhi * a.dim; e += 256) qs[e] = q[e];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint b = gx * 256 + tid;
+    if (b >= a.nb) return;
+    device const float4* kr = (device const float4*)(pool + ulong(b) * a.dim);
+    threadgroup const float4* q4 = (threadgroup const float4*)qs;
+    const uint n4 = a.dim / 4;
+    float s[8];
+    for (uint h = 0; h < 8; ++h) s[h] = 0.0f;
+    for (uint i = 0; i < n4; ++i) {
+        const float4 k = kr[i];
+        for (uint h = 0; h < a.nhi; ++h) {
+            const float4 x = q4[h * n4 + i];
+            s[h] += x.x * k.x + x.y * k.y + x.z * k.z + x.w * k.w;
+        }
+    }
+    float tot = 0.0f;
+    for (uint h = 0; h < a.nhi; ++h) tot += max(s[h], 0.0f);
+    sc[b] = tot;
+}
+
+// The a.k best of a.nb block scores (all >= 0), ties to the lower block, written in block order to sel.
+// One threadgroup of 1024 threads; thread i holds blocks [i per, (i + 1) per), per = ceil(nb / 1024) <= 32.
+// The k-th best value is found bit by bit (31 counting rounds on the scores' bit patterns, which order
+// like the values for non-negative floats); then every thread knows how many of its blocks to keep
+// from two prefix sums (ties counted in block order). Threadgroup memory: 1121 words.
+kernel void qsa_topk(device const float* sc [[buffer(0)]], device uint* sel [[buffer(1)]],
+                     constant QsaArgs& a [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     threadgroup float* tm [[threadgroup(0)]]) {
+    const uint nb = a.nb, K = a.k, per = (nb + 1023) / 1024;
+    const uint b0 = tid * per, nv = b0 < nb ? min(per, nb - b0) : 0u;
+    uint u[32];
+    for (uint j = 0; j < 32; ++j) u[j] = j < nv ? (as_type<uint>(max(sc[b0 + j], 0.0f)) & 0x7fffffffu) : 0u;
+    uint tau = 0;
+    for (int bit = 30; bit >= -1; --bit) {
+        // the last round (bit -1) counts the blocks strictly above tau
+        const uint cand = bit >= 0 ? (tau | (1u << uint(bit))) : tau;
+        float c = 0.0f;
+        for (uint j = 0; j < 32; ++j) c += (j < nv && (bit >= 0 ? u[j] >= cand : u[j] > cand)) ? 1.0f : 0.0f;
+        c = simd_sum(c);
+        threadgroup float* r = tm + uint(bit + 2) % 2 * 32;
+        if (lane == 0) r[sg] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (uint i = 0; i < 32; ++i) tot += r[i];
+        if (bit >= 0) { if (tot >= float(K)) tau = cand; }
+        else tm[64] = tot;  // read below after the next barrier
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint need = K - uint(tm[64]);  // ties at tau to keep, lowest blocks first
+    uint ngt = 0, neq = 0;
+    for (uint j = 0; j < 32; ++j) {
+        ngt += (j < nv && u[j] > tau) ? 1u : 0u;
+        neq += (j < nv && u[j] == tau) ? 1u : 0u;
+    }
+    threadgroup uint* E = (threadgroup uint*)(tm + 65);
+    threadgroup uint* S = E + 1024;
+    // exclusive prefix sums over the threads in order (lane 0 of each simdgroup, then thread 0):
+    // first of the ties, then of the blocks each thread keeps
+    E[tid] = neq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        uint s = 0;
+        for (uint i = 0; i < 32; ++i) { const uint x = E[sg * 32 + i]; E[sg * 32 + i] = s; s += x; }
+        S[sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint s = 0;
+        for (uint i = 0; i < 32; ++i) { const uint x = S[i]; S[i] = s; s += x; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint eqb = E[tid] + S[sg];
+    const uint take = eqb >= need ? 0u : min(neq, need - eqb);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    E[tid] = ngt + take;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        uint s = 0;
+        for (uint i = 0; i < 32; ++i) { const uint x = E[sg * 32 + i]; E[sg * 32 + i] = s; s += x; }
+        S[sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint s = 0;
+        for (uint i = 0; i < 32; ++i) { const uint x = S[i]; S[i] = s; s += x; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint at = E[tid] + S[sg], te = 0;
+    for (uint j = 0; j < 32; ++j) {
+        if (j >= nv) break;
+        bool keep = u[j] > tau;
+        if (!keep && u[j] == tau && te < take) { keep = true; ++te; }
+        if (keep && at < K) sel[at++] = b0 + j;
+    }
+}

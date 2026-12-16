@@ -255,6 +255,51 @@ static std::map<std::string, Fn>& table() {
                                 P<float>(l, 5), P<float>(l, 6), *P<AttnArgs>(l, 7), uint2{g.x, g.y}, lane, tgm);
         });
     };
+    // round 40 sparse attention picker
+    t["attn_decode_partial_sp"] = [](const Launch& l) {
+        const uint ng = l.grid[0] * l.grid[1] * l.grid[2];
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
+            float* tgm = &sm[(size_t)(g.y * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];
+            attn_decode_partial_sp(P<float>(l, 0), P<char>(l, 1), P<float>(l, 2), P<char>(l, 3), P<float>(l, 4), P<float>(l, 5),
+                                   P<float>(l, 6), *P<AttnArgs>(l, 7), P<uint>(l, 8), *P<QsaMap>(l, 9), uint2{g.x, g.y}, lane, tgm);
+        });
+    };
+#define ADECS(HD, name)                                                                                                \
+    t[name] = [](const Launch& l) {                                                                                    \
+        const uint ng = l.grid[0] * l.grid[1] * l.grid[2];                                                             \
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));                                                        \
+        run(l, [&](uint3 g, uint tid, uint lane, uint sg, uint3) {                                                     \
+            float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];                \
+            attn_decs<HD, HD>(P<float>(l, 0), P<char>(l, 1), P<float>(l, 2), P<char>(l, 3), P<float>(l, 4), P<float>(l, 5), \
+                              P<float>(l, 6), *P<AttnArgs>(l, 7), *P<SeqArgs>(l, 8), P<uint>(l, 9), *P<QsaMap>(l, 10), g, tid, \
+                              sg, lane, tgm);                                                                          \
+        });                                                                                                            \
+    };
+    ADECS(256, "attn_decs_256") ADECS(128, "attn_decs_128")
+#undef ADECS
+    t["qsa_pool"] = [](const Launch& l) {
+        const uint ng = l.grid[0] * l.grid[1] * l.grid[2];
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
+            qsa_pool(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4), *P<QsaArgs>(l, 5), g.x, lane,
+                     &sm[(size_t)g.x * (l.tg_mem / 4 + 1)]);
+        });
+    };
+    t["qsa_ring"] = [](const Launch& l) {
+        run(l, [&](uint3, uint, uint, uint, uint3 g) { qsa_ring(P<float>(l, 0), P<float>(l, 1), *P<QsaArgs>(l, 2), uint2{g.x, g.y}); }, true);
+    };
+    t["qsa_score"] = [](const Launch& l) {
+        const uint ng = l.grid[0];
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));
+        run(l, [&](uint3 g, uint tid, uint, uint, uint3) {
+            qsa_score(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<QsaArgs>(l, 3), g.x, tid, &sm[(size_t)g.x * (l.tg_mem / 4 + 1)]);
+        });
+    };
+    t["qsa_topk"] = [](const Launch& l) {
+        std::vector<float> sm(l.tg_mem / 4 + 1);
+        run(l, [&](uint3, uint tid, uint lane, uint sg, uint3) { qsa_topk(P<float>(l, 0), P<uint>(l, 1), *P<QsaArgs>(l, 2), tid, sg, lane, sm.data()); });
+    };
     t["attn_combine"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) {
             attn_combine(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), *P<CombArgs>(l, 4), uint2{g.x, g.y});

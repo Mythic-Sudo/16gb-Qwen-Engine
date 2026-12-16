@@ -620,6 +620,170 @@ static void test_router() {
         }
 }
 
+// round 40 sparse attention picker: pooled keys, block scores, top-k selection, and attention over the
+// chosen key list (attn_decs and attn_decode_partial_sp) against plain reference math
+static void test_qsa() {
+    const uint dim = 128, bs = 4, nhi = 4, rd = 64, T = 1203, nb = T / bs;
+    // pooled keys: blocks 0..nb-1 from raw rows in two calls (the second starts inside a block: ring)
+    std::vector<float> raw = rvec((size_t)T * dim, 1.5f), w = rvec(dim, 0.3f), bcs((size_t)nb * rd);
+    for (uint b = 0; b < nb; ++b)
+        for (uint i = 0; i < rd / 2; ++i) {
+            const double th = (double)(b * bs) * std::pow(1e7, -2.0 * i / rd);
+            bcs[b * rd + i] = (float)std::cos(th);
+            bcs[b * rd + rd / 2 + i] = (float)std::sin(th);
+        }
+    for (uint ln = 0; ln < 2; ++ln)
+        for (uint neox = 0; neox < 2; ++neox) {
+            std::vector<float> pool((size_t)nb * dim, 0.0f), ring(bs * dim, 0.0f), tgm(dim + 4);
+            const uint split = 601;  // first call: tokens 0..600, second: 601..T-1
+            for (uint part = 0; part < 2; ++part) {
+                const uint pos0 = part ? split : 0, nt = part ? T - split : split;
+                QsaArgs qa{dim, bs, pos0 / bs, pos0, nt, rd, 0, neox, ln, 1e-6f, 1.0f, 0, 0, nhi};
+                const uint nbk = (pos0 + nt) / bs - pos0 / bs;
+                for (uint g = 0; g < nbk; ++g)
+                    dispatch(uint3{1, 1, 1}, 32, [&](uint3, uint, uint lane, uint) {
+                        qsa_pool(raw.data() + (size_t)pos0 * dim, ring.data(), pool.data(), w.data(), bcs.data(), qa, g, lane, tgm.data());
+                    });
+                for (uint j = 0; j < std::min(nt, bs); ++j)
+                    for (uint d = 0; d < dim; ++d) qsa_ring(raw.data() + (size_t)pos0 * dim, ring.data(), qa, uint2{d, j});
+            }
+            std::vector<float> want((size_t)nb * dim);
+            for (uint b = 0; b < nb; ++b) {
+                double x[128], mu = 0, ss = 0;
+                for (uint d = 0; d < dim; ++d) {
+                    double s = 0;
+                    for (uint j = 0; j < bs; ++j) s += raw[(size_t)(b * bs + j) * dim + d];
+                    x[d] = s / bs;
+                    mu += x[d];
+                }
+                mu = ln ? mu / dim : 0.0;
+                for (uint d = 0; d < dim; ++d) ss += (x[d] - mu) * (x[d] - mu);
+                const double sc = 1.0 / std::sqrt(ss / dim + 1e-6);
+                for (uint d = 0; d < dim; ++d) x[d] = (x[d] - mu) * sc * (w[d] + 1.0);
+                for (uint i = 0; i < rd / 2; ++i) {
+                    const uint i0 = neox ? i : 2 * i, i1 = neox ? i + rd / 2 : 2 * i + 1;
+                    const double c = bcs[b * rd + i], sn = bcs[b * rd + rd / 2 + i], x0 = x[i0], x1 = x[i1];
+                    x[i0] = x0 * c - x1 * sn;
+                    x[i1] = x0 * sn + x1 * c;
+                }
+                for (uint d = 0; d < dim; ++d) want[(size_t)b * dim + d] = (float)x[d];
+            }
+            char name[96];
+            std::snprintf(name, sizeof name, "qsa pooled keys (%s, %s pairs)", ln ? "layer norm" : "rms norm", neox ? "split" : "adjacent");
+            expect(name, pool, want, 2e-5);
+        }
+    // scores and the top-k: the reference sorts (score desc, block asc); a few exact ties and zeros
+    std::vector<float> pool = rvec((size_t)nb * dim, 1.0f), q = rvec(nhi * dim, 1.0f), sc(nb), tq(nhi * dim);
+    QsaArgs qa{dim, bs, 0, 0, 0, rd, 0, 1, 0, 1e-6f, 0.0f, nb, 0, nhi};
+    dispatch(uint3{(nb + 255) / 256, 1, 1}, 256, [&](uint3 tg, uint tid, uint, uint) {
+        qsa_score(q.data(), pool.data(), sc.data(), qa, tg.x, tid, tq.data());
+    });
+    std::vector<float> wsc(nb);
+    for (uint b = 0; b < nb; ++b) {
+        double tot = 0;
+        for (uint h = 0; h < nhi; ++h) {
+            double s = 0;
+            for (uint d = 0; d < dim; ++d) s += (double)q[h * dim + d] * pool[(size_t)b * dim + d];
+            tot += std::max(s, 0.0);
+        }
+        wsc[b] = (float)tot;
+    }
+    expect("qsa block scores (4 heads, relu sum)", sc, wsc, 2e-6);
+    for (uint b = 0; b < nb; b += 37) sc[b] = sc[(b * 7 + 3) % nb];  // ties
+    for (uint b = 5; b < nb; b += 41) sc[b] = 0.0f;
+    for (uint K : {1u, 17u, 100u, 255u, nb - 1}) {
+        std::vector<uint> sel(K, ~0u);
+        std::vector<float> tm(1124);
+        QsaArgs ka{dim, bs, 0, 0, 0, rd, 0, 1, 0, 1e-6f, 0.0f, nb, K, nhi};
+        dispatch(uint3{1, 1, 1}, 1024, [&](uint3, uint tid, uint lane, uint sg) { qsa_topk(sc.data(), sel.data(), ka, tid, sg, lane, tm.data()); });
+        std::vector<uint> idx(nb);
+        for (uint b = 0; b < nb; ++b) idx[b] = b;
+        std::stable_sort(idx.begin(), idx.end(), [&](uint x, uint y) { return sc[x] > sc[y]; });
+        std::vector<uint> ref(idx.begin(), idx.begin() + K);
+        std::sort(ref.begin(), ref.end());
+        const bool ok = sel == ref;
+        std::printf("%s qsa top %u of %u blocks (ties to the lower block, block order)\n", ok ? "ok  " : "FAIL", K, nb);
+        fails += !ok;
+    }
+    {  // a 64k context: 16383 blocks, the model's 512
+        const uint nbb = 16383, K = 512;
+        std::vector<float> big(nbb);
+        for (auto& x : big) x = std::max(0.0f, rnd(3.0f));
+        for (uint b = 0; b < nbb; b += 101) big[b] = big[(b * 13 + 7) % nbb];
+        std::vector<uint> sel(K, ~0u);
+        std::vector<float> tm(1124);
+        QsaArgs ka{dim, bs, 0, 0, 0, rd, 0, 1, 0, 1e-6f, 0.0f, nbb, K, nhi};
+        dispatch(uint3{1, 1, 1}, 1024, [&](uint3, uint tid, uint lane, uint sg) { qsa_topk(big.data(), sel.data(), ka, tid, sg, lane, tm.data()); });
+        std::vector<uint> idx(nbb);
+        for (uint b = 0; b < nbb; ++b) idx[b] = b;
+        std::stable_sort(idx.begin(), idx.end(), [&](uint x, uint y) { return big[x] > big[y]; });
+        std::vector<uint> ref(idx.begin(), idx.begin() + K);
+        std::sort(ref.begin(), ref.end());
+        const bool ok = sel == ref;
+        std::printf("%s qsa top %u of %u blocks (64k context)\n", ok ? "ok  " : "FAIL", K, nbb);
+        fails += !ok;
+    }
+    // attention over a key list: 9 chosen blocks of 4 plus a tail of 3 (T = 4 * 300 + 3)
+    for (uint hd : {256u, 16u}) {
+        const uint nh = hd == 256 ? 16 : 4, nkv = 2, G = nh / nkv, hdv = hd;
+        std::vector<char> kc((size_t)T * nkv * hd), vc((size_t)T * nkv * hdv);
+        std::vector<float> ks(T * nkv), vs(T * nkv);
+        for (auto& x : kc) x = (char)(int)rnd(120.0f);
+        for (auto& x : vc) x = (char)(int)rnd(120.0f);
+        for (auto& x : ks) x = 0.02f + 0.01f * rnd(1.0f);
+        for (auto& x : vs) x = 0.02f + 0.01f * rnd(1.0f);
+        const uint nsel = 9, npool = T / bs;
+        std::vector<uint> sel = {3, 40, 41, 77, 150, 151, 200, 260, 299};
+        std::vector<uint> keys;
+        for (uint b : sel) for (uint j = 0; j < bs; ++j) keys.push_back(b * bs + j);
+        for (uint t = npool * bs; t < T; ++t) keys.push_back(t);
+        const uint TL = (uint)keys.size();
+        QsaMap mp{nsel * bs, npool * bs, bs};
+        std::vector<float> qg = rvec(nh * 2 * hd, 1.0f), want(nh * hdv);
+        const float scale = 1.0f / std::sqrt((float)hd);
+        for (uint h = 0; h < nh; ++h) {
+            const uint kh = h / G;
+            std::vector<double> sco(TL);
+            double mx = -1e300, L = 0;
+            for (uint i = 0; i < TL; ++i) {
+                double s = 0;
+                const uint t = keys[i];
+                for (uint d = 0; d < hd; ++d) s += (double)qg[h * 2 * hd + d] * kc[(t * nkv + kh) * hd + d] * ks[t * nkv + kh];
+                sco[i] = s * scale;
+                mx = std::max(mx, sco[i]);
+            }
+            for (auto& s : sco) { s = std::exp(s - mx); L += s; }
+            for (uint d = 0; d < hdv; ++d) {
+                double o = 0;
+                for (uint i = 0; i < TL; ++i) o += sco[i] * vc[(keys[i] * nkv + kh) * hdv + d] * vs[keys[i] * nkv + kh];
+                want[h * hdv + d] = (float)(o / L / (1 + std::exp(-(double)qg[h * 2 * hd + hd + d])));
+            }
+        }
+        const uint chunk = 32, nch = (TL + chunk - 1) / chunk;
+        std::vector<float> po((size_t)nh * nch * hdv), pml((size_t)nh * nch * 2), out(nh * hdv);
+        AttnArgs aa{nh, nkv, hd, hdv, TL, chunk, scale, 2 * hd};
+        if (hd == 256) {
+            SeqArgs sd{1, 0, nch, 0};
+            std::vector<float> tq(8 * 256);
+            for (uint y = 0; y < (nch + 3) / 4; ++y)
+                for (uint h = 0; h < nkv; ++h)
+                    dispatch(uint3{1, 1, 1}, 128, [&](uint3, uint tid, uint lane, uint sg) {
+                        attn_decs<256, 256>(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), po.data(), pml.data(), aa, sd,
+                                            sel.data(), mp, uint3{h, y, 0}, tid, sg, lane, tq.data());
+                    });
+        } else {
+            std::vector<float> sm(G * hd + G * chunk);
+            dispatch(uint3{nkv, nch, 1}, 32, [&](uint3 tg, uint, uint lane, uint) {
+                attn_decode_partial_sp(qg.data(), kc.data(), ks.data(), vc.data(), vs.data(), po.data(), pml.data(), aa, sel.data(), mp,
+                                       uint2{tg.x, tg.y}, lane, sm.data());
+            });
+        }
+        CombArgs ca{nh, hdv, nch, 1, 2 * hd};
+        grid2(hdv, nh, [&](uint2 g) { attn_combine(po.data(), pml.data(), qg.data() + hd, out.data(), ca, g); });
+        expect(hd == 256 ? "qsa attention over the key list (attn_decs, hd 256)" : "qsa attention over the key list (generic, hd 16)", out, want, 2e-5);
+    }
+}
+
 int main() {
     test_q8_0_fast<1>(21, 4096, 1);
     test_q8_0_fast<1>(30, 1024, 2);
@@ -634,6 +798,7 @@ int main() {
     test_norms();
     test_rope();
     test_attention();
+    test_qsa();
     for (uint layout = 0; layout < 3; ++layout) test_delta_net(layout, layout == 1);
     test_router();
     std::printf("test_msl_exec: %s\n", fails ? "FAILED" : "ok");

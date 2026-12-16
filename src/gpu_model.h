@@ -106,6 +106,8 @@ private:
         uint64_t exp_stride[4] = {0, 0, 0, 0};
         GrW gr_attn, gr_ffn;
         W eg_key, eg_value;  // n-gram memory key / value projections (device path)
+        W iq, ik, iqn, ikn;  // sparse attention picker (round 40): q_proj, k_proj, q_norm, k_norm
+        float iq_add = 0, ik_add = 0;  // picker norms: weight + add
     };
 
     W add_weight(const GTensor* t, bool as_vec);
@@ -155,7 +157,16 @@ private:
     void delta_layer(int il);
     struct View { const DBuf* b; uint64_t off; };  // a buffer view (bytes)
     // per-token middle of a layer (everything between the input and output projections)
-    void attn_mid(int il, int pos, View q, View k, View v, View o, View cs);
+    // qsel > 0: attend only to the qsel blocks in isel_ plus the unfinished block (round 40 picker)
+    void attn_mid(int il, int pos, View q, View k, View v, View o, View cs, int qsel = 0);
+    // round 40 sparse attention picker on the device: raw keys of nt tokens (rows at src) into the
+    // ring and the pooled keys of the blocks they finish; then (decode) the query, scores and top-k.
+    // qsa_select returns the blocks chosen (0: attention stays dense)
+    bool qsa_dev_ = false;
+    std::vector<DBuf> ipool_, iring_;
+    DBuf iq_, ik_, isc_, isel_, qcs_, bcs_, PIK_;
+    void qsa_keys(int il, int pos0, int nt, View src);
+    int qsa_select(int il, int pos);
     void delta_mid(int il, View proj, View z, View ba, View out);
     bool delta_seq(int il, int nt, uint32_t prow);           // whole chunk in a few launches; false: not usable
     bool attn_seq(int il, int pos0, int nt, uint32_t qrow);  // same for attention

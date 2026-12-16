@@ -1,6 +1,6 @@
 # HANDOFF
 
-State after round 39 (2026-12-16, iterations 0 to 119). Code lives in the private GitHub repo
+State after round 40 (2026-12-16, iterations 0 to 120). Code lives in the private GitHub repo
 Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
 the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
@@ -13,6 +13,9 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 40: --qsa 1 sparse attention picker in decode (cpu_model.cpp qsa_pick is the reference;
+  gpu_model.cpp qsa_keys / qsa_select; kernels qsa_* and attn_decs_*; shim entries in
+  tests/shim_device.cpp). --qsa-var bits pick unclear details. Off by default until the gate passes.
 - Round 39: --attm 3 / 4 (attm3_256, query rows read from device memory in 64 x 64 blocks, K and V
   128 dims per load; separate library with QE_ATTM3). Unmeasured; default unchanged until it passes
   the gate.

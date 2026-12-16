@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 40 run (supersedes rounds 2 to 39)
+
+    git pull && ./run_round40.sh /path/to/model-00001-of-00002.gguf
+
+Sparse attention picker (`--qsa 1`, `--qsa-var 0..31`, `--qsa-topk N`): gated on 16k real text,
+then a timed 64k decode with it, plus everything from round 39. About 30 to 40 minutes, an
+estimate (up to 5 extra gate runs of about 2 minutes each).
+
 ## Round 39 run (supersedes rounds 2 to 38)
 
     git pull && ./run_round39.sh /path/to/model-00001-of-00002.gguf

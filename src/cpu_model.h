@@ -34,6 +34,16 @@ struct CpuOptions {
                                   // most used missing ones per layer in the background
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
     int spec_k = 0;               // greedy decode: up to this many draft tokens from prompt lookup (0 = off)
+    // round 40: the model's sparse attention picker (QSA indexer). 0: dense attention (as before);
+    // 1: each attention layer reads only the top_k tokens its indexer picks (blocks of 4) plus the
+    // unfinished block. The device path picks in decode only; prompts stay dense there (LIMITS.md).
+    int qsa = 0;
+    // reading of the unpublished details, bits: 1 key norm as layer norm (else RMS), 2 rotary pairs
+    // the other way round from the main attention's, 4 rotary on the last dims (else the first),
+    // 8 pooled key rotated at the block's last token (else its first), 16 norm weights read the other
+    // way (w vs 1 + w) from the automatic choice
+    int qsa_var = 0;
+    int qsa_topk = 0;             // tokens the picker keeps (0: the model's top_k)
 };
 
 struct ForwardStats {
@@ -104,6 +114,8 @@ protected:
         std::vector<int8_t> k8, v8;
         std::vector<float> ks, vs;   // scales per (token, kv head)
         std::vector<float> kf, vf;   // f32 mode
+        std::vector<float> iring;    // sparse picker: raw keys of the unfinished block (bs x dim)
+        std::vector<float> ipool;    // sparse picker: pooled key per finished block (dim each)
     };
     struct DeltaState {
         std::vector<float> conv;  // (ssm_conv - 1) x conv_dim, oldest first
@@ -114,6 +126,7 @@ protected:
         std::vector<DeltaState> delta;
         std::vector<float> hc;  // unused for now (hyper-connection state is per token)
         std::vector<float> eg;  // n-gram memory: conv input history ring
+        std::vector<float> qring;  // sparse picker: every attention layer's ring (unfinished block)
     };
 
     virtual void forward(int32_t tok, int pos, bool want_logits);
@@ -127,6 +140,18 @@ protected:
     void spec_rewind(size_t consumed);                      // drop unread accepted drafts
     virtual void reset_state();  // zero the recurrent state (no reusable prefix)
     void attn_full(int il, const float* a, int pos, float* out, int rope_pos = -1);
+    // sparse attention picker (round 40)
+    bool qsa_at(int il) const;     // layer il picks its keys
+    int qsa_bs(int il) const;      // tokens per block
+    int qsa_rd() const;            // rotary dims of the picker's queries and keys
+    bool qsa_neox() const { return cfg_.rope_neox != ((opt_.qsa_var & 2) != 0); }
+    int qsa_roff() const { return (opt_.qsa_var & 4) ? cfg_.idx_dim - qsa_rd() : 0; }
+    int qsa_keep() const { return opt_.qsa_topk > 0 ? opt_.qsa_topk : cfg_.idx_topk; }
+    bool qsa_plus_one(const GTensor* w) { return zero_centred(w) != ((opt_.qsa_var & 16) != 0); }
+    void qsa_rope(float* x, int p);  // one head of the picker
+    // store the token's raw picker key, pool a finished block, and when the layer has more finished
+    // blocks than it keeps, list the attended positions in keys (left empty: all)
+    void qsa_pick(int il, const float* a, int pos, std::vector<int>& keys);
     const LayerDesc& lay(int il) const { return il < cfg_.n_layer ? cfg_.layers[il] : cfg_.mtp.L; }
     std::vector<KVLayer> mtp_kv_;  // one MTP KV cache per variant (swapped into kv_[n_layer])
     void delta_net(int il, const float* a, float* out);

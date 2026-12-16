@@ -31,6 +31,8 @@ struct MixArgsH { uint32_t d, k, accumulate; };
 struct SeqArgsH { uint32_t nt, x_stride, y_stride, pos0; };
 struct CombSeqH { uint32_t nt, T0, chunk, nchs, gate_tok_stride, out_tok_stride; };
 struct FlashArgsH { uint32_t mode, nsg; };
+struct QsaMapH { uint32_t n4, tail0, bs; };
+struct QsaArgsH { uint32_t dim, bs, b0, pos0, nt, rd, roff, neox, ln; float eps, add; uint32_t nb, k, nhi; };
 static_assert(sizeof(GemvArgsH) == 32, "GemvArgs layout");
 static_assert(sizeof(DnArgsH) == 40, "DnArgs layout");
 
@@ -138,6 +140,11 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         w.sh_gate = matw(L, "sh_gate"); w.sh_up = matw(L, "sh_up"); w.sh_down = matw(L, "sh_down");
         w.sh_gate_inp = vecw(L, "sh_gate_inp");
         w.ffn_gate = matw(L, "ffn_gate"); w.ffn_up = matw(L, "ffn_up"); w.ffn_down = matw(L, "ffn_down");
+        if (qsa_at(L.il)) {  // round 40 sparse attention picker
+            w.iq = matw(L, "idx_q"); w.ik = matw(L, "idx_k"); w.iqn = vecw(L, "idx_q_norm"); w.ikn = vecw(L, "idx_k_norm");
+            w.iq_add = qsa_plus_one(L.get("idx_q_norm")) ? 1.0f : 0.0f;
+            w.ik_add = qsa_plus_one(L.get("idx_k_norm")) ? 1.0f : 0.0f;
+        }
         if (L.kind == LayerKind::DELTA_NET && !w.ssm_norm) { *err = "delta-net layer without ssm_norm"; return false; }
         if (want_dev_gr) {
             w.gr_attn = add_gr(L.get("hc_attn_norm"), L.get("hc_attn_down"), L.get("hc_attn_up"));
@@ -222,7 +229,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
                 fill(*p);
         for (const LayerW& w : lw_)
             for (const GrW* g : {&w.gr_attn, &w.gr_ffn}) { fill(g->norm); fill(g->down); fill(g->up); }
-        for (const LayerW& w : lw_) { fill(w.eg_key); fill(w.eg_value); }
+        for (const LayerW& w : lw_) { fill(w.eg_key); fill(w.eg_value); fill(w.iq); fill(w.ik); fill(w.iqn); fill(w.ikn); }
         fill(gr_out_.norm); fill(gr_out_.down); fill(gr_out_.up);
         if (experts_resident_)
             for (const LayerDesc& L : c.layers)
@@ -259,6 +266,14 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
             vs_[L.il] = dev_->alloc((size_t)nctx * nkv * 4);
             state_bytes_ += (size_t)nctx * nkv * (hd + hdv + 8);
             max_q = std::max<int64_t>(max_q, w.wq.rows);
+            if (qsa_at(L.il)) {  // pooled indexer keys, one per finished block, and the raw keys of the open block
+                if (ipool_.empty()) { ipool_.resize(c.n_layer); iring_.resize(c.n_layer); }
+                const size_t bs = (size_t)qsa_bs(L.il), dim = (size_t)c.idx_dim;
+                ipool_[L.il] = dev_->alloc(((size_t)nctx / bs + 1) * dim * 4);
+                iring_[L.il] = dev_->alloc(bs * dim * 4);
+                state_bytes_ += ((size_t)nctx / bs + 1 + bs) * dim * 4;
+                qsa_dev_ = true;
+            }
         } else {
             conv_[L.il] = dev_->alloc((size_t)std::max(1, K - 1) * conv_dim * 4);
             S_[L.il] = dev_->alloc((size_t)nv * dk * dv * 4);
@@ -292,6 +307,32 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     po_ = dev_->alloc((size_t)nh * max_chunks_ * hdv * 4 + 4);
     pml_ = dev_->alloc((size_t)nh * max_chunks_ * 2 * 4 + 4);
     cs_ = dev_->alloc((size_t)std::max(1, c.rope_dims) * 4);
+    if (qsa_dev_) {
+        const size_t dim = (size_t)c.idx_dim, nhi = (size_t)c.idx_heads, rd = (size_t)std::max(2, qsa_rd());
+        int bmin = 1 << 30;
+        for (const LayerDesc& L : c.layers) if (qsa_at(L.il)) bmin = std::min(bmin, qsa_bs(L.il));
+        const size_t nb = (size_t)nctx / bmin + 1;
+        iq_ = dev_->alloc(nhi * dim * 4); ik_ = dev_->alloc(dim * 4); isc_ = dev_->alloc(nb * 4);
+        isel_ = dev_->alloc(((size_t)qsa_keep() / bmin + 1) * 4); qcs_ = dev_->alloc(rd * 4);
+        // cos/sin per block position, worked out in double once (same angles as the host picker)
+        bcs_ = dev_->alloc(nb * rd * 4);
+        for (const LayerDesc& L : c.layers) {
+            if (!qsa_at(L.il)) continue;
+            const int bs = qsa_bs(L.il);
+            float* t = bcs_.as<float>();
+            for (size_t b = 0; b < nb; ++b) {
+                const double p = (double)b * bs + ((opt_.qsa_var & 8) ? bs - 1 : 0);
+                for (size_t i = 0; i < rd / 2; ++i) {
+                    const double th = p * std::pow((double)c.rope_base, -2.0 * (double)i / (double)rd);
+                    t[b * rd + i] = (float)std::cos(th); t[b * rd + rd / 2 + i] = (float)std::sin(th);
+                }
+            }
+            break;  // every picker layer shares the block size of the first (checked below)
+        }
+        for (const LayerDesc& L : c.layers)
+            if (qsa_at(L.il) && qsa_bs(L.il) != bmin) { if (err) *err = "qsa: mixed block sizes"; return false; }
+        std::fprintf(stderr, "gpu: sparse attention picker on: %d keys per layer past %d, blocks of %d\n", qsa_keep(), qsa_keep(), bmin);
+    }
     dproj_ = dev_->alloc(max_proj * 4); dx_ = dev_->alloc((size_t)conv_dim * 4 + 4); dz_ = dev_->alloc((size_t)nv * dv * 4 + 4);
     dba_ = dev_->alloc((size_t)2 * nv * 4 + 4); dy_ = dev_->alloc((size_t)conv_dim * 4 + 4);
     do_ = dev_->alloc((size_t)nv * dv * 4 + 4); do2_ = dev_->alloc((size_t)nv * dv * 4 + 4);
@@ -326,6 +367,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         PWTS_ = dev_->alloc(PK * 4); PSG_ = dev_->alloc(PM * 4);
         PHG_ = dev_->alloc(PK * 2 * max_ff * 4); PHU_ = dev_->alloc(PK * max_ff * 4); PHS_ = dev_->alloc(PK * max_ff * 4);
         PYS_ = dev_->alloc((PK + PM) * d * 4);
+        if (qsa_dev_) PIK_ = dev_->alloc(P * (size_t)c.idx_dim * 4);
         IDN_ = dev_->alloc(PK * 4); GD_ = dev_->alloc(16); XT_ = dev_->alloc(PK * 4); XP_ = dev_->alloc(PK * 4);
         GRP_ = dev_->alloc((size_t)E * 8 + 8); GOFF_ = dev_->alloc((size_t)3 * E * 8 + 8);
         for (size_t i = 0; i < PK; ++i) IDN_.as<uint32_t>()[i] = (uint32_t)i;
@@ -367,7 +409,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         }
         double ws = 0;
         for (const DBuf* b : {&PX_, &PA_, &PB_, &PT_, &PQ_, &PK_, &PV_, &PO_, &PCS_, &PPROJ_, &PZ_, &PBA_, &PO2_, &PRL_, &PIDS_, &PWTS_,
-                              &PSG_, &PHG_, &PHU_, &PHS_, &PYS_, &IDN_, &XT_, &XP_, &PDX_, &PPO_, &PPML_, &PH_, &PXN_, &PG_, &PDW_, &PR_, &PWG_, &PEGE_, &PEGK_, &PEGV_})
+                              &PSG_, &PHG_, &PHU_, &PHS_, &PYS_, &IDN_, &XT_, &XP_, &PDX_, &PPO_, &PPML_, &PH_, &PXN_, &PG_, &PDW_, &PR_, &PWG_, &PEGE_, &PEGK_, &PEGV_, &PIK_})
             ws += (double)b->bytes;
         std::fprintf(stderr, "gpu: layer-major prefill in chunks of %d tokens, workspace %.2f GB at most\n", pchunk_, ws / 1e9);
     }
@@ -829,11 +871,89 @@ void GpuModel::attn_layer(int il, int pos) {
     gemv(w.wq, a_, 0, qf_, 0);
     ov(); gemv(w.wk, a_, 0, k_, 0);
     ov(); gemv(w.wv, a_, 0, v_, 0);
-    attn_mid(il, pos, {&qf_, 0}, {&k_, 0}, {&v_, 0}, {&o_, 0}, {&cs_, 0});
+    int qsel = 0;
+    if (qsa_dev_ && qsa_at(il)) {  // round 40: the picker's key for this token, then its block choice
+        ov(); gemv(w.ik, a_, 0, ik_, 0);
+        ov(); gemv(w.iq, a_, 0, iq_, 0);
+        qsa_keys(il, pos, 1, {&ik_, 0});
+        qsel = qsa_select(il, pos);
+    }
+    attn_mid(il, pos, {&qf_, 0}, {&k_, 0}, {&v_, 0}, {&o_, 0}, {&cs_, 0}, qsel);
     gemv(w.wo, o_, 0, t_, 0);
 }
 
-void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs) {
+// Round 40 sparse attention picker (Qwen4 "QSA", from public descriptions; see NOTES.md).
+// Pools the raw indexer keys of every finished block of bs tokens: tokens before pos0 come from the
+// ring of the open block, tokens pos0..pos0+nt-1 from src rows; then keeps the open block's raw keys.
+void GpuModel::qsa_keys(int il, int pos0, int nt, View src) {
+    const ArchConfig& c = cfg_;
+    const LayerW& w = lw_[il];
+    const int bs = qsa_bs(il);
+    const int nbk = (pos0 + nt) / bs - pos0 / bs;
+    QsaArgsH qa{(uint32_t)c.idx_dim, (uint32_t)bs, (uint32_t)(pos0 / bs), (uint32_t)pos0, (uint32_t)nt, (uint32_t)qsa_rd(),
+                (uint32_t)qsa_roff(), qsa_neox() ? 1u : 0u, (opt_.qsa_var & 1) ? 1u : 0u, c.rms_eps, w.ik_add, 0u, 0u,
+                (uint32_t)c.idx_heads};
+    if (nbk > 0) {
+        Launch l;
+        l.fn = "qsa_pool";
+        l.args = {B(*src.b, src.off), B(iring_[il]), B(ipool_[il]), B(arena_, w.ikn.off), B(bcs_), V(qa)};
+        l.grid[0] = (uint32_t)nbk;
+        l.tg[0] = 32;
+        l.tg_mem = (uint32_t)c.idx_dim * 4;
+        dev_->launch(l);
+    }
+    Launch l;
+    l.fn = "qsa_ring";
+    l.args = {B(*src.b, src.off), B(iring_[il]), V(qa)};
+    l.grid[0] = (uint32_t)c.idx_dim;
+    l.grid[1] = (uint32_t)std::min(nt, bs);
+    l.tg[0] = (uint32_t)std::min(c.idx_dim, 128);
+    l.by_threads = true;
+    dev_->launch(l);
+}
+
+int GpuModel::qsa_select(int il, int pos) {
+    const ArchConfig& c = cfg_;
+    const LayerW& w = lw_[il];
+    const int bs = qsa_bs(il), npool = (pos + 1) / bs, keep = qsa_keep() / bs;
+    if (npool <= keep) return 0;
+    const int dim = c.idx_dim, nhi = c.idx_heads, rd = qsa_rd();
+    norm_rows(iq_, 0, w.iqn, iq_, 0, dim, nhi, dim, w.iq_add != 0);
+    if (rd >= 2) {
+        Launch l;
+        l.fn = "rope";
+        RopeArgsH ra{(uint32_t)nhi, (uint32_t)dim, (uint32_t)rd, qsa_neox() ? 1u : 0u, (uint32_t)dim};
+        l.args = {B(iq_, (uint64_t)qsa_roff() * 4), B(qcs_), V(ra)};
+        l.grid[0] = (uint32_t)(rd / 2);
+        l.grid[1] = (uint32_t)nhi;
+        l.tg[0] = (uint32_t)std::min(rd / 2, 64);
+        l.by_threads = true;
+        dev_->launch(l);
+    }
+    QsaArgsH qa{(uint32_t)dim, (uint32_t)bs, 0u, 0u, 0u, (uint32_t)rd, 0u, 0u, 0u, 0.f, 0.f, (uint32_t)npool, (uint32_t)keep,
+                (uint32_t)nhi};
+    {
+        Launch l;
+        l.fn = "qsa_score";
+        l.args = {B(iq_), B(ipool_[il]), B(isc_), V(qa)};
+        l.grid[0] = (uint32_t)((npool + 255) / 256);
+        l.tg[0] = 256;
+        l.tg_mem = (uint32_t)(nhi * dim * 4);
+        dev_->launch(l);
+    }
+    {
+        Launch l;
+        l.fn = "qsa_topk";
+        l.args = {B(isc_), B(isel_), V(qa)};
+        l.grid[0] = 1;
+        l.tg[0] = 1024;
+        l.tg_mem = 4496;
+        dev_->launch(l);
+    }
+    return keep;
+}
+
+void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs, int qsel) {
     const LayerW& w = lw_[il];
     const ArchConfig& c = cfg_;
     const int nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v;
@@ -871,6 +991,41 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     uint32_t T = (uint32_t)pos + 1, chunk = (uint32_t)gopt_.attn_chunk, nch = (T + chunk - 1) / chunk;
     QE_CHECK((int)nch <= max_chunks_, "position past the context");
     const int G = nh / std::max(1, nkv);
+    if (qsel > 0) {
+        // round 40: attention over the picked blocks plus the open tail, through a key list
+        const uint32_t bs = (uint32_t)qsa_bs(il), np = T / bs;
+        const QsaMapH mp{(uint32_t)qsel * bs, np * bs, bs};
+        T = mp.n4 + (T - np * bs);
+        const std::string ds = "attn_decs_" + std::to_string(hd);
+        const AttnArgsH aa0{(uint32_t)nh, (uint32_t)nkv, (uint32_t)hd, (uint32_t)hdv, T, chunk, 1.0f / std::sqrt((float)hd), qstride};
+        Launch l;
+        if (gopt_.dec_splits > 0 && nh % std::max(1, nkv) == 0 && G <= 8 && hd == hdv && hd % 128 == 0 && dev_->has_kernel(ds)) {
+            const uint32_t base = (uint32_t)std::max(32, (gopt_.attn_chunk + 31) / 32 * 32);
+            const uint32_t want = (T + (uint32_t)gopt_.dec_splits - 1) / (uint32_t)gopt_.dec_splits;
+            chunk = std::max(base, (want + 31) / 32 * 32);
+            nch = (T + chunk - 1) / chunk;
+            AttnArgsH aa = aa0;
+            aa.chunk = chunk;
+            l.fn = ds;
+            l.args = {B(*q.b, q.off), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(po_), B(pml_), V(aa), V(SeqArgsH{1, 0, nch, 0}),
+                      B(isel_), V(mp)};
+            l.grid[0] = (uint32_t)nkv;
+            l.grid[1] = (nch + 3) / 4;
+            l.tg[0] = 128;
+            l.tg_mem = (uint32_t)(8 * hd * 4);
+        } else {
+            nch = (T + chunk - 1) / chunk;
+            l.fn = "attn_decode_partial_sp";
+            l.args = {B(*q.b, q.off), B(kc_[il]), B(ks_[il]), B(vc_[il]), B(vs_[il]), B(po_), B(pml_), V(aa0), B(isel_), V(mp)};
+            l.grid[0] = (uint32_t)nkv;
+            l.grid[1] = nch;
+            l.tg_mem = 4 * ((uint32_t)G * hd + (uint32_t)G * chunk);
+        }
+        QE_CHECK((int)nch <= max_chunks_, "picker chunks");
+        dev_->launch(l);
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "gpu: sparse decode attention (%s, %u keys of %d)\n", l.fn.c_str(), T, pos + 1); }
+    }
     // 1: attn_dec (all 8 heads per simdgroup), 2: staged keys (round 22, slower on the Mac),
     // 3 / 4: heads split over simdgroups, 2 or 4 heads each (round 24)
     // 5 / 6 / 7: tensor operations (round 26: attd16_256, attd8_256, attd16s8_256; QB rows, NSG simdgroups)
@@ -895,7 +1050,9 @@ void GpuModel::attn_mid(int il, int pos, View q, View k, View v, View o, View cs
     if (!dev_->has_kernel(dk)) dk = "attn_dec_" + std::to_string(hd);
     const uint32_t cpt = dqb ? 1u : (dk.compare(0, 9, "attn_dec3") == 0 || dk.compare(0, 11, "attn_dec12_") == 0) ? 1u
                        : (dk.compare(0, 9, "attn_dec4") == 0 || dk.compare(0, 11, "attn_dec11_") == 0) ? 2u : 4u;  // chunks per threadgroup
-    if (gopt_.dec_splits > 0 && nh % std::max(1, nkv) == 0 && G <= 8 && hd == hdv && hd % 128 == 0 && dev_->has_kernel(dk)) {
+    if (qsel > 0) {
+        // launched above
+    } else if (gopt_.dec_splits > 0 && nh % std::max(1, nkv) == 0 && G <= 8 && hd == hdv && hd % 128 == 0 && dev_->has_kernel(dk)) {
         // round 19: every lane scores its own key, chunks sized so a long context makes about
         // dec_splits chunks per kv head (round 13 Mac: 64-key chunks took decode to 5.6 t/s at 64k)
         const uint32_t base = (uint32_t)std::max(32, (gopt_.attn_chunk + 31) / 32 * 32);
@@ -1573,6 +1730,15 @@ void GpuModel::forward(int32_t tok, int pos, bool want_logits) {
             cs[rd / 2 + i] = (float)std::sin(th);
         }
     }
+    if (qsa_dev_) {  // the picker's query rope (its own width)
+        const int qr = qsa_rd();
+        float* q = qcs_.as<float>();
+        for (int i = 0; i < qr / 2; ++i) {
+            const double th = pos * std::pow((double)c.rope_base, -2.0 * i / qr);
+            q[i] = (float)std::cos(th);
+            q[qr / 2 + i] = (float)std::sin(th);
+        }
+    }
     const int n = c.hc_n;
     const bool gr = n > 1 && c.gr();
     const bool ple = ple_on() && !c.engram();
@@ -1901,6 +2067,10 @@ void GpuModel::prefill_layer(int il, const int32_t* toks, int nt, int pos0, int 
         gemm(w.wq, PA_, d, PQ_, 0, qrow, nt);
         gemm(w.wk, PA_, d, PK_, 0, nkv * hd, nt);
         gemm(w.wv, PA_, d, PV_, 0, nkv * hdv, nt);
+        if (qsa_dev_ && qsa_at(il)) {  // round 40: the picker's keys of the prompt rows (prompt attention stays dense)
+            gemm(w.ik, PA_, d, PIK_, 0, (uint32_t)cfg_.idx_dim, nt);
+            qsa_keys(il, pos0, nt, {&PIK_, 0});
+        }
         if (!attn_seq(il, pos0, nt, qrow)) {
             for (int t = 0; t < nt; ++t)
                 attn_mid(il, pos0 + t, {&PQ_, (uint64_t)t * qrow * 4}, {&PK_, (uint64_t)t * nkv * hd * 4},
@@ -2162,7 +2332,8 @@ double GpuModel::extra_workspace_bytes() const {
         const double M = std::min(std::floor(gopt_.moe_span / P) * P, std::floor(gopt_.super_chunk / P) * P);
         if (M > P) moe = (M - P) * 4 * (K * (4 * ff + c.n_embd) + 3.0 * c.n_embd + c.n_expert + 5 * K + 1);
     }
-    return P < 2 ? 0 : P * 4 * (K * (4 * ff + c.n_embd) + 20.0 * c.n_embd + c.n_expert + 4 * K + gr) + sup + moe;
+    const double qsa = opt_.qsa ? P * 4.0 * c.idx_dim : 0;  // round 40 picker keys of a prompt chunk
+    return P < 2 ? 0 : P * 4 * (K * (4 * ff + c.n_embd) + 20.0 * c.n_embd + c.n_expert + 4 * K + gr) + sup + moe + qsa;
 }
 
 bool GpuModel::fake_past(int n, int32_t tok) {
@@ -2178,6 +2349,11 @@ bool GpuModel::fake_past(int n, int32_t tok) {
         for (size_t i = 0; i < vb; ++i) v[i] = (uint8_t)r();
         float* ks = ks_[il].as<float>(); float* vs = vs_[il].as<float>();
         for (size_t i = 0; i < (size_t)n * nkv; ++i) ks[i] = vs[i] = 0.01f;
+        if (il < (int)ipool_.size() && ipool_[il].host) {  // picker keys of the fake blocks
+            float* p = ipool_[il].as<float>();
+            const size_t m = std::min(ipool_[il].bytes / 4, (size_t)(n / qsa_bs(il)) * (size_t)cfg_.idx_dim);
+            for (size_t i = 0; i < m; ++i) p[i] = (float)((int)(r() % 2001) - 1000) / 1000.0f;
+        }
     }
     reset_state();
     snaps_.clear();
@@ -2203,6 +2379,8 @@ CpuModel::Snapshot GpuModel::capture() {
         s.delta[il].S.assign(S_[il].as<float>(), S_[il].as<float>() + S_[il].bytes / 4);
     }
     s.eg = eg_ring_;
+    for (size_t il = 0; il < iring_.size(); ++il)
+        if (iring_[il].host) s.qring.insert(s.qring.end(), iring_[il].as<float>(), iring_[il].as<float>() + iring_[il].bytes / 4);
     return s;
 }
 
@@ -2213,6 +2391,12 @@ void GpuModel::restore(const Snapshot& s) {
         std::memcpy(S_[il].host, s.delta[il].S.data(), S_[il].bytes);
     }
     if (!s.eg.empty()) eg_ring_ = s.eg;
+    size_t at = 0;
+    for (size_t il = 0; il < iring_.size(); ++il)
+        if (iring_[il].host && at + iring_[il].bytes / 4 <= s.qring.size()) {
+            std::memcpy(iring_[il].host, s.qring.data() + at, iring_[il].bytes);
+            at += iring_[il].bytes / 4;
+        }
     cur_.resize((size_t)s.pos);
 }
 
