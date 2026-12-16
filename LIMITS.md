@@ -1,18 +1,28 @@
 # LIMITS
 
-## Final state (round 50, measured on the Mac unless marked)
+## Final state (round 51, measured on the Mac unless marked)
 
-- Decode at 64k: warm real text about 25 t/s; right after a real 60k prompt about 19 t/s, bound by
-  SSD expert reads (about 99 reads a token, about 3 GB/s), not by the GPU. 30 t/s at 64k is out of
-  reach on this machine without dropping experts or quality: the device time alone is about 32 ms a
-  token at 64k (attention 8.3 ms reads 655 MB of 8-bit KV; weights about 1.6 GB).
-- Prompt: about 405 t/s at 60k (attention 55% of the time deep in the context), about 570 t/s at
-  16k. 600 t/s at 60k would need prompt attention about 2x faster and the other prompt work cut
-  too (estimate).
+| Target | Goal | Measured (true defaults) | Best seen |
+|---|---|---|---|
+| Decode, warm, 64k depth | > 30 t/s | 22.9 / 23.3 t/s | 25.2 (round 43, 7.5 GB cache); 23.9 with `--prefetch-k 8` |
+| Decode right after a real 60k prompt | > 30 t/s | 18.0 t/s | 20.4 (round 50) |
+| Prompt, 60k / 16k | > 600 t/s | 404 / 566 t/s | 414 (round 48) / 567 (round 50) |
+| Agent turn, +300 tokens after 60k | < 3 s | 3.06 s | 3.01 s (round 39) |
+| Agent follow-up, same prefix (3.6k) | about 1 s | 0.94 / 0.53 s | 0.53 s |
+| Peak memory | < 10 GB | 9.41 GB | 8.80 GB (round 49, 6.5 GB cache, slower decode) |
+| Quality | no loss | ppl 2.74, nll 1.0082, same as round 43 | |
+| Server decode at 3.6k | | 28.6 / 33.3 t/s | 33.4 |
+
+- Decode at 64k is bound by memory traffic: device time is about 31 to 33 ms a token (attention
+  reads 655 MB of 8-bit KV at about 79 GB/s, half the M6's 153.6 GB/s; weights about 1.6 GB), plus
+  9 to 17 ms of SSD expert reads. 30 t/s needs both cut; not reached without dropping experts or
+  quality.
+- Prompt: about 404 t/s at 60k (attention 55% of the time deep in the context). 600 t/s at 60k would
+  need prompt attention about 2x faster and the other prompt work cut too (estimate).
 - Agent turn of 300 new tokens after 60k: about 3.0 s, of which about 1.35 s waits for SSD expert
-  reads (the turn touches nearly every expert) and about 1.6 s is device time.
+  reads and about 1.6 s is device time. A turn that resends the same prefix reuses it (round 51).
 - Speculative decoding (prompt lookup or the model's MTP block) loses at 64k even with every draft
-  right (round 48), so it is off by default.
+  right (round 48), so it is off by default. The sparse attention picker fails the quality gate.
 - The automatic cache size is calibrated on this model (peak = cache + about 2.3 GB at 64k context);
   a model with bigger resident weights (an IQ4_XS file) needs that number measured again.
 

@@ -637,6 +637,30 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 132 (round 51 measured on the Mac; final state)
+
+- Round 51, true defaults, 64k depth, 512 forced real tokens: 22.9 / 23.3 t/s (43.6 ms: busy 32.5,
+  reads 9.4, host 1.8). Same engine as round 50; round 50 timed 384 tokens (21.4 / 21.7).
+- Options, same build, same 512 tokens, ids identical to the defaults in every case:
+  `--prefetch-k 8` 23.9 t/s (reads 8.6 ms); `--qos 1` 23.2; `--dec-kernel 13` 22.9;
+  `--io-threads 16` after a real 16k prompt 25.7 against 26.0.
+- After a real 60k prompt 18.0 t/s (55.5 ms: busy 37.1, reads 16.6; round 50: 20.4); after a real
+  16k prompt 26.0; short decode 23.4. Prompt: 60k 404 t/s, 16k 566, 2.5k 453. Agent turns after 60k:
+  +300 new 3.06 s then 18.7 t/s; +2000 new 8.14 s then 17.0. Peak 9.41 GB. ppl 2.74 (nll 1.0082).
+- Server (bench.sh, 3.6k prompt): cold 567 / 581 t/s (first token 6.36 / 6.21 s); warm follow-up first
+  token 0.94 / 0.53 s with 3625 / 3626 tokens reused (round 50: 6.30 / 6.16 s, 0 reused); decode
+  28.6 / 33.3 t/s; peak 9.24 GB. Protocol test 32 of 32.
+- Agent test on the real model (tests/test_agent.py, 13 of 13 passed): thinking streams as
+  reasoning_content with no tags in content; reasoning_effort none works; the agent loop called
+  list_dir and read_file as well-formed tool_calls; turn 2 reused 1963 of 2111 prompt tokens (first
+  token 2.75 s against 3.66 s cold); a repeated prompt took 0.05 s to first token. The jinja2 template
+  check was skipped on the Mac (no jinja2 there); it passed 10 of 10 in the cloud build.
+- Defaults kept, none flipped: 8 guesses won 0.6 to 1.0 t/s on warm 64k text, but round 49 measured
+  decode after agent turns lower with 8 (19.6 / 16.4 against 20.3 / 18.9), and agent use is the
+  target; `--qos 1`, kernel 13 and 16 IO threads stay inside run-to-run noise. All stay as options.
+- Reading: run-to-run spread is about 1 to 2 t/s (after a real 60k prompt 20.4 in round 50, 18.0 here,
+  same code), mostly in SSD expert reads.
+
 ## Iteration 131 (round 51, the final round; unmeasured on Metal when written)
 
 - Round 50 measured (true defaults): 64k depth, 384 real tokens 21.4 / 21.7 t/s (46.7 ms: busy 33.9,

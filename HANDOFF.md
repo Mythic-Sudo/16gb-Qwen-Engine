@@ -1,8 +1,28 @@
 # HANDOFF
 
-State after round 40 (2026-12-16, iterations 0 to 120). Code lives in the private GitHub repo
-Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the code;
-the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
+Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the private GitHub
+repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
+code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
+
+### Final state (round 51, measured on the Mac)
+
+- Numbers per target: LIMITS.md, first table. Warm decode at 64k 22.9 to 23.3 t/s; 60k prompt 404
+  t/s; agent turn +300 after 60k 3.06 s; same-prefix follow-up 0.53 to 0.94 s; peak 9.41 GB; ppl 2.74.
+- Defaults (all measured lossless): 8-bit KV, automatic 7.0 GB expert cache with 3 size classes,
+  4 next-layer guesses, sync mode 2, decode kernel 11, bf16 copies of the routers, no speculative
+  drafts, no sparse picker, effort "high" thinking in the server.
+- Options kept for later rounds (same ids, gains within noise): `--prefetch-k 8` (+0.6 to 1.0 t/s on
+  warm 64k text, lower after agent turns in round 49), `--qos 1`, `--dec-kernel 13`, `--io-threads 16`.
+- Server: follows the model's own chat template; tool calls come back as OpenAI tool_calls;
+  reasoning as reasoning_content; agent turns reuse the earlier prompt. tests/test_agent.py passed
+  13 of 13 on the real model.
+- Tried and dropped: prompt-lookup and MTP speculative decoding (slower at 64k even with every
+  draft right), the sparse attention picker (fails the quality gate), attm3 prompt attention (fails
+  the gate), gemv1 split, concurrent encoders, event/pipe MoE hand-over, guess filters, releasing
+  prompt scratch memory.
+- Next steps, by expected gain (estimates): decode attention at full memory bandwidth (8.3 ms
+  toward about 4.3 at 64k); faster prompt attention deep in the context (55% of a 60k prompt);
+  fewer SSD expert reads right after a long prompt; recalibrate the cache rule for an IQ4_XS file.
 
 ### What changed since round 11, and what is untested
 
