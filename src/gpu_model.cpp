@@ -339,7 +339,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     do_ = dev_->alloc((size_t)nv * dv * 4 + 4); do2_ = dev_->alloc((size_t)nv * dv * 4 + 4);
     logits_buf_ = dev_->alloc((size_t)output_.rows * 4);
     rids_ = dev_->alloc((size_t)c.n_layer * topk * 4); rwts_ = dev_->alloc((size_t)c.n_layer * topk * 4);
-    pred_logits_ = dev_->alloc((size_t)2 * E * 4);
+    pred_logits_ = dev_->alloc((size_t)3 * E * 4);  // this layer, next MoE layer guess, the one after (--prefetch2)
     eoffs_ = dev_->alloc((size_t)c.n_layer * 3 * topk * 8);
     eoffs2_ = dev_->alloc((size_t)c.n_layer * 3 * topk * 8);
     // one row more than the routed experts: the shared expert's own scratch (it runs alongside them)
@@ -1511,6 +1511,11 @@ void GpuModel::ffn_layer(int il) {
             for (int j = il + 1; j < c.n_layer; ++j)
                 if (c.layers[j].moe()) { nl = j; break; }
         if (nl >= 0) { ov(); gemv(lw_[nl].router, b_, 0, pred_logits_, (uint64_t)E * 4); }
+        // round 43: --prefetch2 N also guesses the MoE layer after nl from this input (more lead time)
+        if (nl >= 0 && ecache_ && opt_.prefetch && opt_.prefetch2 > 0) {
+            const int nl2 = next_moe_layer(nl);
+            if (nl2 >= 0) { ov(); gemv(lw_[nl2].router, b_, 0, pred_logits_, (uint64_t)2 * E * 4); }
+        }
         {
             Launch l;
             l.fn = "router_topk";
@@ -1692,30 +1697,58 @@ void GpuModel::ffn_layer(int il) {
 
 // read the router's choice for layer il (the device must have finished it), record the routing
 // trace, and queue the guessed experts of the next MoE layer nl for loading
+int GpuModel::next_moe_layer(int il) const {
+    for (int j = il + 1; j < cfg_.n_layer; ++j)
+        if (cfg_.layers[j].moe()) return j;
+    return -1;
+}
+
 std::vector<int> GpuModel::moe_route_host(int il, int nl) {
     const ArchConfig& c = cfg_;
     const int E = c.n_expert, topk = c.n_expert_used;
     const int* ids = rids_.as<int>() + (size_t)il * topk;
-    if (trace_routing) {
-        routing_trace.emplace_back(ids, ids + topk);
-        if (pred_layer_ == il) {
+    if (trace_routing) routing_trace.emplace_back(ids, ids + topk);
+    // guess quality, always counted in decode (round 43): ids of the real top-k found in the
+    // next-layer guess's top-k / top-(k+4), and in the two-ahead guess's top-k
+    if (guess1_.size() != (size_t)c.n_layer) { guess1_.assign((size_t)c.n_layer, {}); guess2_.assign((size_t)c.n_layer, {}); }
+    {
+        auto& g1 = guess1_[(size_t)il];
+        auto& g2 = guess2_[(size_t)il];
+        if (!g1.empty()) {
             for (int j = 0; j < topk; ++j)
-                for (size_t g = 0; g < pred_ids_.size(); ++g)
-                    if (pred_ids_[g] == ids[j]) { stats.pred_hit_k += g < (size_t)topk; stats.pred_hit_k12 += g < (size_t)topk + 4; }
+                for (size_t g = 0; g < g1.size(); ++g)
+                    if (g1[g] == ids[j]) { stats.pred_hit_k += g < (size_t)topk; stats.pred_hit_k12 += g < (size_t)topk + 4; }
             stats.pred_total += topk;
         }
-        pred_layer_ = -1;
+        if (!g2.empty()) {
+            for (int j = 0; j < topk; ++j)
+                for (size_t g = 0; g < g2.size() && g < (size_t)topk; ++g) stats.pred2_hit_k += g2[g] == ids[j];
+            stats.pred2_total += topk;
+        }
+        g1.clear();
+        g2.clear();
     }
-    if (nl >= 0) {
-        const float* rn = pred_logits_.as<float>() + E;
+    auto top = [&](const float* rn, int keep) {
         std::vector<int> ni((size_t)E);
         std::iota(ni.begin(), ni.end(), 0);
+        std::partial_sort(ni.begin(), ni.begin() + keep, ni.end(), [&](int x, int y) { return rn[x] > rn[y]; });
+        ni.resize((size_t)keep);
+        return ni;
+    };
+    if (nl >= 0) {
         const int npf = std::min(E, opt_.prefetch_k > 0 ? opt_.prefetch_k : topk);
         const int keep = std::min(E, std::max(topk + 4, npf));
-        std::partial_sort(ni.begin(), ni.begin() + keep, ni.end(), [&](int x, int y) { return rn[x] > rn[y]; });
+        const std::vector<int> ni = top(pred_logits_.as<float>() + E, keep);
         if (ecache_ && opt_.prefetch)
             for (int j = 0; j < npf; ++j) ecache_->prefetch(nl, ni[j]);
-        if (trace_routing) { pred_layer_ = nl; pred_ids_.assign(ni.begin(), ni.begin() + std::min(keep, topk + 4)); }
+        if ((ecache_ && opt_.prefetch) || trace_routing) guess1_[(size_t)nl].assign(ni.begin(), ni.begin() + std::min(keep, topk + 4));
+        const int nl2 = (ecache_ && opt_.prefetch && opt_.prefetch2 > 0) ? next_moe_layer(nl) : -1;
+        if (nl2 >= 0) {
+            const int n2 = std::min(E, std::max(opt_.prefetch2, topk));
+            const std::vector<int> n2i = top(pred_logits_.as<float>() + 2 * E, n2);
+            for (int j = 0; j < std::min(n2, opt_.prefetch2); ++j) ecache_->prefetch(nl2, n2i[j]);
+            guess2_[(size_t)nl2].assign(n2i.begin(), n2i.begin() + topk);
+        }
     }
     const std::vector<int> idv(ids, ids + topk);
     for (int j = 0; j < topk; ++j) QE_CHECK(idv[j] >= 0 && idv[j] < E, "router returned expert %d", idv[j]);

@@ -637,6 +637,17 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 123 (round 43, unmeasured on Metal)
+
+- Round 41 measured: new defaults 24.1 t/s at 64k (fake cache), 7.0 GB cache 24.2, --no-prefetch
+  22.1, --release-ws no gain. After the real 60k prompt 13.6 t/s (73.7 ms: busy 47.0, reads 25.4);
+  windows 47.5, 29.9, 24.2 misses per token against 3.7 on the fake cache; decode paging small.
+  Agent turns +300 5.79 s, +2000 7.67 s; ppl 2.74; peak 9.00 GB.
+- 123: `--force-file` (decode on given real text), guess counters always on, `--prefetch2 N`.
+  Shim: same ids with and without `--prefetch2 8`; same ppl (5.95202).
+- Round 43 script: real-text decode at 64k depth, 512 tokens, with guess queue 6, 12 guesses,
+  two-ahead guesses, 7.0 / 7.5 GB cache, OS file cache; real 60k prompt then 512 tokens.
+
 ## Iteration 122 (round 42, unmeasured on Metal)
 
 - Round 40 measured: sparse picker 29.9 t/s at 64k (33.4 ms: busy 27.3, reads 4.4), dense 24.2

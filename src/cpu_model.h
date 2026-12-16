@@ -22,6 +22,7 @@ struct CpuOptions {
     double mem_budget_gb = 10;    // peak RSS target used by the automatic cache size
     bool prefetch = true;         // with the slot cache: predict next layer's experts
     int prefetch_k = 0;           // next-layer guesses loaded per MoE layer in decode (0 = top-k)
+    int prefetch2 = 0;            // round 43: also guess this many experts of the MoE layer after next (device decode)
     int prefetch_queue = 2;       // guesses allowed to wait in the read queue
     int io_threads = 8;           // expert read threads
     int io_piece_kb = 512;        // round 26 Mac: 256 KB slower than whole slices for 8 misses, 512 equal; expert reads split into pieces of this size (0: one read per tensor slice)
@@ -50,7 +51,7 @@ struct ForwardStats {
     uint64_t tokens = 0;
     uint64_t expert_hits = 0, expert_misses = 0, prefetch_used = 0;
     // next-layer prediction quality (with trace_routing): ids of the real top-k found in the guess's top-k / top-(k+4)
-    uint64_t pred_hit_k = 0, pred_hit_k12 = 0, pred_total = 0;
+    uint64_t pred_hit_k = 0, pred_hit_k12 = 0, pred_total = 0, pred2_hit_k = 0, pred2_total = 0;
     double seconds = 0;
     // speculative decoding: verify passes, draft tokens proposed, draft tokens accepted, re-runs after a rejection
     uint64_t spec_passes = 0, spec_drafted = 0, spec_accepted = 0, spec_reruns = 0;
@@ -107,7 +108,10 @@ public:
     int32_t mtp_draft(const MtpVariant& v, int vi, int32_t next, int pos, int slot);
     std::vector<float> last_H_;  // streams after the last layer of the last forward (gated residual)
     bool keep_streams = false;   // device path: copy them back after each token (MTP tests)
-    double ngram_s() const { return host_eg_s; }  // host seconds reading n-gram rows in prompts
+    double ngram_s() const { return host_eg_s; }
+    // round 43: expert-cache guess counters (0 without the slot cache)
+    uint64_t cache_prefetch_hits() const;
+    uint64_t cache_prefetches() const;  // host seconds reading n-gram rows in prompts
 
 protected:
     struct KVLayer {

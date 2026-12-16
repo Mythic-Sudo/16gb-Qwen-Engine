@@ -1527,6 +1527,9 @@ void CpuModel::note_tail(int il, const int* ids, int nt, int topk) {
 // after a prompt: the experts its last tokens chose are the best guess for the first decode tokens,
 // so they keep a rank above the other prompt experts (demoted to 0.25 accesses); tail_warm N > 0 also
 // reads up to N of the most chosen missing ones per layer, behind demand reads
+uint64_t CpuModel::cache_prefetch_hits() const { return ecache_ ? ecache_->prefetch_hits : 0; }
+uint64_t CpuModel::cache_prefetches() const { return ecache_ ? ecache_->prefetches_issued : 0; }
+
 void CpuModel::warm_from_tail() {
     const int E = cfg_.n_expert;
     int nl = 0, nw = 0;

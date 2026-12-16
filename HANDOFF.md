@@ -13,6 +13,12 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 43: decode after a real 60k prompt (round 41: 13.6 t/s) has 24 to 47 expert misses per token;
+  the fake 64k cache's greedy text repeats and hides that. qe run --force-file feeds real text in
+  decode (out still records greedy choices). Guess counters always on (GpuModel::guess1_/guess2_,
+  ForwardStats pred2_*, cache_prefetch_hits/cache_prefetches; windows add guess hits per token).
+  --prefetch2 N: the router of the MoE layer after next also runs on each layer's input
+  (pred_logits_ now 3E floats) and its top N are queued as guesses.
 - Round 42: --gemv1-split (gemv1s_f32/f16/bf16: one row per threadgroup, sub-blocks shared by up to
   8 simdgroups, summed per lane in gemv1's order; shim ppl identical). Round 40 measured the picker at
   29.9 t/s at 64k (dense 24.2) but it failed the 16k gate; round 42 gates it at 64k depth with wider

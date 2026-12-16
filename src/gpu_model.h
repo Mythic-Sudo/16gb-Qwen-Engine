@@ -133,6 +133,8 @@ private:
     uint64_t ev_val_ = 0;
     DBuf eoffs2_;                         // second-pass expert offsets (experts still loading)
     bool event_moe() const;
+    int next_moe_layer(int il) const;
+    std::vector<std::vector<int>> guess1_, guess2_;  // round 43: pending expert guesses per layer (recall stats)
     std::vector<int> moe_route_host(int il, int nl);  // read the router, trace, prefetch the next layer's guess
     void moe_service(const MoePend& p);
     void moe_service_all();
