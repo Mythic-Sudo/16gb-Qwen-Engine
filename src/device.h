@@ -65,6 +65,9 @@ public:
     virtual void gpu_wait(uint64_t v) { (void)v; }    // queued: the device waits here until the host signals v
     virtual void host_wait(uint64_t v) { (void)v; }   // host: hand queued work over, wait for the device's v
     virtual void host_signal(uint64_t v) { (void)v; } // host: let the device past its waits up to v
+    // round 41: scratch whose contents need not survive: release = the OS may take its pages back
+    // (contents become undefined); release false = about to be used again
+    virtual void scratch_pages(const DBuf& b, bool release) { (void)b; (void)release; }
     virtual bool has_kernel(const std::string& k) const = 0;
     // most threads one threadgroup of this kernel can have (Metal lowers it for register-heavy kernels)
     virtual uint32_t max_threads(const std::string& k) const { (void)k; return 1024; }

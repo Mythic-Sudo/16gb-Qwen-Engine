@@ -2336,6 +2336,13 @@ double GpuModel::extra_workspace_bytes() const {
     return P < 2 ? 0 : P * 4 * (K * (4 * ff + c.n_embd) + 20.0 * c.n_embd + c.n_expert + 4 * K + gr) + sup + moe + qsa;
 }
 
+void GpuModel::workspace_pages(bool release) {
+    if (!gopt_.release_ws) return;
+    for (const DBuf* b : {&PX_, &PA_, &PB_, &PT_, &PQ_, &PK_, &PV_, &PO_, &PPROJ_, &PZ_, &PO2_, &PRL_, &PHG_, &PHU_, &PHS_, &PYS_,
+                          &PPO_, &PPML_, &PH_, &PXN_, &PG_, &PEGE_, &PEGK_, &PEGV_, &HS_, &CSS_, &EGS_, &PIK_, &PQH_})
+        dev_->scratch_pages(*b, release);
+}
+
 bool GpuModel::fake_past(int n, int32_t tok) {
     if (n <= 0 || n >= opt_.n_ctx) return false;
     std::mt19937 r(7);

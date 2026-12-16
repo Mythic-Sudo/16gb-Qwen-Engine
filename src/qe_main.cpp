@@ -1,5 +1,8 @@
 // qe: command-line front end for inspection, tests and I/O benchmarks. Original code.
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include "gguf.h"
 #include "io_pool.h"
 #include "model_info.h"
@@ -40,7 +43,7 @@ static void usage() {
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm -1|0|N] [--prompt-stream 0|1] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
         "      [--follow-new N[,M..]]   (agent turns: prompt + reply + N new tokens each, prints time to first token)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 0|1|2] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..12] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..12] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
@@ -521,11 +524,12 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.eg_parallel = std::atoi(arg_after(argc, argv, "--eg-parallel", "1").c_str());
         go.eg_readers = std::atoi(arg_after(argc, argv, "--eg-readers", "32").c_str());
         go.attm = std::atoi(arg_after(argc, argv, "--attm", "0").c_str());
-        go.sync_mode = std::atoi(arg_after(argc, argv, "--sync-mode", "0").c_str());
+        go.sync_mode = std::atoi(arg_after(argc, argv, "--sync-mode", "2").c_str());
+        go.release_ws = has_flag(argc, argv, "--release-ws");
         go.super_chunk = std::atoi(arg_after(argc, argv, "--super-chunk", "8192").c_str());
         go.mma_decode = !has_flag(argc, argv, "--no-mma-decode");
         go.dec_splits = std::atoi(arg_after(argc, argv, "--dec-splits", "256").c_str());
-        go.dec_kernel = std::atoi(arg_after(argc, argv, "--dec-kernel", "1").c_str());
+        go.dec_kernel = std::atoi(arg_after(argc, argv, "--dec-kernel", "11").c_str());
         go.few_gemm = !has_flag(argc, argv, "--no-few-gemm");
         go.wide_norm = !has_flag(argc, argv, "--no-wide-norm");
         go.moe_span = std::atoi(arg_after(argc, argv, "--moe-span", "4096").c_str());
@@ -637,13 +641,32 @@ static int cmd_run(int argc, char** argv) {
     };
     std::vector<float> gaps;
     double ngram_pre = 0;
+    // round 41: memory-pressure counters of the whole machine (pages swapped out, compressed and
+    // decompressed), to tell slow expert reads from the OS paging during decode
+    struct Vm { uint64_t swapouts = 0, compressions = 0, decompressions = 0, pageouts = 0; };
+    auto vm_now = []() {
+        Vm v;
+#ifdef __APPLE__
+        vm_statistics64_data_t s;
+        mach_msg_type_number_t c = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&s, &c) == KERN_SUCCESS) {
+            v.swapouts = s.swapouts; v.compressions = s.compressions; v.decompressions = s.decompressions; v.pageouts = s.pageouts;
+        }
+#endif
+        return v;
+    };
+    Vm vm_pre, vm_dec;
+    std::string win_json;  // decode in windows of 32 tokens: ms, device busy, expert reads, misses per token
     auto generate = [&](const std::vector<int32_t>& prompt, std::vector<int32_t>& out, PrefillStats& ps, double& tp, double& td) {
         if (D && prof_p) { D->per_kernel = true; D->kernel_s.clear(); }
         const Tm p0 = tm_now();
         double t0 = now_sec();
         const double eg0 = M.ngram_s();
+        const Vm v0 = vm_now();
         ps = M.prefill(prompt);
         double t1 = now_sec();
+        const Vm v1 = vm_now();
+        vm_pre = Vm{v1.swapouts - v0.swapouts, v1.compressions - v0.compressions, v1.decompressions - v0.decompressions, v1.pageouts - v0.pageouts};
         ngram_pre = M.ngram_s() - eg0;
         const Tm p1 = tm_now();
         tm_pre.gpu = p1.gpu - p0.gpu; tm_pre.wait = p1.wait - p0.wait; tm_pre.io = p1.io - p0.io;
@@ -654,6 +677,11 @@ static int cmd_run(int argc, char** argv) {
         SampleParams sp;
         out.clear();
         gaps.clear();
+        win_json.clear();
+        Tm wa = a;
+        double wt = now_sec();
+        uint64_t wmiss = M.stats.expert_misses;
+        int wn = 0;
         for (int i = 0; i < n; ++i) {
             if (lf) std::fwrite(M.logits().data(), 4, M.logits().size(), lf);
             {   // top-1 minus top-2 logit: a small gap is a near-tie that rounding can flip
@@ -671,8 +699,21 @@ static int cmd_run(int argc, char** argv) {
             }
             if (M.is_eog(t)) break;
             M.spec_room = n - i - 2;  // tokens still to be fed after this one
-            if (i + 1 < n) M.feed(t);
+            if (i + 1 < n) {
+                M.feed(t);
+                if (D && ++wn == 32) {
+                    const Tm wb = tm_now();
+                    const double tn = now_sec();
+                    char b[160];
+                    std::snprintf(b, sizeof b, "%s[%.2f,%.2f,%.2f,%.2f]", win_json.empty() ? "" : ",", (tn - wt) * 1e3 / wn,
+                                  (wb.gpu - wa.gpu) * 1e3 / wn, (wb.io - wa.io) * 1e3 / wn, double(M.stats.expert_misses - wmiss) / wn);
+                    win_json += b;
+                    wa = wb; wt = tn; wmiss = M.stats.expert_misses; wn = 0;
+                }
+            }
         }
+        const Vm v2 = vm_now();
+        vm_dec = Vm{v2.swapouts - v1.swapouts, v2.compressions - v1.compressions, v2.decompressions - v1.decompressions, v2.pageouts - v1.pageouts};
         tp = t1 - t0;
         td = now_sec() - t1;
         if (D) D->per_kernel = false;
@@ -685,6 +726,8 @@ static int cmd_run(int argc, char** argv) {
     double tpf = 0, tdc = 0;
     generate(ids, out, ps, tpf, tdc);
     const std::vector<float> gaps_first = gaps;
+    const std::string win_first = win_json;
+    const Vm vmd_first = vm_dec;
     std::printf("[");
     for (size_t i = 0; i < out.size(); ++i) std::printf("%s%d", i ? "," : "", out[i]);
     std::printf("]\n");
@@ -732,6 +775,12 @@ static int cmd_run(int argc, char** argv) {
                      "blocked on expert reads %.2f + other host work %.2f; %.1f kernel launches, %.1f syncs per token%s\n",
                      dms_tok, wms_tok, gms_tok, wms_tok - gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok,
                      prof_k ? " (profile mode: one command buffer per kernel, so the totals are slower than normal)" : "");
+        std::fprintf(stderr, "decode windows of 32 tokens [ms, device busy ms, expert read ms, misses per token]: [%s]\n", win_json.c_str());
+        std::fprintf(stderr, "machine paging: prompt swapouts %llu, compressions %llu, decompressions %llu, pageouts %llu; "
+                     "decode swapouts %llu, compressions %llu, decompressions %llu, pageouts %llu\n",
+                     (unsigned long long)vm_pre.swapouts, (unsigned long long)vm_pre.compressions, (unsigned long long)vm_pre.decompressions,
+                     (unsigned long long)vm_pre.pageouts, (unsigned long long)vm_dec.swapouts, (unsigned long long)vm_dec.compressions,
+                     (unsigned long long)vm_dec.decompressions, (unsigned long long)vm_dec.pageouts);
         if (prof_k && !D->kernel_s.empty()) {
             std::vector<std::pair<double, std::string>> ks;
             double tot = 0;
@@ -826,13 +875,14 @@ static int cmd_run(int argc, char** argv) {
                              "\"spec_k\":%d,\"spec_passes\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,\"spec_reruns\":%llu,"
                              "\"decode_ms_per_token\":%.3f,\"device_wait_ms_per_token\":%.3f,\"device_busy_ms_per_token\":%.3f,"
                              "\"expert_io_ms_per_token\":%.3f,\"host_ms_per_token\":%.3f,\"launches_per_token\":%.1f,\"decode_syncs_per_token\":%.2f,"
-                             "\"follow_ttft_s\":%.4f,\"follow_reused\":%d,\"follow_ran\":%d,\"follow_decode_tps\":%.3f,\"follow\":[%s]}\n",
+                             "\"follow_ttft_s\":%.4f,\"follow_reused\":%d,\"follow_ran\":%d,\"follow_decode_tps\":%.3f,\"follow\":[%s],\"windows\":[%s],\"decode_swapouts\":%llu,\"decode_decompressions\":%llu}\n",
                          pf, dc, rec_k, rec_k4, moe_layers, M.arch().n_expert, M.arch().n_expert_used, rss_gb, M.name().c_str(),
                          use_gpu || use_shim ? (double)((GpuModel&)M).syncs / std::max<uint64_t>(1, M.stats.tokens) : 0.0,
                          fake, ps.prompt_tokens - ps.reused_tokens, tpf, tdc, o.spec_k, (unsigned long long)M.stats.spec_passes,
                          (unsigned long long)M.stats.spec_drafted, (unsigned long long)M.stats.spec_accepted,
                          (unsigned long long)M.stats.spec_reruns, dms_tok, wms_tok, gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok,
-                         f_ttft, f_reused, f_run, f_tps, f_json.c_str());
+                         f_ttft, f_reused, f_run, f_tps, f_json.c_str(), win_first.c_str(), (unsigned long long)vmd_first.swapouts,
+                         (unsigned long long)vmd_first.decompressions);
             std::fclose(jf);
         }
     }

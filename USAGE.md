@@ -39,6 +39,16 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 41 run (round 40 runs on its own)
+
+    git pull && ./run_round41.sh /path/to/model-00001-of-00002.gguf
+
+New defaults `--sync-mode 2 --dec-kernel 11`; `--release-ws` (hand the prompt workspace back to the
+OS after each prompt); decode windows of 32 tokens and the machine's paging counters in `qe run`
+output and JSON (`windows`, `decode_swapouts`, `decode_decompressions`). Times 64k decode with 6.5
+and 7.0 GB expert caches and the real 60k prompt with and without `--release-ws`. Reads round 40's
+picker result from `results/round40_*/qsa.txt`. About 15 minutes, an estimate.
+
 ## Round 40 run (supersedes rounds 2 to 39)
 
     git pull && ./run_round40.sh /path/to/model-00001-of-00002.gguf

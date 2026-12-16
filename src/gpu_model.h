@@ -35,11 +35,12 @@ struct GpuOptions {
     bool few_gemm = true;     // gemmn_* for groups of 2+ tokens below the tile sizes (verify passes); false: gemm_grp
     // round 37 decode sync: 0 = completion waits; 1 = spin on a device event at each sync and hand each
     // layer's work over as soon as it is encoded; 2 = 1 and the shared expert runs while the host routes
-    int sync_mode = 0;
+    bool release_ws = false;  // round 41: after a prompt, let the OS take back the prompt workspace's pages
+    int sync_mode = 2;        // round 41 default (round 39 Mac: 64k decode 23.9 t/s vs 22.1 with mode 0, same ids)
     int attm = 0;             // prompt attention kernel: 1 = attm_256 (32 keys per step), 2 = attm2_256 (64), 0 = attm2 past 4096 keys (round 38), 3 = attm3_256 (round 39), 4 = attm3 past 4096 keys
     int eg_readers = 32;      // round 34: prompt n-gram rows read ahead on this many threads (0 = off)
     int eg_parallel = 1;      // round 33: prompt n-gram gate and conv on all host threads (0 = token by token)
-    int dec_kernel = 1;       // 1: attn_dec, float sums (round 19). 7: tensor-op attd16s8, half inputs (round 26 Mac: 20.2 t/s at 64k vs 16.8), default again only after the round 32 quality gate; 2: staged keys (round 22), 3 / 4: heads split over simdgroups (round 24)
+    int dec_kernel = 11;      // round 41 default: kernel 1's per-head arithmetic, heads split, wide loads (round 39 gate: nll -0.0001, 1 near-tie of 513; 7.4 vs 22.0 ms per 10 layers at 64k). 1: attn_dec, float sums (round 19). 7: tensor-op attd16s8, half inputs (round 26 Mac: 20.2 t/s at 64k vs 16.8), default again only after the round 32 quality gate; 2: staged keys (round 22), 3 / 4: heads split over simdgroups (round 24)
     bool mma_decode = true;   // decode attention on the matrix-unit kernel (attn_mma4), 64 keys per threadgroup
     int moe_span = 4096;      // in layer-major spans: run each layer's MoE over this many prompt tokens at once
                               // (more tokens per expert in one GEMM; 0 or <= the chunk: per chunk)
@@ -167,6 +168,15 @@ private:
     DBuf iq_, ik_, isc_, isel_, qcs_, bcs_, PIK_;
     void qsa_keys(int il, int pos0, int nt, View src);
     int qsa_select(int il, int pos);
+public:
+    void workspace_pages(bool release);  // round 41: --release-ws around each prompt
+    PrefillStats prefill(const std::vector<int32_t>& tokens) override {
+        workspace_pages(false);
+        PrefillStats s = CpuModel::prefill(tokens);
+        workspace_pages(true);
+        return s;
+    }
+private:
     void delta_mid(int il, View proj, View z, View ba, View out);
     bool delta_seq(int il, int nt, uint32_t prow);           // whole chunk in a few launches; false: not usable
     bool attn_seq(int il, int pos0, int nt, uint32_t qrow);  // same for attention

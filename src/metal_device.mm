@@ -59,6 +59,12 @@ public:
         return b;
     }
 
+    void scratch_pages(const DBuf& b, bool release) override {
+        if (!b.host || b.bytes < (1u << 20) || ((uintptr_t)b.host % page_) != 0) return;
+        const size_t len = (b.bytes + page_ - 1) / page_ * page_;
+        madvise(b.host, len, release ? MADV_FREE_REUSABLE : MADV_FREE_REUSE);
+    }
+
     bool has_kernel(const std::string& k) const override { return const_cast<MetalCtx&>(m_).pipe(k) != nil; }
 
     uint32_t max_threads(const std::string& k) const override {

@@ -637,6 +637,17 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 121 (round 41, unmeasured on Metal)
+
+- 121: defaults `--sync-mode 2` and `--dec-kernel 11` (round 39 measured: 23.9 t/s at 64k with mode
+  2; kernel 11 passed the 16k gate with one near-tie, nll -0.0001). `--release-ws` returns the prompt
+  scratch buffers to the OS after each prompt (madvise free-reusable) and reclaims them before the
+  next. `qe run` reports decode in windows of 32 tokens and the machine's swapouts, compressions,
+  decompressions and pageouts during the prompt and the decode.
+- Checks here: shim ids with the new defaults unchanged
+  ([229,236,149,72,191,137,53,151,252,161,79,169]), also with `--release-ws`; test_kernel_names,
+  test_gpu_glue, objc_check, test_msl_exec ok.
+
 ## Iteration 120 (round 40, unmeasured on Metal)
 
 - 120: `--qsa 1`, the sparse attention picker on the 10 attention layers in decode. Device kernels

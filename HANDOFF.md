@@ -13,6 +13,11 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 41: defaults sync_mode 2 and dec_kernel 11 (both measured in round 39; kernel 11 passed the
+  16k gate). --release-ws: GpuModel::prefill wraps CpuModel::prefill with workspace_pages(false/true),
+  which madvises the prompt-only scratch buffers (Device::scratch_pages, Metal only). qe run prints
+  decode windows and VM paging counters. Open question: decode after a real 60k prompt is 15.4 t/s
+  against 23.9 on a fake cache; round 41 measures whether paging explains it.
 - Round 40: --qsa 1 sparse attention picker in decode (cpu_model.cpp qsa_pick is the reference;
   gpu_model.cpp qsa_keys / qsa_select; kernels qsa_* and attn_decs_*; shim entries in
   tests/shim_device.cpp). --qsa-var bits pick unclear details. Off by default until the gate passes.
