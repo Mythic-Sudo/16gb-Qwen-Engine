@@ -35,6 +35,10 @@ struct GpuOptions {
     // likely experts while this layer runs, guessed with that layer's router on this layer's rows (as
     // decode does per token). Only reads move; results are bit-identical. 0: off
     int prefill_guess = 1;
+    // round 56: prompt chunks of up to this many tokens (agent turns) sync as decode does in sync mode
+    // 1: each layer is handed to the GPU once encoded, and each sync spins on a device event instead of
+    // a completion wait. Only when the host waits changes, not what runs: same results. 0: off
+    int prefill_spin = 512;
     int prefill_ahead = 1;    // prompts: read the next N MoE layers' missing experts ahead (round 52 Mac: 3 was slower)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)

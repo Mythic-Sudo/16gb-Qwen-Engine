@@ -637,6 +637,15 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 140 (round 56, code only): short prompt chunks sync as decode does
+
+- An agent turn's prompt chunk (up to 512 tokens, `--prefill-spin N`, 0: off) has one full host
+  round trip at every MoE router. These chunks now hand each layer to the GPU once it is encoded and
+  spin on a device event at each sync instead of a completion wait, as decode has done since round 37
+  (round 39 Mac: decode 22.1 to 23.9 t/s from that change, same ids). Only when the host waits
+  changes, so results are the same. Estimate: a few ms to tens of ms off a 24-token turn's 0.8 s;
+  unmeasured on Metal. Shim: logits bit-identical with and without it on the three glue models.
+
 ## Iteration 139 (round 56, code only): clients that drop earlier reasoning
 
 - A client that sends `chat_template_kwargs.preserve_thinking: false` makes the template drop the

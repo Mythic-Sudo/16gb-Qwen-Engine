@@ -2169,7 +2169,17 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
             }
         if (dev_eg_) engram_gather_many(pos0, toks, nt, PEGE_.as<float>());
     }
-    for (int il = 0; il < c.n_layer; ++il) prefill_layer(il, toks, nt, pos0);
+    // round 56: a short chunk (an agent turn) has a full round trip at every MoE router; spin on an
+    // event at each one and hand each layer over once encoded, as decode does (round 39 Mac: decode
+    // 22.1 -> 23.9 t/s from the same change, same ids)
+    const bool spin = gopt_.prefill_spin > 0 && nt <= gopt_.prefill_spin && !dev_->per_kernel && !dev_->spin_flush &&
+                      !dev_->hold && dev_->has_events();
+    if (spin) dev_->spin_flush = true;
+    struct SpinOff { Device* d; bool on; ~SpinOff() { if (on) d->spin_flush = false; } } spin_off{dev_, spin};
+    for (int il = 0; il < c.n_layer; ++il) {
+        prefill_layer(il, toks, nt, pos0);
+        if (spin) dev_->commit();  // the GPU starts on this layer while the host encodes the next
+    }
     const uint32_t nvoc = (uint32_t)output_.rows;
     if (want_logits) {
         if (dev_gr_) gr_pre_dev(gr_out_, PA_, false, nt);

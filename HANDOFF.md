@@ -12,6 +12,8 @@ code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` an
 - A client that turns `preserve_thinking` off is named in the request log ("client asked to drop
   earlier reasoning"); `--preserve-thinking always` (off by default) keeps it. Use it only if the log
   shows that line and the agent's answers look the same.
+- Short prompt chunks (up to 512 tokens) sync as decode does (`--prefill-spin 0` turns it off).
+  The next run should time 16k OpenBot turns with 512 and 0.
 - The next run should run OpenBot with and without `--no-reasoning-back`, and paste the tail of the
   user's own request log.
 
