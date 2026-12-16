@@ -163,6 +163,12 @@ library. Python is used for tooling and tests only.
   GPU works on earlier data: general prefetching and I/O queue-depth practice; own code.
 - Estimating a quality gate's noise floor by repeating the reference with another summation order:
   common practice in numerical testing; own code.
+- Keeping a lower-precision copy of a weight only when the conversion is exact, so results stay bit
+  for bit the same: general numerical practice; own code.
+- Issuing several independent loads before using any of them so more memory requests are in flight:
+  general GPU latency-hiding practice; own code.
+- Sizing a cache from a measured peak instead of a sum of estimates: general capacity-planning
+  practice; own code.
 
 ## Assumptions (to be checked against the round 1 dump)
 

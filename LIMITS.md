@@ -1,5 +1,21 @@
 # LIMITS
 
+## Final state (round 50, measured on the Mac unless marked)
+
+- Decode at 64k: warm real text about 25 t/s; right after a real 60k prompt about 19 t/s, bound by
+  SSD expert reads (about 99 reads a token, about 3 GB/s), not by the GPU. 30 t/s at 64k is out of
+  reach on this machine without dropping experts or quality: the device time alone is about 32 ms a
+  token at 64k (attention 8.3 ms reads 655 MB of 8-bit KV; weights about 1.6 GB).
+- Prompt: about 405 t/s at 60k (attention 55% of the time deep in the context), about 570 t/s at
+  16k. 600 t/s at 60k would need prompt attention about 2x faster and the other prompt work cut
+  too (estimate).
+- Agent turn of 300 new tokens after 60k: about 3.0 s, of which about 1.35 s waits for SSD expert
+  reads (the turn touches nearly every expert) and about 1.6 s is device time.
+- Speculative decoding (prompt lookup or the model's MTP block) loses at 64k even with every draft
+  right (round 48), so it is off by default.
+- The automatic cache size is calibrated on this model (peak = cache + about 2.3 GB at 64k context);
+  a model with bigger resident weights (an IQ4_XS file) needs that number measured again.
+
 Every number below the first section is an ESTIMATE computed before the engine ran on the Mac. Nothing here is
 a measurement. Round 1's run (`./run_round1.sh`) dumps the real GGUF header and measures the M6, and
 `tools/limits.py` then recomputes all of this from facts. Those recomputed files land in
