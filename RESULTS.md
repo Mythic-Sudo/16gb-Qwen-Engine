@@ -637,6 +637,18 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 122 (round 42, unmeasured on Metal)
+
+- Round 40 measured: sparse picker 29.9 t/s at 64k (33.4 ms: busy 27.3, reads 4.4), dense 24.2
+  (41.4 ms); 16k gate failed for all 5 readings (reading 0: nll -0.0017, 15 of 513 choices changed,
+  6 not near-ties). 60k prompt 405 t/s, agent turns +300 3.02 s, +2000 7.87 s, peak 8.95 GB, decode
+  after the real 60k prompt 14.3 t/s (reads 24.2 ms).
+- 122: `--gemv1-split`: few-row float and half GEMVs (routers, 2048 columns) on one threadgroup per
+  row whose simdgroups share the sub-blocks; each lane's sub-block dots are added in the same order
+  as gemv1 before the same simd_sum. Shim: same ids and the same ppl to 5 digits.
+- Round 42 script: 64k-depth quality gate for the picker at 2048 / 8192 / 16384 keys against dense,
+  reference-engine ids on a 16k prompt (black box), picker and split-GEMV timing at 64k.
+
 ## Iteration 121 (round 41, unmeasured on Metal)
 
 - 121: defaults `--sync-mode 2` and `--dec-kernel 11` (round 39 measured: 23.9 t/s at 64k with mode

@@ -21,6 +21,7 @@ struct GpuOptions {
     int tile_shape = 0;       // 0: 32x32 tiles (default: round 13 Mac, 222 t/s at 3.2k vs 72 for 2; round 12: 161 for 1); 1: 64 rows x 32 tokens; 2: 64x64 when a group averages 48+ tokens
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
     bool dev_gr = true;       // gated-residual (hyper-connection) math on the device (false: on the CPU between device steps)
+    bool gemv1_split = false; // round 42: float/half few-row GEMVs split over simdgroups, same sums (--gemv1-split)
     bool fast_q8 = true;      // Q8_0-specific GEMV (8 lanes per block, split-K over simdgroups for short wide matrices)
     bool fast_q6k = true;     // Q6_K-specific GEMV (16 lanes per block, 32-bit loads) where shapes allow
     int gemv1_rows = 4096;    // GEMVs with fewer output rows (all matrices together) use one row per simdgroup (0: off)

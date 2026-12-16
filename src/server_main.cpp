@@ -370,6 +370,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-wide-norm") gopt.wide_norm = false;
         else if (a == "--moe-span") gopt.moe_span = std::atoi(next().c_str());
         else if (a == "--no-fast-q8") gopt.fast_q8 = false;
+        else if (a == "--gemv1-split") gopt.gemv1_split = true;
         else if (a == "--tile-shape") gopt.tile_shape = std::atoi(next().c_str());
         else if (a == "--no-dn-reg") gopt.dn_reg = false;
         else if (a == "--mma-attn") gopt.mma_attn = std::atoi(next().c_str());

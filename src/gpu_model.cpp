@@ -79,6 +79,7 @@ std::string GpuModel::gemv_name(uint32_t type, uint32_t ncols, uint64_t rows) co
     }
     std::string tn;
     for (const char* p = qname(type); *p; ++p) tn += (char)std::tolower((unsigned char)*p);
+    if (few && gopt_.gemv1_split && ncols % 32 == 0 && ncols <= 32768 && dev_->has_kernel("gemv1s_" + tn)) return "gemv1s_" + tn;
     if (few && dev_->has_kernel("gemv1_" + tn)) return "gemv1_" + tn;
     return "gemv_" + tn;
 }
@@ -441,6 +442,16 @@ void GpuModel::gemv_raw(uint32_t type, const DBuf& wbuf, const DBuf& offs, uint6
         l.grid[2] = (uint32_t)nmat;
         l.tg[0] = 32 * sgs;
         l.tg_mem = 4 * sgs * nr;
+        dev_->launch(l);
+        return;
+    }
+    if (l.fn.compare(0, 7, "gemv1s_") == 0) {
+        // round 42: one row per threadgroup, its sub-blocks shared by up to 8 simdgroups (same sums as gemv1)
+        const uint32_t nsub = ncols / 32, sgs = std::max(1u, std::min(8u, nsub / 32));
+        l.grid[0] = nrows;
+        l.grid[2] = (uint32_t)nmat;
+        l.tg[0] = 32 * sgs;
+        l.tg_mem = 4 * nsub;
         dev_->launch(l);
         return;
     }

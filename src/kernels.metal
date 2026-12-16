@@ -603,6 +603,43 @@ QE_GEMV1(Q6_KT, "q6_k")
 QE_GEMV1(IQ4_XST, "iq4_xs")
 QE_GEMV1(IQ4_NLT, "iq4_nl")
 
+// ---------------------------------------------------------------- one row per threadgroup, split (round 42)
+// gemv<T, 1> gives each lane the sub-blocks lane, lane + 32, lane + 64, ... of one row, summed in that
+// order. Here the threadgroup's simdgroups take those sub-blocks in turns (simdgroup g the g-th, g + sgs-th,
+// ...), park each lane's sub-block dots in threadgroup memory, and simdgroup 0 adds them per lane in the
+// same order before the same simd_sum: the same float operations as gemv1, on sgs times more simdgroups.
+// Threadgroup memory: nsub floats (one per sub-block).
+template <typename T>
+kernel void gemv1s(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
+                   device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
+                   device const ulong* offs [[buffer(4)]],
+                   uint3 tg [[threadgroup_position_in_grid]], uint sg_id [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]],
+                   threadgroup float* part [[threadgroup(0)]]) {
+    const uint z = tg.z, row = tg.x;
+    if (row >= a.nrows || offs[z] == ~0ul) return;  // uniform over the threadgroup
+    device const uchar* rowp = w + offs[z] + ulong(row) * a.row_bytes;
+    device const float* xz = x + z * a.x_stride;
+    const uint nsub = a.ncols / 32;
+    for (uint sb = sg_id * 32 + lane; sb < nsub; sb += sgs * 32) {
+        uint blk = sb / T::SUBS, ib = sb - blk * T::SUBS;
+        part[sb] = T::dot(rowp + ulong(blk) * T::BYTES, int(ib), xz + sb * 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id != 0) return;
+    float acc = 0.0f;
+    for (uint sb = lane; sb < nsub; sb += 32) acc += part[sb];
+    float v = simd_sum(acc);
+    if (lane == 0) y[z * a.y_stride + row] = v;
+}
+#define QE_GEMV1S(T, name) \
+    template [[host_name("gemv1s_" name)]] kernel void gemv1s<T>( \
+        device const uchar*, device const float*, device float*, constant GemvArgs&, device const ulong*, \
+        uint3, uint, uint, uint, threadgroup float*);
+QE_GEMV1S(F32T, "f32")
+QE_GEMV1S(F16T, "f16")
+QE_GEMV1S(BF16T, "bf16")
+
 // ---------------------------------------------------------------- small generic ops
 // RMS norm: y = x / sqrt(mean(x^2) + eps) * w   (one threadgroup per row)
 kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],

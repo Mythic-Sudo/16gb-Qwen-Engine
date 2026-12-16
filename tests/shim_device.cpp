@@ -76,6 +76,18 @@ static std::map<std::string, Fn>& table() {
     GEMV1(F32T, "f32") GEMV1(F16T, "f16") GEMV1(BF16T, "bf16") GEMV1(Q8_0T, "q8_0") GEMV1(Q4_KT, "q4_k")
     GEMV1(Q5_KT, "q5_k") GEMV1(Q6_KT, "q6_k") GEMV1(IQ4_XST, "iq4_xs") GEMV1(IQ4_NLT, "iq4_nl")
 #undef GEMV1
+#define GEMV1S(T, name)                                                                                            \
+    t["gemv1s_" name] = [](const Launch& l) {                                                                      \
+        const uint sgs = l.tg[0] / 32, ng = l.grid[0] * l.grid[1] * l.grid[2];                                     \
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));                                                    \
+        run(l, [&](uint3 g, uint, uint lane, uint sg, uint3) {                                                     \
+            float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];            \
+            gemv1s<T>(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GemvArgs>(l, 3), P<ulong>(l, 4), g, sg,   \
+                      lane, sgs, tgm);                                                                             \
+        });                                                                                                        \
+    };
+    GEMV1S(F32T, "f32") GEMV1S(F16T, "f16") GEMV1S(BF16T, "bf16")
+#undef GEMV1S
 #define Q80F(NR)                                                                                                   \
     t["gemv_q8_0_fast_r" #NR] = [](const Launch& l) {                                                              \
         const uint sgs = l.tg[0] / 32, ng = l.grid[0] * l.grid[1] * l.grid[2];                                     \

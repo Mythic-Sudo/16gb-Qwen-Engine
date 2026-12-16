@@ -13,6 +13,10 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 42: --gemv1-split (gemv1s_f32/f16/bf16: one row per threadgroup, sub-blocks shared by up to
+  8 simdgroups, summed per lane in gemv1's order; shim ppl identical). Round 40 measured the picker at
+  29.9 t/s at 64k (dense 24.2) but it failed the 16k gate; round 42 gates it at 64k depth with wider
+  key budgets and checks a black-box reference engine, if present, to see which computation it runs.
 - Round 41: defaults sync_mode 2 and dec_kernel 11 (both measured in round 39; kernel 11 passed the
   16k gate). --release-ws: GpuModel::prefill wraps CpuModel::prefill with workspace_pages(false/true),
   which madvises the prompt-only scratch buffers (Device::scratch_pages, Metal only). qe run prints

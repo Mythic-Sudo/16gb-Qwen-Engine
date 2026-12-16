@@ -39,6 +39,14 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 42 run (round 41 runs on its own)
+
+    git pull && ./run_round42.sh /path/to/model-00001-of-00002.gguf
+
+Quality gate at 64k depth for the sparse picker with 2048, 8192 and 16384 keys (`--qsa-topk`), a
+black-box reference engine check on a 16k prompt (if one is found; `SKIP_REF=1` skips it), and
+64k decode timing with `--gemv1-split`. About 25 minutes, an estimate.
+
 ## Round 41 run (round 40 runs on its own)
 
     git pull && ./run_round41.sh /path/to/model-00001-of-00002.gguf
