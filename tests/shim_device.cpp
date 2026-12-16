@@ -365,7 +365,7 @@ static std::map<std::string, Fn>& table() {
     t["dn_conv_seq"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) {
             dn_conv_seq(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4), *P<DnArgs>(l, 5),
-                        *P<SeqArgs>(l, 6), g.x);
+                        *P<SeqArgs>(l, 6), P<float>(l, 7), g.x);
         }, true);
     };
     t["dn_qk_norm_seq"] = [](const Launch& l) {
@@ -375,7 +375,7 @@ static std::map<std::string, Fn>& table() {
     t["dn_scan_reg_" #DK] = [](const Launch& l) {                                                                  \
         run(l, [&](uint3 g, uint, uint lane, uint, uint3) {                                                        \
             dn_scan_reg<DK>(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4),        \
-                            P<float>(l, 5), *P<DnArgs>(l, 6), *P<SeqArgs>(l, 7), uint2{g.x, g.y}, lane);           \
+                            P<float>(l, 5), *P<DnArgs>(l, 6), *P<SeqArgs>(l, 7), P<float>(l, 8), uint2{g.x, g.y}, lane); \
         });                                                                                                        \
     };
     DNR(128) DNR(64) DNR(16)
@@ -386,7 +386,7 @@ static std::map<std::string, Fn>& table() {
         run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
             float* tgm = &sm[(size_t)(g.y * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];
             dn_scan(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4), P<float>(l, 5),
-                    *P<DnArgs>(l, 6), *P<SeqArgs>(l, 7), uint2{g.x, g.y}, lane, tgm);
+                    *P<DnArgs>(l, 6), *P<SeqArgs>(l, 7), P<float>(l, 8), uint2{g.x, g.y}, lane, tgm);
         });
     };
     t["rope_seq"] = [](const Launch& l) {

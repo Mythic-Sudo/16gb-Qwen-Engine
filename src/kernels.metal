@@ -1234,7 +1234,7 @@ kernel void dn_unpack_seq(device const float* src [[buffer(0)]], device float* x
 kernel void dn_conv_seq(device const float* x [[buffer(0)]], device float* state [[buffer(1)]],
                         device const float* cw [[buffer(2)]], device const float* cb [[buffer(3)]],
                         device float* y [[buffer(4)]], constant DnArgs& a [[buffer(5)]], constant SeqArgs& s [[buffer(6)]],
-                        uint ch [[thread_position_in_grid]]) {
+                        device float* csave [[buffer(7)]], uint ch [[thread_position_in_grid]]) {
     const uint conv_dim = 2 * a.nk * a.dk + a.nv * a.dv, K = a.kconv;
     if (ch >= conv_dim) return;
     float st[8];
@@ -1247,6 +1247,8 @@ kernel void dn_conv_seq(device const float* x [[buffer(0)]], device float* state
         for (uint j = 0; j + 2 < K; ++j) st[j] = st[j + 1];
         if (K > 1) st[K - 2] = xi;
         y[ulong(t) * s.y_stride + ch] = sum / (1.0f + exp(-sum));
+        if (t < s.pos0)  // speculative verify: keep the state after token t in slot t
+            for (uint j = 0; j + 1 < K; ++j) csave[(ulong(t) * (K - 1) + j) * conv_dim + ch] = st[j];
     }
     for (uint j = 0; j + 1 < K; ++j) state[ulong(j) * conv_dim + ch] = st[j];
 }
@@ -1273,7 +1275,7 @@ kernel void dn_qk_norm_seq(device float* y [[buffer(0)]], constant DnArgs& a [[b
 kernel void dn_scan(device const float* y [[buffer(0)]], device const float* ba [[buffer(1)]],
                     device const float* A [[buffer(2)]], device const float* dt [[buffer(3)]],
                     device float* S [[buffer(4)]], device float* o [[buffer(5)]], constant DnArgs& a [[buffer(6)]],
-                    constant SeqArgs& s [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                    constant SeqArgs& s [[buffer(7)]], device float* Ssave [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]], threadgroup float* sm [[threadgroup(0)]]) {
     const uint h = tg.y, j = tg.x * 32 + lane;
     const bool act = j < a.dv;
@@ -1318,6 +1320,9 @@ kernel void dn_scan(device const float* y [[buffer(0)]], device const float* ba 
                 acc += sv * qs[i];
             }
             o[ulong(t) * s.y_stride + ulong(h) * a.dv + j] = acc;
+            if (t < s.pos0)  // speculative verify: keep the state after token t in slot t
+                for (uint i = 0; i < a.dk; ++i)
+                    Ssave[(ulong(t) * a.nv + h) * a.dk * a.dv + ulong(i) * a.dv + j] = Ss[i * 32 + lane];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1335,7 +1340,7 @@ template <uint DK>
 kernel void dn_scan_reg(device const float* y [[buffer(0)]], device const float* ba [[buffer(1)]],
                         device const float* A [[buffer(2)]], device const float* dt [[buffer(3)]],
                         device float* S [[buffer(4)]], device float* o [[buffer(5)]], constant DnArgs& a [[buffer(6)]],
-                        constant SeqArgs& s [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                        constant SeqArgs& s [[buffer(7)]], device float* Ssave [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint R = DK / 4;
     const uint h = tg.y, qd = lane % 4, j = tg.x * 8 + lane / 4;
@@ -1383,6 +1388,9 @@ kernel void dn_scan_reg(device const float* y [[buffer(0)]], device const float*
         acc += simd_shuffle_xor(acc, 1);
         acc += simd_shuffle_xor(acc, 2);
         if (act && qd == 0) o[ulong(t) * s.y_stride + ulong(h) * a.dv + j] = acc;
+        if (act && t < s.pos0)  // speculative verify: keep the state after token t in slot t
+            QE_UNROLL
+            for (uint r = 0; r < R; ++r) Ssave[(ulong(t) * a.nv + h) * DK * a.dv + ulong(i0 + r) * a.dv + j] = st[r];
     }
     if (act)
         QE_UNROLL
@@ -1390,7 +1398,7 @@ kernel void dn_scan_reg(device const float* y [[buffer(0)]], device const float*
 }
 #define QE_DN_SCAN_REG(DK) \
     template [[host_name("dn_scan_reg_" #DK)]] kernel void dn_scan_reg<DK>(device const float*, device const float*, \
-        device const float*, device const float*, device float*, device float*, constant DnArgs&, constant SeqArgs&, uint2, uint);
+        device const float*, device const float*, device float*, device float*, constant DnArgs&, constant SeqArgs&, device float*, uint2, uint);
 QE_DN_SCAN_REG(128)
 QE_DN_SCAN_REG(64)
 QE_DN_SCAN_REG(16)

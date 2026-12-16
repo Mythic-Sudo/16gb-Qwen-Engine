@@ -43,7 +43,7 @@ static void usage() {
         "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 8] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm -1|0|N] [--prompt-stream 0|1] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
         "      [--follow-new N[,M..]]   (agent turns: prompt + reply + N new tokens each, prints time to first token)\n"
-        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--release-ws] [--prefetch2 N] [--prefetch-p 0.05] [--cache-classes 3|1] [--force-file ids.txt] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..12] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4]   (device forward pass)\n"
+        "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--release-ws] [--prefetch2 N] [--prefetch-p 0.05] [--cache-classes 3|1] [--force-file ids.txt] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..12] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 4] [--spec-keep 1|0]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
         "                                      CPU reference: greedy generation, prints token ids\n");
@@ -487,6 +487,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
     o.prefetch_k = std::atoi(arg_after(argc, argv, "--prefetch-k", "0").c_str());
     o.prefetch2 = std::atoi(arg_after(argc, argv, "--prefetch2", "0").c_str());
     o.prefetch_p = (float)std::atof(arg_after(argc, argv, "--prefetch-p", "0").c_str());
+    o.spec_keep = std::atoi(arg_after(argc, argv, "--spec-keep", "1").c_str());
     o.cache_classes = std::atoi(arg_after(argc, argv, "--cache-classes", "3").c_str());
     o.prefetch_queue = std::atoi(arg_after(argc, argv, "--prefetch-queue", "2").c_str());
     o.prefill_demote = !has_flag(argc, argv, "--no-prefill-demote");
@@ -831,9 +832,9 @@ static int cmd_run(int argc, char** argv) {
         }
     }
     if (M.stats.spec_passes)
-        std::fprintf(stderr, "speculative: %llu verify passes, %llu of %llu drafts accepted, %llu re-runs\n",
+        std::fprintf(stderr, "speculative: %llu verify passes, %llu of %llu drafts accepted, %llu re-runs, %llu kept-state rewinds\n",
                      (unsigned long long)M.stats.spec_passes, (unsigned long long)M.stats.spec_accepted,
-                     (unsigned long long)M.stats.spec_drafted, (unsigned long long)M.stats.spec_reruns);
+                     (unsigned long long)M.stats.spec_drafted, (unsigned long long)M.stats.spec_reruns, (unsigned long long)M.stats.spec_kept);
     const double rec_k = M.stats.pred_total ? (double)M.stats.pred_hit_k / M.stats.pred_total : 0;
     const double rec_k4 = M.stats.pred_total ? (double)M.stats.pred_hit_k12 / M.stats.pred_total : 0;
     const double rec2 = M.stats.pred2_total ? (double)M.stats.pred2_hit_k / M.stats.pred2_total : 0;
@@ -913,7 +914,7 @@ static int cmd_run(int argc, char** argv) {
             std::fprintf(jf, "],\"prefill_tps\":%.3f,\"decode_tps\":%.3f,\"pred_recall_k\":%.4f,\"pred_recall_k4\":%.4f,"
                              "\"moe_layers\":%d,\"n_expert\":%d,\"topk\":%d,\"peak_rss_gb\":%.3f,\"backend\":\"%s\",\"syncs_per_token\":%.2f,"
                              "\"fake_past\":%d,\"prefill_tokens_run\":%d,\"prefill_seconds\":%.4f,\"decode_seconds\":%.4f,"
-                             "\"spec_k\":%d,\"spec_passes\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,\"spec_reruns\":%llu,"
+                             "\"spec_k\":%d,\"spec_passes\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,\"spec_reruns\":%llu,\"spec_kept\":%llu,"
                              "\"decode_ms_per_token\":%.3f,\"device_wait_ms_per_token\":%.3f,\"device_busy_ms_per_token\":%.3f,"
                              "\"expert_io_ms_per_token\":%.3f,\"host_ms_per_token\":%.3f,\"launches_per_token\":%.1f,\"decode_syncs_per_token\":%.2f,"
                              "\"follow_ttft_s\":%.4f,\"follow_reused\":%d,\"follow_ran\":%d,\"follow_decode_tps\":%.3f,\"follow\":[%s],\"windows\":[%s],\"decode_swapouts\":%llu,\"decode_decompressions\":%llu,\"pred2_recall\":%.4f,\"guess_reads\":%llu,\"guess_used\":%llu,\"guess_skipped\":%llu}\n",
@@ -921,7 +922,7 @@ static int cmd_run(int argc, char** argv) {
                          use_gpu || use_shim ? (double)((GpuModel&)M).syncs / std::max<uint64_t>(1, M.stats.tokens) : 0.0,
                          fake, ps.prompt_tokens - ps.reused_tokens, tpf, tdc, o.spec_k, (unsigned long long)M.stats.spec_passes,
                          (unsigned long long)M.stats.spec_drafted, (unsigned long long)M.stats.spec_accepted,
-                         (unsigned long long)M.stats.spec_reruns, dms_tok, wms_tok, gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok,
+                         (unsigned long long)M.stats.spec_reruns, (unsigned long long)M.stats.spec_kept, dms_tok, wms_tok, gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok,
                          f_ttft, f_reused, f_run, f_tps, f_json.c_str(), win_first.c_str(), (unsigned long long)vmd_first.swapouts,
                          (unsigned long long)vmd_first.decompressions, rec2, (unsigned long long)M.cache_prefetches(),
                          (unsigned long long)M.cache_prefetch_hits(), (unsigned long long)M.stats.guess_skipped);

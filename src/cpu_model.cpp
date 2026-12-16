@@ -1482,8 +1482,17 @@ std::vector<int32_t> CpuModel::draft(int32_t next, int k) const {
 
 void CpuModel::spec_rewind(size_t consumed) {
     // state = spec_save_ + spec_seq_[0 .. 1 + consumed): the fed token and the drafts read so far
-    restore(spec_save_);
     const int n = (int)(1 + consumed);
+    if (spec_kept_) {  // the verify pass kept that state on the device
+        verify_take((int)consumed);
+        cur_.resize((size_t)spec_save_.pos + (size_t)n);
+        spec_seq_.resize((size_t)n);
+        pending_.clear();
+        consumed_ = 0;
+        ++stats.spec_kept;
+        return;
+    }
+    restore(spec_save_);
     forward_multi(spec_seq_.data(), n, spec_save_.pos, nullptr);
     cur_.insert(cur_.end(), spec_seq_.begin(), spec_seq_.begin() + n);
     spec_seq_.resize((size_t)n);
@@ -1511,13 +1520,20 @@ void CpuModel::feed(int32_t tok) {
     }
     // verify: run tok and the drafts in one pass; draft j is right if it equals the greedy token
     // after the tokens before it. Output is identical to plain greedy decode by construction.
-    spec_save_ = capture();
-    spec_valid_ = true;
     spec_seq_.assign(1, tok);
     spec_seq_.insert(spec_seq_.end(), d.begin(), d.end());
     std::vector<int32_t> am;
     const int p0 = (int)cur_.size();
-    forward_multi(spec_seq_.data(), (int)spec_seq_.size(), p0, &am);
+    spec_kept_ = opt_.spec_keep && verify_keep(spec_seq_.data(), (int)spec_seq_.size(), p0, &am);
+    if (spec_kept_) {
+        spec_valid_ = false;
+        spec_save_ = Snapshot();
+        spec_save_.pos = p0;
+    } else {
+        spec_save_ = capture();
+        spec_valid_ = true;
+        forward_multi(spec_seq_.data(), (int)spec_seq_.size(), p0, &am);
+    }
     size_t j = 0;
     while (j < d.size() && d[j] == am[j]) ++j;
     if (std::getenv("QE_SPEC_DEBUG")) { std::fprintf(stderr, "spec p0 %d tok %d:", p0, tok); for (size_t q = 0; q < d.size(); ++q) std::fprintf(stderr, " %d/%d", d[q], am[q]); std::fprintf(stderr, " -> %zu\n", j); }
@@ -1527,6 +1543,13 @@ void CpuModel::feed(int32_t tok) {
     if (j == d.size()) {
         cur_.insert(cur_.end(), spec_seq_.begin(), spec_seq_.end());
         spec_cur_k_ = std::min(opt_.spec_k, spec_cur_k_ + 1);
+    } else if (spec_kept_) {
+        // the device kept the state after tok and each accepted draft: take it, no re-run
+        verify_take((int)j);
+        spec_seq_.resize(1 + j);
+        cur_.insert(cur_.end(), spec_seq_.begin(), spec_seq_.end());
+        ++stats.spec_kept;
+        if (j == 0) spec_cur_k_ = std::max(1, spec_cur_k_ / 2);
     } else {
         // the state holds rejected drafts: go back and run only tok and the accepted ones
         restore(spec_save_);

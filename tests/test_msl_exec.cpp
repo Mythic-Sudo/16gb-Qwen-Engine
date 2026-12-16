@@ -466,6 +466,21 @@ static void test_delta_net(uint layout, uint ba_grouped) {
     fails += !ok;
 }
 
+// dn_conv_seq keeping its state after 4 of 9 tokens matches a 4-token run
+static void test_dn_conv_save() {
+    const uint nk = 1, dk = 8, nv = 2, dv = 8, K = 4, nt = 9, conv_dim = 2 * nk * dk + nv * dv;
+    DnArgs a{nk, dk, nv, dv, K, 0, 0, 1, 0, 1};
+    std::vector<float> x = rvec((size_t)nt * conv_dim, 1.0f), cw = rvec((size_t)conv_dim * K, 0.5f), cb = rvec(conv_dim, 0.1f);
+    std::vector<float> st0 = rvec((size_t)(K - 1) * conv_dim, 0.5f), st1 = st0, keep(st0.size() * 4), y0((size_t)nt * conv_dim), y1(y0);
+    SeqArgs s9{nt, conv_dim, conv_dim, 4}, s4{4, conv_dim, conv_dim, 0};
+    for (uint ch = 0; ch < conv_dim; ++ch) {
+        dn_conv_seq(x.data(), st0.data(), cw.data(), cb.data(), y0.data(), a, s9, keep.data(), ch);
+        dn_conv_seq(x.data(), st1.data(), cw.data(), cb.data(), y1.data(), a, s4, nullptr, ch);
+    }
+    std::vector<float> k3(keep.begin() + 3 * (long)st1.size(), keep.end());
+    expect("dn_conv_seq state kept after 4 of 9 tokens vs a 4-token run", k3, st1, 0);
+}
+
 // dn_scan_reg (state in registers) against dn_scan over a 37-token chunk, both final state and outputs;
 // dv = 100 leaves a partial block of 8 columns
 static void test_dn_scan_reg(uint ba_grouped) {
@@ -480,19 +495,27 @@ static void test_dn_scan_reg(uint ba_grouped) {
             for (uint i = 0; i < dk; ++i) ss += (double)p[i] * p[i];
             for (uint i = 0; i < dk; ++i) p[i] = (float)(p[i] / std::sqrt(ss));
         }
-    std::vector<float> S0 = rvec((size_t)nv * dk * dv, 0.3f), S1 = S0, o0((size_t)nt * vd), o1((size_t)nt * vd);
-    SeqArgs sa{nt, conv_dim, vd, 0};
+    std::vector<float> S0 = rvec((size_t)nv * dk * dv, 0.3f), S1 = S0, S2 = S0, o0((size_t)nt * vd), o1((size_t)nt * vd), o2(o0);
+    std::vector<float> V0(S0.size() * 11), V1(S0.size() * 11);
+    SeqArgs sa{nt, conv_dim, vd, 11};  // also keep the state after 11 tokens
     std::vector<float> tgm((32 + 2) * dk);
     for (uint h = 0; h < nv; ++h)
         for (uint b = 0; b < (dv + 31) / 32; ++b)
             dispatch(uint3{1, 1, 1}, 32, [&](uint3, uint, uint lane, uint) {
-                dn_scan(y.data(), ba.data(), A.data(), dt.data(), S0.data(), o0.data(), a, sa, uint2{b, h}, lane, tgm.data());
+                dn_scan(y.data(), ba.data(), A.data(), dt.data(), S0.data(), o0.data(), a, sa, V0.data(), uint2{b, h}, lane, tgm.data());
             });
     dispatch(uint3{(dv + 7) / 8, nv, 1}, 32, [&](uint3 tg, uint, uint lane, uint) {
-        dn_scan_reg<128>(y.data(), ba.data(), A.data(), dt.data(), S1.data(), o1.data(), a, sa, uint2{tg.x, tg.y}, lane);
+        dn_scan_reg<128>(y.data(), ba.data(), A.data(), dt.data(), S1.data(), o1.data(), a, sa, V1.data(), uint2{tg.x, tg.y}, lane);
+    });
+    SeqArgs s11{11, conv_dim, vd, 0};
+    dispatch(uint3{(dv + 7) / 8, nv, 1}, 32, [&](uint3 tg, uint, uint lane, uint) {
+        dn_scan_reg<128>(y.data(), ba.data(), A.data(), dt.data(), S2.data(), o2.data(), a, s11, nullptr, uint2{tg.x, tg.y}, lane);
     });
     expect(ba_grouped ? "dn_scan_reg vs dn_scan outputs, 37 tokens, grouped ba" : "dn_scan_reg vs dn_scan outputs, 37 tokens", o1, o0, 2e-5);
     expect("dn_scan_reg vs dn_scan final state", S1, S0, 2e-5);
+    std::vector<float> K0(V0.end() - (long)S0.size(), V0.end()), K1(V1.end() - (long)S0.size(), V1.end());
+    expect("dn_scan_reg state kept after 11 tokens vs an 11-token scan", K1, S2, 1e-6);
+    expect("dn_scan state kept after 11 tokens vs an 11-token scan", K0, S2, 2e-5);
 }
 
 // tiled GEMM shapes against a double reference: 100 rows, 75 tokens (partial tiles in both directions),
@@ -793,6 +816,7 @@ int main() {
     test_gemm_tile_shape<64, 32>("gemm tile 64x32, 100 rows x 75 tokens");
     test_gemm_tile_shape<64, 64>("gemm tile 64x64, 100 rows x 75 tokens");
     test_gemm_few();
+    test_dn_conv_save();
     test_dn_scan_reg(0);
     test_dn_scan_reg(1);
     test_norms();

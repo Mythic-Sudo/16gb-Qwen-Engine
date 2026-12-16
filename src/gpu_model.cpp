@@ -1228,11 +1228,17 @@ void GpuModel::delta_mid(int il, View proj, View z, View ba, View out) {
 
 // Delta-net middle part for a whole prompt chunk: PPROJ_ (projection rows, prow floats each), PZ_,
 // PBA_ -> PO2_ (gated, normed output rows). Five launches per layer instead of five per token.
+bool GpuModel::dn_seq_ok() const {
+    const ArchConfig& c = cfg_;
+    return gopt_.seq_kernels && PDX_.host && c.ssm_conv <= 9 && (32 + 2) * c.ssm_dk * 4 <= 28 * 1024;
+}
+
 bool GpuModel::delta_seq(int il, int nt, uint32_t prow) {
     const LayerW& w = lw_[il];
     const ArchConfig& c = cfg_;
     const int nk = c.ssm_nk, nv = c.ssm_nv, dk = c.ssm_dk, dv = c.ssm_dv, K = c.ssm_conv;
-    if (!gopt_.seq_kernels || !PDX_.host || K > 9 || (32 + 2) * dk * 4 > 28 * 1024) return false;
+    if (!dn_seq_ok()) return false;
+    const uint32_t keep = dn_keep_ && (int)dn_keep_ < nt ? dn_keep_ : 0;  // slots written by this pass
     const uint32_t conv_dim = (uint32_t)(2 * nk * dk + nv * dv), vd = (uint32_t)(nv * dv);
     DnArgsH da{(uint32_t)nk, (uint32_t)dk, (uint32_t)nv, (uint32_t)dv, (uint32_t)K, 0, c.ba_grouped ? 1u : 0u,
                c.vhead_interleave ? 1u : 0u, c.ssm_a_is_log ? 1u : 0u, w.conv_b ? 1u : 0u};
@@ -1257,7 +1263,7 @@ bool GpuModel::delta_seq(int il, int nt, uint32_t prow) {
         Launch l;
         l.fn = "dn_conv_seq";
         l.args = {B(*xb), B(conv_[il]), B(arena_, w.conv.off), w.conv_b ? B(arena_, w.conv_b.off) : B(arena_, w.conv.off),
-                  B(PDX_), V(da), V(SeqArgsH{(uint32_t)nt, xs, conv_dim, 0})};
+                  B(PDX_), V(da), V(SeqArgsH{(uint32_t)nt, xs, conv_dim, keep}), keep ? B(Csave_[il]) : B(conv_[il])};
         l.grid[0] = conv_dim;
         l.tg[0] = 64;
         l.by_threads = true;
@@ -1276,7 +1282,7 @@ bool GpuModel::delta_seq(int il, int nt, uint32_t prow) {
         const bool use_reg = gopt_.dn_reg && (dk == 128 || dk == 64 || dk == 16) && dev_->has_kernel(reg);
         l.fn = use_reg ? reg : "dn_scan";
         l.args = {B(PDX_), B(PBA_), B(arena_, w.a.off), B(arena_, w.dt.off), B(S_[il]), B(PO2_), V(da),
-                  V(SeqArgsH{(uint32_t)nt, conv_dim, vd, 0})};
+                  V(SeqArgsH{(uint32_t)nt, conv_dim, vd, keep}), keep ? B(Ssave_[il]) : B(S_[il])};
         l.grid[0] = use_reg ? (uint32_t)(dv + 7) / 8 : (uint32_t)(dv + 31) / 32;
         l.grid[1] = (uint32_t)nv;
         if (!use_reg) l.tg_mem = (uint32_t)(4 * (32 + 2) * dk);
@@ -2040,6 +2046,54 @@ void GpuModel::forward_multi(const int32_t* toks, int n, int pos0, std::vector<i
         return;
     }
     prefill_chunk(toks, n, pos0, am, true);
+}
+
+// round 46: a verify pass that keeps the delta-net state after each of its first n-1 tokens in
+// device slots, so a rejected draft costs a copy of one slot instead of a host snapshot before the
+// pass and a second pass after it. Attention KV and the n-gram ring are indexed by position: the
+// rows of rejected tokens are written again when those positions are decoded for real.
+bool GpuModel::verify_keep(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) {
+    if (n < 2 || n > plg_rows_ || n > pchunk_ || !chunk_ok() || trace_routing || !dn_seq_ok() || !ipool_.empty()) return false;
+    if (keep_slots_ < n - 1) {
+        const ArchConfig& c = cfg_;
+        const int slots = std::max(n - 1, plg_rows_ - 1);
+        Csave_.assign(c.n_layer, DBuf());
+        Ssave_.assign(c.n_layer, DBuf());
+        for (int il = 0; il < c.n_layer; ++il)
+            if (S_[il].host) {
+                Csave_[il] = dev_->alloc((size_t)slots * conv_[il].bytes);
+                Ssave_[il] = dev_->alloc((size_t)slots * S_[il].bytes);
+                state_bytes_ += (size_t)slots * (conv_[il].bytes + S_[il].bytes);
+            }
+        keep_slots_ = slots;
+    }
+    dn_keep_ = (uint32_t)(n - 1);
+    prefill_chunk(toks, n, pos0, am, true);
+    dn_keep_ = 0;
+    keep_n_ = n;
+    return true;
+}
+
+void GpuModel::verify_take(int j) {
+    QE_CHECK(j >= 0 && j < keep_n_ - 1 && j < keep_slots_, "verify_take: no kept state for token %d", j);
+    for (int il = 0; il < cfg_.n_layer; ++il) {
+        if (!S_[il].host) continue;
+        for (int part = 0; part < 2; ++part) {
+            const DBuf& dst = part ? S_[il] : conv_[il];
+            const DBuf& src = part ? Ssave_[il] : Csave_[il];
+            Launch l;
+            l.fn = "copy_f32";
+            l.args = {B(src, (uint64_t)j * dst.bytes), B(dst)};
+            l.grid[0] = (uint32_t)(dst.bytes / 4);
+            l.tg[0] = 256;
+            l.by_threads = true;
+            dev_->launch(l);
+        }
+    }
+    flush();
+    const size_t nvoc = (size_t)output_.rows;
+    const float* lg = PLG_.as<float>() + (size_t)j * nvoc;
+    logits_.assign(lg, lg + nvoc);
 }
 
 void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<int32_t>* am, bool want_logits) {

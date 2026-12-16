@@ -79,6 +79,8 @@ protected:
     void restore(const Snapshot& s) override;
     Snapshot capture() override;
     void forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) override;
+    bool verify_keep(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) override;
+    void verify_take(int j) override;
 
 private:
     struct W {  // a weight in the resident arena
@@ -218,6 +220,10 @@ private:
     bool experts_resident_ = false;
     // state and activations
     std::vector<DBuf> kc_, vc_, ks_, vs_, conv_, S_;
+    std::vector<DBuf> Csave_, Ssave_;  // verify_keep: conv and S state after each token of a verify pass (slots)
+    int keep_slots_ = 0, keep_n_ = 0;  // slots allocated; tokens in the last kept verify pass
+    uint32_t dn_keep_ = 0;             // delta_seq: keep the state after each of the first dn_keep_ tokens
+    bool dn_seq_ok() const;
     DBuf x_, a_, t_, b_, qf_, k_, v_, o_, po_, pml_, cs_;
     DBuf dproj_, dx_, dz_, dba_, dy_, do_, do2_;
     DBuf logits_buf_, rids_, rwts_, pred_logits_, eoffs_, hg_, hu_, hs_, ys_, sgl_;

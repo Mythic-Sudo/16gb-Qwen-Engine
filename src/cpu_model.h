@@ -37,6 +37,7 @@ struct CpuOptions {
                                   // most used missing ones per layer in the background
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
     int spec_k = 0;               // greedy decode: up to this many draft tokens from prompt lookup (0 = off)
+    int spec_keep = 1;            // verify passes keep the recurrent state after each token on the device (no capture, no re-run)
     // round 40: the model's sparse attention picker (QSA indexer). 0: dense attention (as before);
     // 1: each attention layer reads only the top_k tokens its indexer picks (blocks of 4) plus the
     // unfinished block. The device path picks in decode only; prompts stay dense there (LIMITS.md).
@@ -56,7 +57,7 @@ struct ForwardStats {
     uint64_t pred_hit_k = 0, pred_hit_k12 = 0, pred_total = 0, pred2_hit_k = 0, pred2_total = 0, guess_skipped = 0;
     double seconds = 0;
     // speculative decoding: verify passes, draft tokens proposed, draft tokens accepted, re-runs after a rejection
-    uint64_t spec_passes = 0, spec_drafted = 0, spec_accepted = 0, spec_reruns = 0;
+    uint64_t spec_passes = 0, spec_drafted = 0, spec_accepted = 0, spec_reruns = 0, spec_kept = 0;
 };
 
 class CpuModel : public Backend {
@@ -142,6 +143,11 @@ protected:
     // run n tokens from pos0 with logits for every one; argmax (first max) after each goes to am
     // (if not null), and logits_ ends as the logits after the last token
     virtual void forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am);
+    // verify pass that keeps the recurrent state after each of the first n-1 tokens; false: not
+    // supported here (the caller captures and re-runs instead)
+    virtual bool verify_keep(const int32_t*, int, int, std::vector<int32_t>*) { return false; }
+    // after verify_keep: make the state and logits those after token j of that pass (j < n-1)
+    virtual void verify_take(int) {}
     std::vector<int32_t> draft(int32_t next, int k) const;  // prompt lookup over cur_ + next
     void spec_rewind(size_t consumed);                      // drop unread accepted drafts
     virtual void reset_state();  // zero the recurrent state (no reusable prefix)
@@ -236,7 +242,7 @@ protected:
     std::vector<int32_t> pending_, spec_seq_;
     size_t consumed_ = 0;
     Snapshot spec_save_;
-    bool spec_valid_ = false, greedy_ = true;
+    bool spec_valid_ = false, greedy_ = true, spec_kept_ = false;  // spec_kept_: the last verify used verify_keep
     int spec_cur_k_ = 0;
 };
 
