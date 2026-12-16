@@ -98,12 +98,13 @@ limit 720 "$M/openbot_nr.txt" python3 tests/test_openbot.py --url http://127.0.0
 srv_stop
 grep -E "first token|^ok|^FAIL|^test_openbot" "$M/openbot_nr.txt" | cut -c1-240 | tee -a "$LOG"
 
-step "OpenBot without reasoning back, --prefill-spin 0 (round 55 sync), fresh prefix store"
+step "OpenBot without reasoning back, --prefill-spin 0 --no-prefeed (round 55 behaviour), fresh prefix store"
 PS="$OUT/prefix_store3"; rm -rf "$PS"
-srv openbot_ns --prefill-spin 0
+srv openbot_ns --prefill-spin 0 --no-prefeed
 limit 720 "$M/openbot_ns.txt" python3 tests/test_openbot.py --url http://127.0.0.1:8096 --sys-tokens 20000 --think 128 --max-tokens 400 --pause 2 --no-reasoning-back --json "$M/openbot_ns.json"
 srv_stop
 grep -E "first token|^ok|^FAIL|^test_openbot" "$M/openbot_ns.txt" | cut -c1-240 | tee -a "$LOG"
+for n in openbot openbot_nr; do echo "$n: $(grep -c 'fed the next turn' "$M/$n.err" 2>/dev/null) idle prefeeds; $(grep 'fed the next turn' "$M/$n.err" 2>/dev/null | tail -2 | cut -c13-120 | tr '\n' ' ')" | tee -a "$LOG"; done
 rm -rf "$OUT/prefix_store" "$OUT/prefix_store2" "$OUT/prefix_store3"
 
 step "agent turns after a real 16k prompt (+30, +300 new): --prefill-spin 512 (default), then 0"

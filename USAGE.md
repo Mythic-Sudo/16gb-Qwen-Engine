@@ -616,6 +616,10 @@ reuses everything up to that turn. The last chunk carries `usage` and `timings`.
 Agent setup (Pi or any OpenAI-compatible agent): base URL `http://127.0.0.1:8095/v1`, model
 `mac-mini-local`, any API key.
 
+After each reply the server feeds the tokens every next turn starts with (the end of the reply and
+the next role's header) while the agent runs its tool or you type, so the next turn has a little
+less to compute. A request that arrives stops it at once. `--no-prefeed` turns it off.
+
 `-m` runs the Metal engine on the Mac (`--cpu` for the reference engine). Extra flags: `--threads N`, `--expert-cache-gb G`, `--ctx N`, `--f32-kv`, `--map file`.
 
 ## Benchmark

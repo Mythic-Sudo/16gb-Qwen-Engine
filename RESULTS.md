@@ -637,6 +637,18 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 141 (round 56, code only): the next turn's opening tokens run while the agent works
+
+- A reply that ends at the model's end token is always followed by the same template text: the end
+  token, a newline, `<|im_start|>`, then `tool` and a newline after a tool call (`user` after an
+  answer). The server now feeds those tokens once the reply is sent, while the agent runs its tool
+  or the user types (`--no-prefeed` turns it off). A checkpoint at the reply's end comes first, so a
+  next prompt that goes another way resumes there as before. A request that arrives stops it between
+  tokens (worst case it waits for one token's decode step). The text the model sees does not change;
+  the fed tokens are computed one by one, as a reply's own kept tokens have been since round 53.
+  Estimate: 5 tokens fewer in each turn's prompt pass, about 0.1 to 0.2 s of a 1 s turn; unmeasured
+  on Metal. Stub server: every turn reuses them (cached counts up by the fed tokens), all checks ok.
+
 ## Iteration 140 (round 56, code only): short prompt chunks sync as decode does
 
 - An agent turn's prompt chunk (up to 512 tokens, `--prefill-spin N`, 0: off) has one full host
