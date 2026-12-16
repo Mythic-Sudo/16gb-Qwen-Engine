@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 namespace qe {
 
@@ -40,6 +41,22 @@ void drop_file_cache(int fd, uint64_t off, uint64_t n) {
 #endif
 }
 
+void advise_file_read(int fd, uint64_t off, uint64_t n) {
+#ifdef __APPLE__
+    while (n > 0) {
+        const uint64_t take = std::min<uint64_t>(n, 1u << 30);
+        struct radvisory ra;
+        ra.ra_offset = (off_t)off;
+        ra.ra_count = (int)take;
+        fcntl(fd, F_RDADVISE, &ra);
+        off += take;
+        n -= take;
+    }
+#else
+    posix_fadvise(fd, (off_t)off, (off_t)n, POSIX_FADV_WILLNEED);
+#endif
+}
+
 bool FileSet::open(const std::vector<std::string>& paths, bool nocache) {
     close();
     uint64_t b = 0;
@@ -49,6 +66,8 @@ bool FileSet::open(const std::vector<std::string>& paths, bool nocache) {
         struct stat st;
         fstat(fd, &st);
         fds.push_back(fd);
+        void* mp = st.st_size > 0 ? mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+        maps.push_back(mp == MAP_FAILED ? nullptr : mp);
         base.push_back(b);
         size.push_back((uint64_t)st.st_size);
         b += (uint64_t)st.st_size;
@@ -56,6 +75,9 @@ bool FileSet::open(const std::vector<std::string>& paths, bool nocache) {
     return !fds.empty();
 }
 void FileSet::close() {
+    for (size_t i = 0; i < maps.size(); ++i)
+        if (maps[i]) munmap(maps[i], (size_t)size[i]);
+    maps.clear();
     for (int fd : fds) ::close(fd);
     fds.clear(); base.clear(); size.clear();
 }
@@ -75,6 +97,37 @@ void FileSet::drop_cache(uint64_t off, uint64_t n) const {
         uint64_t a = std::max(off, base[i]), b = std::min(off + n, base[i] + size[i]);
         if (a < b) drop_file_cache(fds[i], a - base[i], b - a);
     }
+}
+
+void FileSet::advise(uint64_t off, uint64_t n) const {
+    for (size_t i = 0; i < fds.size(); ++i) {
+        uint64_t a = std::max(off, base[i]), b = std::min(off + n, base[i] + size[i]);
+        if (a < b) advise_file_read(fds[i], a - base[i], b - a);
+    }
+}
+
+uint64_t FileSet::cached(uint64_t off, uint64_t n) const {
+    static const uint64_t pg = (uint64_t)getpagesize();
+    uint64_t got = 0;
+    std::vector<char> vec;
+    for (size_t i = 0; i < fds.size() && i < maps.size(); ++i) {
+        uint64_t a = std::max(off, base[i]), b = std::min(off + n, base[i] + size[i]);
+        if (a >= b || !maps[i]) continue;
+        const uint64_t la = (a - base[i]) / pg * pg, lb = b - base[i];
+        const size_t npg = (size_t)((lb - la + pg - 1) / pg);
+        vec.assign(npg, 0);
+#ifdef __APPLE__
+        if (mincore((caddr_t)maps[i] + la, (size_t)(lb - la), vec.data()) != 0) continue;
+#else
+        if (mincore((char*)maps[i] + la, (size_t)(lb - la), (unsigned char*)vec.data()) != 0) continue;
+#endif
+        for (size_t p = 0; p < npg; ++p)
+            if (vec[p] & 1) {
+                const uint64_t ps = std::max(la + p * pg, a - base[i]), pe = std::min(la + (p + 1) * pg, lb);
+                got += pe - ps;
+            }
+    }
+    return got;
 }
 
 IOPool::IOPool(const std::vector<std::string>& paths, int threads, bool nocache) : nocache_(nocache) {

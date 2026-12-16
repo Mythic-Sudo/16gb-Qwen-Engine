@@ -12,6 +12,9 @@
 #include <memory>
 #include <cstdlib>
 #include <random>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 namespace qe {
 
@@ -41,6 +44,9 @@ struct CpuOptions {
                                   // 256 tokens used ranked above the rest; N > 0 = also read up to N of the
                                   // most used missing ones per layer in the background
     int tail_tokens = 4096;       // round 53: prompt tokens whose expert choices tail_warm counts (the last N; 256 before round 54)
+    // round 55: between server requests, ask the OS to read up to this many MB of missing experts
+    // into its file cache, most prompt-used first (0: off). Costs no process memory and evicts no slot
+    int idle_advise_mb = 0;
     int max_snapshots = 4;        // recurrent-state checkpoints kept for prefix reuse
     // round 52: prompt prefixes on the SSD (prefix_store.h). prefix_gb 0: off. Saved at the end of the
     // first message (system prompt and tools) when it is at least prefix_min tokens, then at message
@@ -89,6 +95,7 @@ public:
     bool is_control(int32_t t) override { return tok_.is_special(t); }
     void checkpoint() override { take_snapshot(); }
     virtual double io_wait_total() const { return 0; }
+    virtual void dev_totals(double* busy, double* wait) const { *busy = *wait = 0; }  // round 55
     PrefillStats prefill(const std::vector<int32_t>& tokens) override;
     int32_t sample(const SampleParams& p) override;
     void feed(int32_t tok) override;
@@ -286,6 +293,20 @@ protected:
     std::vector<std::vector<int>> tail_ids_;
     void note_tail(int il, const int* ids, int nt, int topk);
     void warm_from_tail();
+    // round 55: decayed count of each (layer, expert) choice in prompts; idle read-ahead order
+    std::vector<float> prof_;
+    std::thread idle_th_;
+    std::mutex idle_m_;
+    std::condition_variable idle_cv_;
+    bool idle_stop_ = false;
+    void idle_run(std::vector<std::pair<int, int>> order, uint64_t budget);
+public:
+    void idle_begin() override;
+    void idle_end() override;
+    uint64_t idle_advised_bytes = 0;
+    // round 55: of the experts not in a slot now, bytes in total and bytes the OS file cache holds
+    void file_cache_report(uint64_t* missing, uint64_t* cached) { *missing = *cached = 0; if (ecache_) ecache_->missing_cached(missing, cached); }
+protected:
     uint8_t* ecache_mem_ = nullptr;
     size_t ecache_bytes_ = 0;
     int pred_layer_ = -1;

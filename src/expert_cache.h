@@ -100,6 +100,12 @@ public:
     // after a prompt: credit a resident expert with w accesses; a missing one is read in the
     // background (behind demand reads) when load is set and a slot ranked below w is free to take
     void warm(int layer, int expert, double w, bool load);
+    // round 55: is (layer, expert) in a slot (or loading into one)?
+    bool resident(int layer, int expert) { std::lock_guard<std::mutex> g(m_); return pol_.find(CachePolicy::key(layer, expert)) >= 0; }
+    // round 55: ask the OS to read the expert's bytes into its file cache; returns the bytes asked for
+    uint64_t advise(int layer, int expert) const;
+    // round 55: of the experts not in a slot, bytes in total and bytes the OS file cache holds now
+    void missing_cached(uint64_t* total, uint64_t* cached);
     int nslots() const { return pol_.nslots(); }
     int layer_slots(int layer) const { return class_slots_[(size_t)layer_cls_[(size_t)layer]]; }  // slots its experts can use
     // offsets of each part inside a slot

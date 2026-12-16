@@ -61,6 +61,10 @@ build/qe-shim: build/qe_main.o $(CORE_OBJ) build/shim_device.o
 build/qe-server: build/server_main.o $(SERVER_OBJ) $(CORE_OBJ) $(DEVICE_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS) $(DEVICE_LIBS)
 
+# round 55: the server on the CPU-thread shim device (Linux tests of the device path behind the server)
+build/qe-server-shim: build/server_main.o $(SERVER_OBJ) $(CORE_OBJ) build/shim_device.o
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
 build/test_quant: tests/test_quant.cpp $(CORE_OBJ)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 

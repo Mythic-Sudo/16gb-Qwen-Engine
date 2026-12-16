@@ -8,6 +8,7 @@
 #include "io_pool.h"
 #include "quant.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -38,6 +39,7 @@ struct CpuModel::EgPrefetch {
 };
 
 CpuModel::~CpuModel() {
+    idle_end();
     engram_prefetch_end();
     ecache_.reset();
     if (ecache_mem_) munmap(ecache_mem_, ecache_bytes_);
@@ -1573,9 +1575,15 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     store_init();
     const uint64_t loads0 = ecache_ ? ecache_->loads : 0, bytes0 = ecache_ ? ecache_->bytes_read : 0;
     const double io0 = io_wait_total();
+    double db0 = 0, dw0 = 0;
+    dev_totals(&db0, &dw0);
     auto io_stats = [&]() {
         if (ecache_) { ps.expert_loads = ecache_->loads - loads0; ps.expert_bytes = ecache_->bytes_read - bytes0; }
         ps.io_wait_s = io_wait_total() - io0;
+        double db = 0, dw = 0;
+        dev_totals(&db, &dw);
+        ps.dev_busy_s = db - db0;
+        ps.dev_wait_s = dw - dw0;
     };
     size_t lcp = 0;
     while (lcp < cur_.size() && lcp < tokens.size() && cur_[lcp] == tokens[lcp]) ++lcp;
@@ -1634,6 +1642,7 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
             snaps_.clear();
         }
     } else if (cur_.size() > limit) {
+        const double ts = now_sec();
         if (live_spec) restore(spec_save_);
         else if (live_snap >= 0) restore(snaps_[live_snap]);
         else {
@@ -1642,6 +1651,7 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
             cur_.clear();
         }
         ps.source = cur_.empty() ? "none" : live_spec || live_snap >= 0 ? "memory" : "live";
+        ps.snap_s += now_sec() - ts;
     } else {
         ps.source = cur_.empty() ? "none" : "live";
     }
@@ -1692,13 +1702,15 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
             int kind = cuts[c].second;
             while (c + 1 < cuts.size() && cuts[c + 1].first == at) kind |= cuts[++c].second;
             if (at > i0) {
+                const double tb = now_sec();
                 forward_batch(tokens.data() + i0, (int)(at - i0), (int)i0);
+                ps.batch_s += now_sec() - tb;
                 if (partition_noise_) add_partition_noise((int)i0, (int)(at - i0));
                 cur_.insert(cur_.end(), tokens.begin() + i0, tokens.begin() + at);
                 i0 = at;
             }
             if (kind & 2) store_save(capture(), &ps);
-            if (kind & 1) take_snapshot();
+            if (kind & 1) { const double ts = now_sec(); take_snapshot(); ps.snap_s += now_sec() - ts; }
             if ((kind & 4) && abort_ && abort_()) {
                 // the client went away: keep what is done (the live state ends here) and stop
                 if (stream) ecache_->set_prompt_mode(false);
@@ -1722,8 +1734,14 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     }
     // checkpoint the recurrent state just before the last prompt token: a repeated prompt and
     // the next chat turn (which diverges at or after the end of this prompt) both resume here
-    take_snapshot();
+    {
+        const double ts = now_sec();
+        take_snapshot();
+        ps.snap_s += now_sec() - ts;
+    }
+    const double tl = now_sec();
     forward(tokens[last], (int)last, true);
+    ps.last_s = now_sec() - tl;
     cur_.push_back(tokens[last]);
     spec_valid_ = false;
     spec_cur_k_ = opt_.spec_k;
@@ -1896,6 +1914,12 @@ void CpuModel::note_tail(int il, const int* ids, int nt, int topk) {
     auto& v = tail_ids_[(size_t)il];
     const size_t n = (size_t)nt * topk, take = std::min(n, keep);
     v.insert(v.end(), ids + (n - take), ids + n);
+    if (opt_.idle_advise_mb > 0) {
+        const size_t E = (size_t)cfg_.n_expert;
+        if (prof_.size() != (size_t)cfg_.n_layer * E) prof_.assign((size_t)cfg_.n_layer * E, 0.f);
+        for (size_t i = 0; i < n; ++i)
+            if (ids[i] >= 0 && (size_t)ids[i] < E && (size_t)il < (size_t)cfg_.n_layer) prof_[(size_t)il * E + (size_t)ids[i]] += 1.f;
+    }
     if (v.size() > keep) v.erase(v.begin(), v.begin() + (long)(v.size() - keep));
 }
 
@@ -1933,6 +1957,77 @@ void CpuModel::warm_from_tail() {
         std::fprintf(stderr, "expert cache: warmed %d experts over %d layers from the prompt's last %d tokens (--tail-warm %d)\n", nw, nl,
                      opt_.tail_tokens, opt_.tail_warm);
     }
+}
+
+// round 55: the gap between server requests. Missing experts are read into the OS file cache
+// (F_RDADVISE / WILLNEED), so the next prompt's misses cost a copy instead of an SSD read. Nothing
+// here touches the model state or the slots, so outputs cannot change.
+void CpuModel::idle_begin() {
+    idle_end();
+    if (opt_.idle_advise_mb <= 0 || !ecache_ || !opt_.page_cache || prof_.empty()) return;
+    const int E = cfg_.n_expert;
+    std::vector<std::pair<float, int>> sc;
+    for (size_t i = 0; i < prof_.size(); ++i)
+        if (prof_[i] > 0) sc.push_back({prof_[i], (int)i});
+    for (auto& p : prof_) p *= 0.5f;  // older prompts count half per request
+    std::sort(sc.begin(), sc.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
+    std::vector<std::pair<int, int>> order;
+    order.reserve(sc.size());
+    for (auto& p : sc) order.push_back({p.second / E, p.second % E});
+    {
+        std::lock_guard<std::mutex> g(idle_m_);
+        idle_stop_ = false;
+    }
+    idle_th_ = std::thread(&CpuModel::idle_run, this, std::move(order), (uint64_t)opt_.idle_advise_mb << 20);
+}
+
+void CpuModel::idle_end() {
+    if (!idle_th_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> g(idle_m_);
+        idle_stop_ = true;
+    }
+    idle_cv_.notify_all();
+    idle_th_.join();
+}
+
+void CpuModel::idle_run(std::vector<std::pair<int, int>> order, uint64_t budget) {
+    // paced: about 96 MB per step, then a pause, so the SSD queue stays short and a request that
+    // arrives meets at most one step of advice ahead of its own reads
+    const uint64_t step = 96ull << 20;
+    uint64_t done = 0, since = 0;
+    int n = 0;
+    uint64_t miss0 = 0, cach0 = 0;
+    const auto tc0 = std::chrono::steady_clock::now();
+    ecache_->missing_cached(&miss0, &cach0);  // before: how much of the slot misses the OS already holds
+    const double scan_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+    for (auto& le : order) {
+        if (done >= budget) break;
+        {
+            std::unique_lock<std::mutex> g(idle_m_);
+            if (idle_stop_) break;
+            if (since >= step) {
+                if (idle_cv_.wait_for(g, std::chrono::milliseconds(35), [&] { return idle_stop_; })) break;
+                since = 0;
+            }
+        }
+        if (ecache_->resident(le.first, le.second)) continue;
+        const uint64_t b = ecache_->advise(le.first, le.second);
+        done += b;
+        since += b;
+        ++n;
+    }
+    idle_advised_bytes += done;
+    const bool stopped = [&] { std::lock_guard<std::mutex> g(idle_m_); return idle_stop_; }();
+    uint64_t miss1 = 0, cach1 = 0;
+    if (!stopped) {  // after: wait a little for the reads, then look again (a diagnostic only)
+        std::unique_lock<std::mutex> g(idle_m_);
+        idle_cv_.wait_for(g, std::chrono::milliseconds(300), [&] { return idle_stop_; });
+    }
+    if (!stopped) ecache_->missing_cached(&miss1, &cach1);
+    std::fprintf(stderr, "idle read-ahead: experts not in a slot %.0f MB, in the OS file cache %.0f MB before (scan %.3fs); asked %d experts, %.0f MB (--idle-advise-mb %d)%s",
+                 miss0 / 1048576.0, cach0 / 1048576.0, scan_s, n, (double)done / 1048576.0, opt_.idle_advise_mb, stopped ? ", stopped by a request\n" : "");
+    if (!stopped) std::fprintf(stderr, "; in the OS file cache after %.0f MB\n", cach1 / 1048576.0);
 }
 
 }  // namespace qe

@@ -15,7 +15,7 @@ Phases (--phase all runs 1 to 4; the run script restarts the server and then run
 
 Prints one line per request and writes --json. Exit 1 when a check fails.
 
-  python3 tests/test_openbot.py --url http://127.0.0.1:8095 [--sys-tokens 20000] [--phase all|restart] [--json f]
+  python3 tests/test_openbot.py --url http://127.0.0.1:8095 [--sys-tokens 20000] [--phase all|restart] [--pause S] [--json f]
 """
 import json, random, sys, time, urllib.request
 
@@ -26,6 +26,8 @@ SYS_TOKENS = int(arg("--sys-tokens", "20000"))
 PHASE = arg("--phase", "all")
 BUDGET = int(arg("--think", "256"))
 MAXTOK = int(arg("--max-tokens", "700"))
+# round 55: seconds between requests (a tool runs, a person types); the server may use the gap
+PAUSE = float(arg("--pause", "0"))
 rows, checks, fails = [], [], 0
 
 
@@ -118,6 +120,7 @@ def stream(messages, label, tools=True, think=True, max_tokens=None):
     if think: body["thinking_budget_tokens"] = BUDGET
     else: body["reasoning_effort"] = "none"
     if tools: body["tools"] = TOOLS
+    if PAUSE > 0 and rows: time.sleep(PAUSE)
     req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     t0 = time.time()
     out = {"content": "", "reasoning": "", "calls": {}, "finish": None, "usage": {}, "timings": {}, "ttft": None}
@@ -151,7 +154,10 @@ def stream(messages, label, tools=True, think=True, max_tokens=None):
            "out": u.get("completion_tokens"), "decode_tps": round(tm.get("decode_tps", 0), 1), "finish": out["finish"],
            "calls": [c["function"]["name"] for c in out["calls"].values()],
            "expert_mb": round(tm.get("expert_read_mb", 0)), "expert_wait_s": round(tm.get("expert_wait_s", 0), 2),
-           "kept_reply": int(tm.get("kept_reply_tokens", 0)), "prompt_s": round(tm.get("prefill_s", 0), 2)}
+           "kept_reply": int(tm.get("kept_reply_tokens", 0)), "prompt_s": round(tm.get("prefill_s", 0), 2),
+           # round 55: where the first token's time went (server side)
+           "parts": {k: round(tm.get(k, 0), 3) for k in ("queue_s", "tokenize_s", "prompt_batch_s", "prompt_last_s", "checkpoint_s",
+                                                         "prompt_device_s", "prompt_device_wait_s", "first_token_s", "store_restore_s", "store_save_s")}}
     rows.append(row)
     print("%-14s first token %6.2fs | prompt %6s cached %6s new %5s from %-6s | store read %4d MB %.2fs, wrote %4d MB %.2fs | out %4s %5.1f t/s %s%s | prompt %.2fs, experts %d MB, waited %.2fs, kept reply %d"
           % (label, row["ttft_s"], row["prompt"], row["cached"], row["new"], row["source"], row["store_read_mb"], row["restore_s"],

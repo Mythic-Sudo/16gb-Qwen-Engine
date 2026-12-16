@@ -77,6 +77,7 @@ public:
     uint64_t ev_services = 0;  // event_moe: MoE layers served by the host without a round trip
     double ev_wait_s = 0;      // event_moe: host time spent waiting for the GPU to reach a router
     double io_wait_total() const override { return io_s; }
+    void dev_totals(double* busy, double* wait) const override;
     double io_s = 0;     // host time blocked in the expert cache waiting for expert loads
 
 protected:

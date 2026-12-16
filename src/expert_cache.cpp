@@ -309,6 +309,29 @@ void ExpertCache::promote_warm(int s) {
     q_.insert(q_.begin(), mine.begin(), mine.end());
 }
 
+uint64_t ExpertCache::advise(int layer, int expert) const {
+    uint64_t n = 0;
+    for (const auto& pt : parts_[(size_t)layer][(size_t)expert]) {
+        files_->advise(pt.file_off, pt.bytes);
+        n += pt.bytes;
+    }
+    return n;
+}
+
+void ExpertCache::missing_cached(uint64_t* total, uint64_t* cached) {
+    uint64_t t = 0, c = 0;
+    for (size_t l = 0; l < parts_.size(); ++l)
+        for (size_t e = 0; e < parts_[l].size(); ++e) {
+            if (parts_[l][e].empty() || resident((int)l, (int)e)) continue;
+            for (const auto& pt : parts_[l][e]) {
+                t += pt.bytes;
+                c += files_->cached(pt.file_off, pt.bytes);
+            }
+        }
+    *total = t;
+    *cached = c;
+}
+
 void ExpertCache::warm(int layer, int expert, double w, bool load) {
     std::lock_guard<std::mutex> g(m_);
     const uint64_t k = CachePolicy::key(layer, expert);

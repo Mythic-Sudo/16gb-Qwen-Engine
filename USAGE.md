@@ -88,13 +88,16 @@ reloads the shared part instead of recomputing it. Restored state gives bit-iden
 - `--tail-warm N` (32), `--tail-tokens N` (4096), `--tail-min N` (2048): after a prompt of tail-min or
   more new tokens, rank (0) or also read (N per layer) the experts its last tail-tokens tokens chose
   most (-1 off; round 53: decode after a 60k prompt 23.2 t/s vs 20.6)
+- `--idle-advise-mb N` (0): when a request ends, ask the OS to read up to N MB of the experts recent
+  prompts used most and that are not in a slot into its file cache, until the next request arrives
+  (round 55; no process memory, outputs unchanged)
 - timings also carry `expert_read_mb`, `expert_loads`, `expert_wait_s`, `kept_reply_tokens`
 - responses carry `timings.cache_source` (none, live, memory, disk) and the store's read and write
   times; `usage.prompt_tokens_details.cached_tokens` counts reused tokens
 
 ## Round 54 run
 
-    git pull && ./run_round54.sh /path/to/model-00001-of-00002.gguf
+    git pull && ./run_round55.sh /path/to/model-00001-of-00002.gguf
 
 ## Round 50 run (the final round; holds round 49)
 

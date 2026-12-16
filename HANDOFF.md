@@ -4,7 +4,19 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
-### Round 54 (unmeasured on Metal until its summary)
+### Round 55 (unmeasured on Metal until its summary)
+
+- `--idle-advise-mb N`: between requests, missing experts most used by recent prompts are asked
+  into the OS file cache (no process memory, no slot, outputs unchanged). Off by default.
+- Run `./run_round55.sh`. Make it default (with the best N) only if OpenBot turns and the 16k/60k
+  follow-up turns are faster with 2 s pauses, server peak stays under 10 GB and vm_stat shows no
+  swapping. The "after decode" line says how much of a decode miss already comes from memory.
+- Read the "parse / tok / batch / last / ckpt / dev / devwait / first" parts of each OpenBot row:
+  round 54's 24-token turns took 0.75 to 2.42 s with only 0.1 s of read waits, so the next cut
+  comes from whichever part is large. 6.5 GB cache decode tells whether a smaller slot cache (more
+  OS file cache) is faster.
+
+### Round 54 (measured, see RESULTS iteration 136)
 
 - Going back to an earlier chat keeps its reply tokens (chats sharing a system prompt were taken
   for one); prompt checkpoints outlive reply ones; cache fill after long prompts default.

@@ -187,6 +187,9 @@ library. Python is used for tooling and tests only.
   known token-healing / retokenization mismatch of chat servers; own code.
 - Tagging cached rows with the computation that produced them, so only bit-identical rows are
   reused: a general cache-validity idea; own code.
+- Using idle time between requests to ask the OS to read likely-needed file ranges into its page
+  cache (read-ahead advice, F_RDADVISE / posix_fadvise WILLNEED): general OS practice; own code.
+- Checking which file pages the OS holds with mincore: a standard POSIX call; own code.
 
 ## Assumptions (to be checked against the round 1 dump)
 

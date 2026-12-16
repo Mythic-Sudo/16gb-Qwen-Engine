@@ -240,6 +240,7 @@ static std::string utf8_clean(const std::string& s) {
 }
 
 static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, const HttpRequest& req, HttpWriter& w) {
+    const double t_arrive = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     JValue body;
     std::string err;
     if (!json_parse(req.body, &body, &err) || body.kind != JValue::OBJ) return send_error(w, 400, "invalid JSON: " + err);
@@ -293,6 +294,8 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     if (!render_chat(fmt, *msgs, tools, co, &segs, &err)) return send_error(w, 400, err);
 
     std::lock_guard<std::mutex> lk(gen_mu);  // single user: serialize generations
+    be.idle_end();
+    struct IdleAgain { Backend& b; ~IdleAgain() { b.idle_begin(); } } idle_again{be};  // round 55
     double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     std::vector<int32_t> toks;
     for (auto& sg : segs) {
@@ -358,6 +361,7 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         if (kept_live) departs += " | kept " + std::to_string(kept_live) + " live tokens";
     }
     g_live = toks;
+    const double t_pre = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     if (stream) be.set_abort([&w]() { return w.peer_closed(); });
     else be.set_abort(nullptr);
     PrefillStats ps = be.prefill(toks);
@@ -504,6 +508,10 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     if (ps.disk_read || ps.disk_written)
         std::fprintf(stderr, " | store: read %.0f MB in %.3fs, wrote %d prefix%s %.0f MB in %.3fs", ps.disk_read / 1e6, ps.restore_s, ps.saves,
                      ps.saves == 1 ? "" : "es", ps.disk_written / 1e6, ps.save_s);
+    // round 55: where the first token's time went
+    std::fprintf(stderr, " | ttft parts: parse+wait %.3f, tokens %.3f, prompt %.3f (batch %.3f, last token %.3f, checkpoints %.3f, device busy %.3f, host waited on device %.3f, on reads %.3f, store %.3f), first token %.3f",
+                 t0 - t_arrive, t_pre - t0, ps.seconds, ps.batch_s, ps.last_s, ps.snap_s, ps.dev_busy_s, ps.dev_wait_s, ps.io_wait_s,
+                 ps.restore_s + ps.save_s, t_first > 0 ? t_first - t_pre - ps.seconds : 0.0);
     std::fprintf(stderr, "\n");
     JValue usage = JValue::obj();
     usage.set("prompt_tokens", JValue::num(ps.prompt_tokens));
@@ -529,6 +537,14 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     timings.set("expert_loads", JValue::num((double)ps.expert_loads));
     timings.set("expert_wait_s", JValue::num(ps.io_wait_s));
     timings.set("kept_reply_tokens", JValue::num((double)kept_live));
+    timings.set("queue_s", JValue::num(t0 - t_arrive));
+    timings.set("tokenize_s", JValue::num(t_pre - t0));
+    timings.set("prompt_batch_s", JValue::num(ps.batch_s));
+    timings.set("prompt_last_s", JValue::num(ps.last_s));
+    timings.set("checkpoint_s", JValue::num(ps.snap_s));
+    timings.set("prompt_device_s", JValue::num(ps.dev_busy_s));
+    timings.set("prompt_device_wait_s", JValue::num(ps.dev_wait_s));
+    timings.set("first_token_s", JValue::num(t_first > 0 ? t_first - t_pre - ps.seconds : 0.0));
     timings.set("decode_tps", JValue::num(decode_s > 0 && n_gen > 1 ? (n_gen - 1) / decode_s : 0.0));
     if (stream) {
         JValue c = base_chunk();
@@ -584,6 +600,7 @@ int main(int argc, char** argv) {
 #else
     bool gpu = false;
 #endif
+    bool shim = false;
     copt.expert_cache_gb = -1;  // automatic size from --mem-budget-gb
     {   // round 52: prompt prefixes saved on the SSD (system prompt and tools, chats left for a side request)
         const char* home = std::getenv("HOME");
@@ -620,6 +637,7 @@ int main(int argc, char** argv) {
         else if (a == "--cache-classes") copt.cache_classes = std::atoi(next().c_str());
         else if (a == "--prefetch-queue") copt.prefetch_queue = std::atoi(next().c_str());
         else if (a == "--gpu") gpu = true;
+        else if (a == "--gpu-shim") gpu = shim = true;  // tests: build/qe-server-shim
         else if (a == "--cpu") gpu = false;
         else if (a == "--attn-chunk") gopt.attn_chunk = std::atoi(next().c_str());
         else if (a == "--gemv-sg") gopt.gemv_sg = std::atoi(next().c_str());
@@ -665,6 +683,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-prefill-demote") copt.prefill_demote = false;
         else if (a == "--tail-warm") copt.tail_warm = std::atoi(next().c_str());
         else if (a == "--tail-min") copt.tail_min = std::atoi(next().c_str());
+        else if (a == "--idle-advise-mb") copt.idle_advise_mb = std::atoi(next().c_str());
         else if (a == "--tail-tokens") copt.tail_tokens = std::atoi(next().c_str());
         else if (a == "--tensor-gemm2") gopt.tensor_gemm2 = std::atoi(next().c_str());
         else if (a == "--eg-parallel") gopt.eg_parallel = std::atoi(next().c_str());
@@ -681,7 +700,7 @@ int main(int argc, char** argv) {
         else if (a == "--abort-every") copt.abort_every = std::atoi(next().c_str());
         else if (a == "--log-requests") cfg.log_dir = next();
         else if (a == "--qos") thread_qos_level() = std::atoi(next().c_str());
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 1] [--prefill-guess 1|0] [--no-keep-reply-tokens] [--reply-checkpoints 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR]\n", a.c_str()); return 1; }
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--prefill-ahead 1] [--prefill-guess 1|0] [--no-keep-reply-tokens] [--reply-checkpoints 3] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--idle-advise-mb 0] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--prefix-dir D] [--prefix-gb 4] [--prefix-gap 8192] [--prefix-min 1024] [--no-prefix-store] [--abort-every 8192] [--log-requests DIR]\n", a.c_str()); return 1; }
     }
     apply_thread_qos();
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
@@ -692,7 +711,7 @@ int main(int argc, char** argv) {
     } else {
         std::string err;
         if (gpu) {
-            dev.reset(make_metal_device(&err));
+            dev.reset(shim ? make_shim_device() : make_metal_device(&err));
             if (!dev) { std::fprintf(stderr, "[qe-server] no Metal device: %s\n", err.c_str()); return 1; }
             dev->commit_every = commit_every;
             dev->concurrent = concurrent;

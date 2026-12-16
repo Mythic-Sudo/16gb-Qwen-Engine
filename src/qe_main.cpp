@@ -20,6 +20,8 @@
 #include <random>
 #include <set>
 #include <vector>
+#include <chrono>
+#include <thread>
 
 using namespace qe;
 
@@ -42,9 +44,9 @@ static void usage() {
         "  ppl <model.gguf> [-p text | --file f | --ids ..] [-n 128] [--prefix P] [--top-out f] [run flags]   teacher-forced perplexity\n"
         "  mtp-test <model.gguf> [-p text | --file f] [-n 96] [--variant name] [run flags]   MTP draft agreement per variant\n"
         "  run <model.gguf> [-p text | --ids 1,2,3 | --ids-file f] [-n 32] [--threads N] [--f32-kv] [--map file]\n"
-        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 4] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--prompt-stream 0|1] [--json out.json] [--trace routing.txt]\n"
+        "      [--allow-unmapped] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--no-prefetch] [--prefetch-k 4] [--prefetch-queue 2] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--no-prefill-demote] [--tail-warm 32|0|-1] [--tail-tokens 4096] [--tail-min 2048] [--idle-advise-mb 0] [--prompt-stream 0|1] [--json out.json] [--trace routing.txt]\n"
         "      [--logits out.f32] [--ids2 '1,2;3,4']   (follow-up prompts in the same process: prefix reuse)\n"
-        "      [--follow-new N[,M..]]   (agent turns: prompt + reply + N new tokens each, prints time to first token)\n"
+        "      [--follow-new N[,M..]] [--follow-pause S]  (agent turns: prompt + reply + N new tokens each, prints time to first token)\n"
         "      [--gpu | --gpu-shim] [--attn-chunk 64] [--gemv-sg 4] [--no-fast-iq4xs] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--release-ws] [--prefetch2 N] [--prefetch-p 0.05] [--cache-classes 3|1] [--force-file ids.txt] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--concurrent] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--profile-kernels] [--profile-prefill] [--spec 0] [--spec-keep 1|0]   (device forward pass)\n"
         "      [--live FILE] [--live-title T]   (append each generated token's text to FILE as it is made)\n"
         "      [--fake-past N]   (device only: start at depth N with random KV, to time decode at long context)\n"
@@ -495,6 +497,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
     o.prefill_demote = !has_flag(argc, argv, "--no-prefill-demote");
     o.tail_warm = std::atoi(arg_after(argc, argv, "--tail-warm", "32").c_str());
     o.tail_min = std::atoi(arg_after(argc, argv, "--tail-min", "2048").c_str());
+    o.idle_advise_mb = std::atoi(arg_after(argc, argv, "--idle-advise-mb", "0").c_str());
     o.tail_tokens = std::atoi(arg_after(argc, argv, "--tail-tokens", "4096").c_str());
     o.prompt_stream = std::atoi(arg_after(argc, argv, "--prompt-stream", "1").c_str());
     o.n_ctx = std::atoi(arg_after(argc, argv, "--ctx", "65536").c_str());
@@ -829,6 +832,12 @@ static int cmd_run(int argc, char** argv) {
                      (unsigned long long)vm_pre.swapouts, (unsigned long long)vm_pre.compressions, (unsigned long long)vm_pre.decompressions,
                      (unsigned long long)vm_pre.pageouts, (unsigned long long)vm_dec.swapouts, (unsigned long long)vm_dec.compressions,
                      (unsigned long long)vm_dec.decompressions, (unsigned long long)vm_dec.pageouts);
+        {   // round 55: would a slot miss now come from memory (the OS file cache) or from the SSD?
+            uint64_t miss = 0, cached = 0;
+            M.file_cache_report(&miss, &cached);
+            if (miss) std::fprintf(stderr, "after decode: experts not in a slot %.0f MB, of which the OS file cache holds %.0f MB (%.0f%%)\n",
+                                   miss / 1048576.0, cached / 1048576.0, 100.0 * cached / miss);
+        }
         if (prof_k && !D->kernel_s.empty()) {
             std::vector<std::pair<double, std::string>> ks;
             double tot = 0;
@@ -877,6 +886,7 @@ static int cmd_run(int argc, char** argv) {
     if (fake == 0) {
         std::vector<int32_t> fp = ids, last_out = out;
         size_t src = 0;
+        const double fpause = std::atof(arg_after(argc, argv, "--follow-pause", "0").c_str());
         for (int nn : parse_ids(arg_after(argc, argv, "--follow-new", ""))) {
             if (nn <= 0) continue;
             std::vector<int32_t> o2;
@@ -885,6 +895,12 @@ static int cmd_run(int argc, char** argv) {
             if ((int)fp.size() + n > o.n_ctx) { std::fprintf(stderr, "follow-up turn: %zu tokens would pass the context, stopped\n", fp.size()); break; }
             PrefillStats ps2;
             double a = 0, b = 0;
+            // round 55: --follow-pause S: the gap before the turn (a tool runs); the engine may use it
+            if (fpause > 0) {
+                M.idle_begin();
+                std::this_thread::sleep_for(std::chrono::milliseconds((int)(fpause * 1000)));
+                M.idle_end();
+            }
             const double io0 = G ? G->io_s : 0.0;
             generate(fp, o2, ps2, a, b);
             const double f_io = G ? G->io_s - io0 : 0.0;  // waiting on expert reads, prompt and decode

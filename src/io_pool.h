@@ -24,6 +24,11 @@ struct FileSet {
     void close();
     bool pread(void* dst, uint64_t n, uint64_t off) const;  // may span shards
     void drop_cache(uint64_t off, uint64_t n) const;
+    // round 55: ask the OS to start reading [off, off+n) into its file cache (no wait, no process memory)
+    void advise(uint64_t off, uint64_t n) const;
+    // round 55: bytes of [off, off+n) in the OS file cache now (mincore on a read-only map; touches nothing)
+    uint64_t cached(uint64_t off, uint64_t n) const;
+    std::vector<void*> maps;  // whole-shard read-only maps for cached() (nullptr: not mapped)
     ~FileSet() { close(); }
 };
 
@@ -54,5 +59,6 @@ private:
 bool pread_full(int fd, void* dst, uint64_t n, uint64_t off);
 int open_for_streaming(const std::string& path, bool nocache);
 void drop_file_cache(int fd, uint64_t off, uint64_t n);  // Linux fadvise; no-op on macOS
+void advise_file_read(int fd, uint64_t off, uint64_t n);  // F_RDADVISE on macOS, WILLNEED on Linux
 
 }  // namespace qe

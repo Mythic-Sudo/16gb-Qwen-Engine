@@ -30,6 +30,9 @@ struct PrefillStats {
     // round 53: expert reads during this prompt (loads started, bytes, host time blocked waiting)
     uint64_t expert_loads = 0, expert_bytes = 0;
     double io_wait_s = 0;
+    // round 55: where a prompt's time goes (seconds): device busy, host blocked on the device, restoring
+    // and taking in-memory checkpoints, the batched part and the last token
+    double dev_busy_s = 0, dev_wait_s = 0, snap_s = 0, batch_s = 0, last_s = 0;
 };
 
 class Backend {
@@ -58,6 +61,10 @@ public:
     // round 53: keep the state at the current end as a reuse point (a recurrent model cannot step
     // back, so the next prompt that departs from this reply inside it resumes from the last such point)
     virtual void checkpoint() {}
+    // round 55: the server is idle between requests (idle_begin) / a request starts (idle_end).
+    // An engine may use the gap for work that costs the next request nothing
+    virtual void idle_begin() {}
+    virtual void idle_end() {}
 };
 
 }  // namespace qe

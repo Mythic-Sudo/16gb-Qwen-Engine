@@ -38,7 +38,13 @@ static_assert(sizeof(DnArgsH) == 40, "DnArgs layout");
 
 
 GpuModel::~GpuModel() {
+    idle_end();
     if (arena_host_) munmap(arena_host_, arena_bytes_);
+}
+
+void GpuModel::dev_totals(double* busy, double* wait) const {
+    *busy = dev_ ? dev_->gpu_s : 0;
+    *wait = dev_ ? dev_->wait_s : 0;
 }
 
 // the register-resident attention kernel holds up to 8 heads x 256 dims per lane set

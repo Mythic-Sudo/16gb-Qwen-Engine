@@ -637,6 +637,33 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 136 (round 55, unmeasured on Metal): idle read-ahead between requests
+
+- Round 54 measured: going back to chat A 3.06 s (5.05 before; check passes, its reply tokens kept);
+  OpenBot turns of 22 to 97 new tokens 0.75 to 2.42 s; side request 1.28 s; restart 3.46 s; repeat
+  0.07 s; 64k decode 22.9 t/s (43.7 ms: device 33.0, reads 9.0); a 7.5 GB expert cache was slower,
+  20.7 t/s (reads 12.5 ms), same ids: less room for the OS file cache, which serves part of the slot
+  misses; after a 60k prompt 20.7; guessed reads on/off equal (1.09/2.57 vs 1.14/2.56 s, same ids,
+  kept on); ppl 2.74; restores bitwise; agent 13/13; server peak 9.59 GB.
+- Expert waits are small in short turns (0.10 to 0.31 s of 0.75 to 2.42 s), so the rest of the first
+  token's time is not read waits. The server now logs and returns where it goes: parse and lock wait,
+  tokenizing, the prompt's batched part, its last token, checkpoints, device busy, host waits on the
+  device, store, first token (timings `queue_s`, `tokenize_s`, `prompt_batch_s`, `prompt_last_s`,
+  `checkpoint_s`, `prompt_device_s`, `prompt_device_wait_s`, `first_token_s`).
+- Short agent turns wait on expert reads: a 24-token turn read hundreds of MB of experts that were
+  not in a slot. New `--idle-advise-mb N` (off by default until measured): when a request ends, a
+  background thread ranks the (layer, expert) pairs by a decayed count of prompt routing choices
+  and asks the OS to read the missing ones into its file cache (F_RDADVISE on macOS, WILLNEED on
+  Linux), about 96 MB per step with 35 ms pauses, up to N MB, and stops the moment a request
+  arrives. No slot is taken, no process memory is used and the model state is not touched, so
+  outputs cannot change (shim: same ids with it on and off). Each gap prints how much of the
+  experts not in a slot the OS file cache held before and after (mincore on a read-only map).
+- `qe run --follow-pause S` puts that gap before each `--follow-new` turn; `test_openbot.py --pause S`
+  waits S seconds before each request. qe run also prints, after decode, how much of the experts
+  not in a slot the file cache holds, so the decode miss cost can be split into memory and SSD.
+- `build/qe-server-shim` (server on the CPU-thread shim, `--gpu-shim`) tests the device path behind
+  the server on Linux.
+
 ## Iteration 135 (round 54, unmeasured on Metal)
 
 - Round 53 measured: store restores bit-identical on the real model (prefix-test ok); decode at 64k
