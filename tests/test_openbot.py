@@ -158,7 +158,8 @@ def stream(messages, label, tools=True, think=True, max_tokens=None):
            "kept_reply": int(tm.get("kept_reply_tokens", 0)), "prompt_s": round(tm.get("prefill_s", 0), 2),
            # round 55: where the first token's time went (server side)
            "parts": {k: round(tm.get(k, 0), 3) for k in ("queue_s", "tokenize_s", "prompt_batch_s", "prompt_last_s", "checkpoint_s",
-                                                         "prompt_device_s", "prompt_device_wait_s", "first_token_s", "store_restore_s", "store_save_s")}}
+                                                         "prompt_device_s", "prompt_device_wait_s", "first_token_s", "store_restore_s", "store_save_s",
+                                                         "prompt_device_gap_s", "prompt_device_buffers", "prompt_syncs")}}
     rows.append(row)
     print("%-14s first token %6.2fs | prompt %6s cached %6s new %5s from %-6s | store read %4d MB %.2fs, wrote %4d MB %.2fs | out %4s %5.1f t/s %s%s | prompt %.2fs, experts %d MB, waited %.2fs, kept reply %d"
           % (label, row["ttft_s"], row["prompt"], row["cached"], row["new"], row["source"], row["store_read_mb"], row["restore_s"],

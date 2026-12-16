@@ -82,6 +82,7 @@ public:
     double ev_wait_s = 0;      // event_moe: host time spent waiting for the GPU to reach a router
     double io_wait_total() const override { return io_s; }
     void dev_totals(double* busy, double* wait) const override;
+    void dev_more(double* gap, uint64_t* bufs, uint64_t* syncs) const override;
     double io_s = 0;     // host time blocked in the expert cache waiting for expert loads
 
 protected:

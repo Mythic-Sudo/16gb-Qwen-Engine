@@ -637,6 +637,26 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 142 (round 56 measured; round 57 is a measuring round)
+
+- Round 56 on the Mac, no failed steps. 64k decode 21.6 t/s (46.3 ms: device busy 35.6, reads 8.8),
+  against 23.1 in round 55 (busy 32.0). Agent turns after a real 16k prompt: +30 new 1.24 s with
+  prefill spin against 1.27 s without; +300 new 2.72 s against 3.69 s (same ids). OpenBot turns of
+  17 to 37 new tokens 0.89 to 1.37 s, 92 new 1.7 to 1.9 s, 640 new 3.1 to 4.1 s; new chat from the
+  SSD store 1.66 to 1.77 s; side request 1.4 to 1.6 s; repeat 0.21 to 0.30 s. Reasoning restored 9
+  times when not sent back, with the same turn times. With the next turn's opening tokens fed while
+  idle, turns had 5 fewer new tokens (19 against 24), with no clear time change. ppl 2.74, agent
+  13/13, protocol 43/43, peak 9.61 GB.
+- The 64k drop is all device time, and the decode code did not change in round 56 (prefill spin
+  only touches prompt chunks). The Mac had just been used for a game. Round 57 runs 64k decode first
+  and last, and with spin off, to tell the machine from the code.
+- A short turn's second is still unexplained: in round 55 the host waited on the device 0.66 s while
+  the device was busy 0.34 s. Round 57 adds device start-up gaps: for each command buffer, the time
+  from its hand-over (or the previous buffer's end) to the GPU starting it. It also adds buffer and
+  sync counts per prompt (server log, timings) and per decode token (`qe run`).
+- The user's request log was full of the stub test's requests (round 56 summary: 25 lines at one
+  second, ttft 0). The test servers now run with `--no-request-log`.
+
 ## Iteration 141 (round 56, code only): the next turn's opening tokens run while the agent works
 
 - A reply that ends at the model's end token is always followed by the same template text: the end

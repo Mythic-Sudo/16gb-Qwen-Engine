@@ -4,6 +4,12 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
+### Round 57 (measuring)
+
+- Round 56 measured: +300-token turns 2.72 s (was 3.69), short turns about 1 s, 64k decode 21.6.
+- Round 57 reports device start-up gaps, buffers and syncs per prompt and per decode token, runs 64k
+  decode first, last and with spin off, and splits a 16k turn's prompt time.
+
 ### Round 56 (run_round56.sh, pushed 2026-12-16 when the Mac was free)
 
 - Turns that come back without their reasoning (Pi without the Qwen format) get it restored, so the

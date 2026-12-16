@@ -715,6 +715,8 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     appendf(&L, " | ttft parts: parse+wait %.3f, tokens %.3f, prompt %.3f (batch %.3f, last token %.3f, checkpoints %.3f, device busy %.3f, host waited on device %.3f, on reads %.3f, store %.3f), first token %.3f",
                  t0 - t_arrive, t_pre - t0, ps.seconds, ps.batch_s, ps.last_s, ps.snap_s, ps.dev_busy_s, ps.dev_wait_s, ps.io_wait_s,
                  ps.restore_s + ps.save_s, t_first > 0 ? t_first - t_pre - ps.seconds : 0.0);
+    appendf(&L, " | device start-up gaps %.3f over %llu buffers, %llu syncs", ps.dev_gap_s, (unsigned long long)ps.dev_bufs,
+            (unsigned long long)ps.dev_syncs);
     remember_reply(all_reasoning, all_content, all_calls);
     if (t_answer == 0) t_answer = t_end;
     appendf(&L, " | answer after %.3fs (%d reasoning tokens), total %.2fs%s", t_answer - t_arrive, n_think, t_end - t_arrive,
@@ -763,6 +765,9 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     timings.set("checkpoint_s", JValue::num(ps.snap_s));
     timings.set("prompt_device_s", JValue::num(ps.dev_busy_s));
     timings.set("prompt_device_wait_s", JValue::num(ps.dev_wait_s));
+    timings.set("prompt_device_gap_s", JValue::num(ps.dev_gap_s));
+    timings.set("prompt_device_buffers", JValue::num((double)ps.dev_bufs));
+    timings.set("prompt_syncs", JValue::num((double)ps.dev_syncs));
     timings.set("first_token_s", JValue::num(t_first > 0 ? t_first - t_pre - ps.seconds : 0.0));
     timings.set("decode_tps", JValue::num(decode_s > 0 && n_gen > 1 ? (n_gen - 1) / decode_s : 0.0));
     if (stream) {

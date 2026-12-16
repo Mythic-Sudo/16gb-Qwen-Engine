@@ -42,6 +42,12 @@ GpuModel::~GpuModel() {
     if (arena_host_) munmap(arena_host_, arena_bytes_);
 }
 
+void GpuModel::dev_more(double* gap, uint64_t* bufs, uint64_t* syncs_out) const {
+    *gap = dev_ ? dev_->gap_s : 0;
+    *bufs = dev_ ? dev_->bufs_done : 0;
+    *syncs_out = syncs;
+}
+
 void GpuModel::dev_totals(double* busy, double* wait) const {
     *busy = dev_ ? dev_->gpu_s : 0;
     *wait = dev_ ? dev_->wait_s : 0;

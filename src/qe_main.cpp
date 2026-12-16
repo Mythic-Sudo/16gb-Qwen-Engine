@@ -680,11 +680,11 @@ static int cmd_run(int argc, char** argv) {
     GpuModel* G = (use_gpu || use_shim) ? (GpuModel*)&M : nullptr;
     const bool prof_k = has_flag(argc, argv, "--profile-kernels");
     const bool prof_p = has_flag(argc, argv, "--profile-prefill");
-    struct Tm { double gpu = 0, wait = 0, io = 0; uint64_t syncs = 0, launches = 0; } tm_dec, tm_pre;
+    struct Tm { double gpu = 0, wait = 0, io = 0, gap = 0; uint64_t syncs = 0, launches = 0, bufs = 0; } tm_dec, tm_pre;
     std::map<std::string, std::pair<double, uint64_t>> prefill_kernels;
     auto tm_now = [&]() {
         Tm t;
-        if (D) { t.gpu = D->gpu_s; t.wait = D->wait_s; t.launches = D->launches_total; }
+        if (D) { t.gpu = D->gpu_s; t.wait = D->wait_s; t.launches = D->launches_total; t.gap = D->gap_s; t.bufs = D->bufs_done; }
         if (G) { t.io = G->io_s; t.syncs = G->syncs; }
         return t;
     };
@@ -719,7 +719,7 @@ static int cmd_run(int argc, char** argv) {
         ngram_pre = M.ngram_s() - eg0;
         const Tm p1 = tm_now();
         tm_pre.gpu = p1.gpu - p0.gpu; tm_pre.wait = p1.wait - p0.wait; tm_pre.io = p1.io - p0.io;
-        tm_pre.syncs = p1.syncs - p0.syncs; tm_pre.launches = p1.launches - p0.launches;
+        tm_pre.syncs = p1.syncs - p0.syncs; tm_pre.launches = p1.launches - p0.launches; tm_pre.gap = p1.gap - p0.gap; tm_pre.bufs = p1.bufs - p0.bufs;
         if (D && prof_p) { prefill_kernels = D->kernel_s; D->per_kernel = false; }
         if (D && prof_k) { D->per_kernel = true; D->kernel_s.clear(); }
         const Tm a = tm_now();
@@ -771,7 +771,7 @@ static int cmd_run(int argc, char** argv) {
         if (D) D->per_kernel = false;
         const Tm b = tm_now();
         tm_dec.gpu = b.gpu - a.gpu; tm_dec.wait = b.wait - a.wait; tm_dec.io = b.io - a.io;
-        tm_dec.syncs = b.syncs - a.syncs; tm_dec.launches = b.launches - a.launches;
+        tm_dec.syncs = b.syncs - a.syncs; tm_dec.launches = b.launches - a.launches; tm_dec.gap = b.gap - a.gap; tm_dec.bufs = b.bufs - a.bufs;
     };
     std::vector<int32_t> out;
     PrefillStats ps;
@@ -798,6 +798,8 @@ static int cmd_run(int argc, char** argv) {
                      "%.1f launches and %.2f syncs per prompt token; n-gram rows %.2f s of the host work%s\n",
                      tpf, tm_pre.wait, tm_pre.gpu, tm_pre.io, tpf - tm_pre.wait - tm_pre.io, tm_pre.launches / np, tm_pre.syncs / np, ngram_pre,
                      prof_p ? " (profile mode: one command buffer per kernel)" : "");
+        std::fprintf(stderr, "prefill device start-up gaps: %.3f s over %llu command buffers (%.3f ms each)\n", tm_pre.gap,
+                     (unsigned long long)tm_pre.bufs, tm_pre.bufs ? tm_pre.gap * 1e3 / (double)tm_pre.bufs : 0.0);
         if (prof_p && !prefill_kernels.empty()) {
             std::vector<std::pair<double, std::string>> ks;
             double tot = 0;
@@ -827,6 +829,8 @@ static int cmd_run(int argc, char** argv) {
                      "blocked on expert reads %.2f + other host work %.2f; %.1f kernel launches, %.1f syncs per token%s\n",
                      dms_tok, wms_tok, gms_tok, wms_tok - gms_tok, ioms_tok, hms_tok, launch_tok, sync_tok,
                      prof_k ? " (profile mode: one command buffer per kernel, so the totals are slower than normal)" : "");
+        std::fprintf(stderr, "decode device start-up gaps: %.2f ms per token over %.1f command buffers per token\n", tm_dec.gap * 1e3 / ntok,
+                     (double)tm_dec.bufs / ntok);
         std::fprintf(stderr, "decode windows of 32 tokens [ms, device busy ms, expert read ms, misses per token, guessed reads used per token]: [%s]\n", win_json.c_str());
         std::fprintf(stderr, "machine paging: prompt swapouts %llu, compressions %llu, decompressions %llu, pageouts %llu; "
                      "decode swapouts %llu, compressions %llu, decompressions %llu, pageouts %llu\n",

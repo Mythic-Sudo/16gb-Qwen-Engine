@@ -74,6 +74,11 @@ public:
     // timing, filled by flush(): GPU execution time of the command buffers and host time spent
     // blocked waiting for them (Metal; the shim leaves both at 0)
     double gpu_s = 0, wait_s = 0;
+    // round 57: device idle time the host did not cause: for each command buffer, the time from when
+    // it was handed over (or the previous one ended, if later) to when the GPU started it; and the
+    // number of buffers. A large gap_s per buffer means start-up latency, not work, holds the GPU.
+    double gap_s = 0;
+    uint64_t bufs_done = 0;
     uint64_t launches_total = 0;
     // profile mode: every launch runs in its own command buffer and its GPU time is added to
     // kernel_s[fn] = {seconds, count}. Slows the run down; only for finding the expensive kernels.

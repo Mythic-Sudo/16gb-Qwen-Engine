@@ -96,6 +96,7 @@ public:
     void checkpoint() override { take_snapshot(); }
     virtual double io_wait_total() const { return 0; }
     virtual void dev_totals(double* busy, double* wait) const { *busy = *wait = 0; }  // round 55
+    virtual void dev_more(double* gap, uint64_t* bufs, uint64_t* syncs) const { *gap = 0; *bufs = *syncs = 0; }  // round 57
     PrefillStats prefill(const std::vector<int32_t>& tokens) override;
     int32_t sample(const SampleParams& p) override;
     void feed(int32_t tok) override;

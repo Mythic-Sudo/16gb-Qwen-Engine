@@ -33,6 +33,9 @@ struct PrefillStats {
     // round 55: where a prompt's time goes (seconds): device busy, host blocked on the device, restoring
     // and taking in-memory checkpoints, the batched part and the last token
     double dev_busy_s = 0, dev_wait_s = 0, snap_s = 0, batch_s = 0, last_s = 0;
+    // round 57: device start-up gaps (see Device::gap_s), command buffers and host syncs in this prompt
+    double dev_gap_s = 0;
+    uint64_t dev_bufs = 0, dev_syncs = 0;
 };
 
 class Backend {

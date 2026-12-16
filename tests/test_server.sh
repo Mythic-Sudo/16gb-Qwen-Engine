@@ -4,7 +4,7 @@
 set -u
 cd "$(dirname "$0")/.."
 PORT=${PORT:-18095}
-./build/qe-server --stub --port $PORT 2>/tmp/qe_server_test.log &
+./build/qe-server --stub --port $PORT --no-request-log 2>/tmp/qe_server_test.log &
 PID=$!
 trap 'kill $PID 2>/dev/null' EXIT
 for i in $(seq 50); do curl -s localhost:$PORT/health >/dev/null && break; sleep 0.1; done
@@ -118,7 +118,7 @@ R=$?
 # round 53: a reply written in other tokens than the template's text gives comes back reused (stub
 # that generates 4-byte pieces)
 kill $PID 2>/dev/null; wait $PID 2>/dev/null
-QE_STUB_WORDS=1 ./build/qe-server --stub --port $PORT 2>/tmp/qe_server_test2.log &
+QE_STUB_WORDS=1 ./build/qe-server --stub --port $PORT --no-request-log 2>/tmp/qe_server_test2.log &
 PID=$!
 for i in $(seq 50); do curl -s localhost:$PORT/health >/dev/null && break; sleep 0.1; done
 python3 - "$PORT" <<'PY2' || R=1

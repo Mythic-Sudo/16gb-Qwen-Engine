@@ -6,8 +6,17 @@
 #include "metal_ctx.h"
 #include "common.h"
 #include <sys/mman.h>
+#include <mach/mach_time.h>
+#include <algorithm>
 #include <unistd.h>
 #include <vector>
+
+// round 57: host time in seconds on the clock of MTLCommandBuffer.GPUStartTime (mach absolute time,
+// as CACurrentMediaTime uses)
+static double host_media_time() {
+    static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom * 1e-9;
+}
 
 namespace qe {
 namespace {
@@ -99,7 +108,7 @@ public:
             @autoreleasepool {
                 [enc_ endEncoding];
                 [cb_ commit];
-                sent_.push_back(cb_);
+                sent_.push_back(cb_); sent_t_.push_back(host_media_time());
             }
             cb_ = nil;
             enc_ = nil;
@@ -151,7 +160,7 @@ public:
             sent_v_ = sv_;
             marked_ = false;
             [cb_ commit];
-            sent_.push_back(cb_);
+            sent_.push_back(cb_); sent_t_.push_back(host_media_time());
         }
         cb_ = nil;
         enc_ = nil;
@@ -194,16 +203,18 @@ public:
     void harvest() {
         @autoreleasepool {
             std::vector<id<MTLCommandBuffer>> keep;
-            for (id<MTLCommandBuffer> b : sent_) {
+            std::vector<double> keep_t;
+            for (size_t i = 0; i < sent_.size(); ++i) {
+                id<MTLCommandBuffer> b = sent_[i];
+                const double tc = i < sent_t_.size() ? sent_t_[i] : 0;
                 const MTLCommandBufferStatus st = b.status;
                 if (st == MTLCommandBufferStatusError)
                     QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
-                if (st == MTLCommandBufferStatusCompleted) {
-                    const double g = b.GPUEndTime - b.GPUStartTime;
-                    if (g > 0) gpu_s += g;
-                } else keep.push_back(b);
+                if (st == MTLCommandBufferStatusCompleted) account(b, tc);
+                else { keep.push_back(b); keep_t.push_back(tc); }
             }
             sent_.swap(keep);
+            sent_t_.swap(keep_t);
         }
     }
 
@@ -228,13 +239,14 @@ public:
         @autoreleasepool {
             for (id<MTLCommandBuffer> b : sent_) [b waitUntilCompleted];
             wait_s += now_sec() - t0;
-            for (id<MTLCommandBuffer> b : sent_) {
+            for (size_t i = 0; i < sent_.size(); ++i) {
+                id<MTLCommandBuffer> b = sent_[i];
                 if (b.status == MTLCommandBufferStatusError)
                     QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
-                const double g = b.GPUEndTime - b.GPUStartTime;
-                if (g > 0) gpu_s += g;
+                account(b, i < sent_t_.size() ? sent_t_[i] : 0);
             }
             sent_.clear();
+            sent_t_.clear();
         }
     }
 
@@ -255,17 +267,18 @@ public:
                 end_encoder();
                 marked_ = false;
                 [cb_ commit];
-                sent_.push_back(cb_);
+                sent_.push_back(cb_); sent_t_.push_back(host_media_time());
             }
             for (id<MTLCommandBuffer> b : sent_) [b waitUntilCompleted];
             wait_s += now_sec() - t0;
-            for (id<MTLCommandBuffer> b : sent_) {
+            for (size_t i = 0; i < sent_.size(); ++i) {
+                id<MTLCommandBuffer> b = sent_[i];
                 if (b.status == MTLCommandBufferStatusError)
                     QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
-                const double g = b.GPUEndTime - b.GPUStartTime;
-                if (g > 0) gpu_s += g;
+                account(b, i < sent_t_.size() ? sent_t_[i] : 0);
             }
             sent_.clear();
+            sent_t_.clear();
         }
         cb_ = nil;
         enc_ = nil;
@@ -301,6 +314,19 @@ private:
     bool enc_conc_ = false;  // enc_ is a concurrent encoder
     int enc_n_ = 0;          // launches in enc_
     std::vector<id<MTLCommandBuffer>> sent_;  // committed early, not yet waited for
+    std::vector<double> sent_t_;              // round 57: host time each was handed over (CACurrentMediaTime)
+    double last_end_ = 0;                     // GPU end time of the last buffer accounted
+    // round 57: GPU time, and the idle time before the GPU started the buffer (see Device::gap_s)
+    void account(id<MTLCommandBuffer> b, double t_commit) {
+        const double g = b.GPUEndTime - b.GPUStartTime;
+        if (g > 0) gpu_s += g;
+        if (t_commit > 0 && b.GPUStartTime > 0) {
+            const double ready = std::max(t_commit, last_end_);
+            if (b.GPUStartTime > ready) gap_s += b.GPUStartTime - ready;
+        }
+        if (b.GPUEndTime > last_end_) last_end_ = b.GPUEndTime;
+        ++bufs_done;
+    }
     int queued_ = 0;
 };
 

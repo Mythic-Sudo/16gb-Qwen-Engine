@@ -1578,8 +1578,10 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
     store_init();
     const uint64_t loads0 = ecache_ ? ecache_->loads : 0, bytes0 = ecache_ ? ecache_->bytes_read : 0;
     const double io0 = io_wait_total();
-    double db0 = 0, dw0 = 0;
+    double db0 = 0, dw0 = 0, dg0 = 0;
+    uint64_t dbf0 = 0, dsy0 = 0;
     dev_totals(&db0, &dw0);
+    dev_more(&dg0, &dbf0, &dsy0);
     auto io_stats = [&]() {
         if (ecache_) { ps.expert_loads = ecache_->loads - loads0; ps.expert_bytes = ecache_->bytes_read - bytes0; }
         ps.io_wait_s = io_wait_total() - io0;
@@ -1587,6 +1589,12 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
         dev_totals(&db, &dw);
         ps.dev_busy_s = db - db0;
         ps.dev_wait_s = dw - dw0;
+        double dg = 0;
+        uint64_t dbf = 0, dsy = 0;
+        dev_more(&dg, &dbf, &dsy);
+        ps.dev_gap_s = dg - dg0;
+        ps.dev_bufs = dbf - dbf0;
+        ps.dev_syncs = dsy - dsy0;
     };
     size_t lcp = 0;
     while (lcp < cur_.size() && lcp < tokens.size() && cur_[lcp] == tokens[lcp]) ++lcp;
