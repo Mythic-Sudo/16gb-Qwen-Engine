@@ -1925,7 +1925,7 @@ bool GpuModel::chunk_ok() const {
 
 void GpuModel::forward_batch(const int32_t* toks, int n, int pos0) {
     // token by token where the glue runs on the host per token, or for routing traces (per-token order)
-    if (pchunk_ < 2 || n < 2 || !chunk_ok() || trace_routing) {
+    if (pchunk_ < 2 || n < 2 || !chunk_ok() || (trace_routing && trace_prompt)) {
         CpuModel::forward_batch(toks, n, pos0);
         return;
     }

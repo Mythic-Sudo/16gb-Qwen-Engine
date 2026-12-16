@@ -637,6 +637,16 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 126 (round 46, unmeasured on Metal)
+
+- 126: kept-state verify (`--spec-keep 1`, default). Kernel tests: the state kept after token t
+  matches a t+1-token scan (dn_scan_reg exact, dn_scan 1e-7, dn_conv_seq exact). Shim: oracle drafts
+  at 100% and 50% right, one and three drafts, with and without a 200-token fake past: same ids as
+  no drafts; rejected drafts take kept state (8 of 15 passes at k=1) instead of re-runs. ppl 5.95202.
+- `--trace` records decode tokens only. Round 45's traced run took its 16k prompt token by token.
+- Round 46 script: 16k real prompt with the OS file cache on (two cache sizes, each twice), kept vs
+  re-run verify at 64k, real 60k prompt with the file cache on.
+
 ## Iteration 125 (round 45, unmeasured on Metal)
 
 - Round 44 measured (64k depth, 512 forced real-text tokens): 6.5 GB 1 class 23.8 t/s (4800 slots),

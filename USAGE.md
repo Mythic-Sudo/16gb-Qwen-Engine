@@ -39,6 +39,15 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 46 run (round 45 runs on its own)
+
+    git pull && ./run_round46.sh /path/to/model-00001-of-00002.gguf
+
+Decode after a real 16k prompt with the OS file cache on (6.5 and 5.5 GB of our own cache, each
+twice), one-draft speculative timing at 64k with the kept-state verify (`--spec-keep 1`, default)
+against the re-run (`--spec-keep 0`), and a real 60k prompt with the file cache on. About 15
+minutes, an estimate. SKIP64=1 skips the 60k prompt.
+
 ## Round 45 run (round 44 runs on its own)
 
     git pull && ./run_round45.sh /path/to/model-00001-of-00002.gguf

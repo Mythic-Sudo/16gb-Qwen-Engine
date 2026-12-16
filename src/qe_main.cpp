@@ -613,6 +613,7 @@ static int cmd_run(int argc, char** argv) {
         ids.insert(ids.begin(), (size_t)fake, ft);
     }
     M.trace_routing = has_flag(argc, argv, "--trace");
+    M.trace_prompt = has_flag(argc, argv, "--trace-prompt");  // round 46: --trace alone records decode tokens only
     {   // --draft-oracle ids: drafts come from this list by position (tests of the verify logic)
         const std::string dor = arg_after(argc, argv, "--draft-oracle", "");
         for (size_t p = 0; p < dor.size();) {

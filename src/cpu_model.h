@@ -92,6 +92,7 @@ public:
     std::vector<int32_t> draft_oracle;
     // per-layer routing trace (expert ids chosen), appended when trace_routing is set
     bool trace_routing = false;
+    bool trace_prompt = false;  // also trace prompt tokens (runs the prompt token by token: slow)
     std::vector<std::vector<int32_t>> routing_trace;  // one entry per (token, moe layer)
 
     // MTP draft (the model's own next-token block). The exact wiring is not documented, so variants:

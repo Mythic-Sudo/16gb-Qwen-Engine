@@ -13,6 +13,12 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 46: --spec-keep 1 (default): verify passes keep the delta-net conv and S state after each
+  token in device slots (dn_conv_seq / dn_scan / dn_scan_reg write slot t when t < SeqArgs.pos0;
+  GpuModel::verify_keep / verify_take). A rejected draft copies one slot back (copy_f32) and takes
+  that row's logits: no capture() before the pass, no second pass. KV and the n-gram ring are
+  position-indexed, so rows of rejected tokens are rewritten later. Not used with the picker on.
+  --trace records decode tokens only (--trace-prompt for the old token-by-token prompt).
 - Round 45: --cache-classes 3 default (round 44 measured). --prefetch-p P skips next-layer guesses
   whose softmax share of the guessed logits is under P (stats.guess_skipped). qe run
   --draft-oracle-file F (ids from the first prompt token; the fake past is put in front) and
