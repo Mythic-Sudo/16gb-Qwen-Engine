@@ -1752,7 +1752,19 @@ void GpuModel::ffn_layer(int il) {
             io_s += now_sec() - t0;
             experts(nready, topk, eoffs_);
         }
-        {
+        const bool comb_sh = w.sh_gate && gopt_.pair_gemv > 0 && dev_->has_kernel("moe_combine_sh");
+        if (comb_sh) {
+            // round 61: the combine and the shared expert's add as one launch (same operations)
+            Launch l;
+            l.fn = "moe_combine_sh";
+            MixArgsH ma{(uint32_t)d, (uint32_t)topk, 0};
+            l.args = {B(ys_), B(rwts_, (uint64_t)il * topk * 4), B(t_), V(ma), B(rperm_, (uint64_t)il * topk * 4), B(ys_, yo),
+                      B(sgl_), V((uint32_t)(w.sh_gate_inp ? 1 : 0))};
+            l.grid[0] = (uint32_t)d;
+            l.tg[0] = 256;
+            l.by_threads = true;
+            dev_->launch(l);
+        } else {
             // experts summed in router order whatever the launch order (same sums as before)
             Launch l;
             l.fn = "moe_combine_perm";
@@ -1763,7 +1775,7 @@ void GpuModel::ffn_layer(int il) {
             l.by_threads = true;
             dev_->launch(l);
         }
-        if (w.sh_gate) {
+        if (w.sh_gate && !comb_sh) {
             Launch l;
             if (w.sh_gate_inp) {
                 l.fn = "add_sig";

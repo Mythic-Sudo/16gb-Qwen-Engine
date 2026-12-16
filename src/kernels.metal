@@ -1246,6 +1246,21 @@ kernel void moe_combine_perm(device const float* ys [[buffer(0)]], device const 
     out[i] = s;
 }
 
+// round 61 (--pair-gemv): moe_combine_perm (accumulate 0) and the shared expert's add in one launch:
+// out = sum_j w[j] ys[perm[j]] then out += ysh * g with g = sigmoid(s[0]) (has_s) or 1, the same
+// operations in the same order as the two launches
+kernel void moe_combine_sh(device const float* ys [[buffer(0)]], device const float* w [[buffer(1)]],
+                           device float* out [[buffer(2)]], constant MixArgs& a [[buffer(3)]],
+                           device const uint* perm [[buffer(4)]], device const float* ysh [[buffer(5)]],
+                           device const float* sg [[buffer(6)]], constant uint& has_s [[buffer(7)]],
+                           uint i [[thread_position_in_grid]]) {
+    if (i >= a.d) return;
+    float s = 0.0f;
+    for (uint j = 0; j < a.k; ++j) s += w[j] * ys[ulong(perm[j]) * a.d + i];
+    const float g = has_s ? (1.0f / (1.0f + exp(-sg[0]))) : 1.0f;
+    out[i] = s + ysh[i] * g;
+}
+
 // x[i] += y[i] * sigmoid(s[0])   (shared-expert gate computed on the device)
 kernel void add_sig(device float* x [[buffer(0)]], device const float* y [[buffer(1)]],
                     device const float* s [[buffer(2)]], uint i [[thread_position_in_grid]]) {

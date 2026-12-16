@@ -651,8 +651,9 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   compares the decode choices. Estimate, not measured: 0.5 to 1.5 ms a token.
 - 148: `--pair-gemv 1` (decode): this layer's router and the guessed next routers run as one launch
   (grid z picks the matrix, rows of pred_logits_ by E), and the shared expert's gate and up run as
-  one launch into the shared row of hg_. Each row is summed by the same kernel as before. About 80
-  fewer launches a token at 40 MoE layers. Toy on the shim (normal cache, 1-slot cache, --prefetch2 2,
+  one launch into the shared row of hg_, and the expert combine and the shared expert's add run as
+  one launch (moe_combine_sh, same operations in the same order). Each row is summed by the same
+  kernel as before. About 120 fewer launches a token at 40 MoE layers. Toy on the shim (normal cache, 1-slot cache, --prefetch2 2,
   with and without --gr-upmix): logits bit-identical, same ids. Off until measured; round 60 times
   both flags together at 64k.
 - Held round 60 also profiles a 20-token turn after a real 16k prompt by kernel.
