@@ -39,6 +39,13 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 47 run (round 45 runs on its own; round 47 holds round 46)
+
+    git pull && ./run_round47.sh /path/to/model-00001-of-00002.gguf
+
+Round 46's tests plus `qe mtp-test` on the eval text with `--vocab-cuts 8192,16384,32768,65536`.
+About 18 minutes, an estimate. SKIP64=1 skips the 60k prompt.
+
 ## Round 46 run (round 45 runs on its own)
 
     git pull && ./run_round46.sh /path/to/model-00001-of-00002.gguf

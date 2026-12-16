@@ -86,6 +86,8 @@ library. Python is used for tooling and tests only.
   concatenated embedding and hidden state, one extra transformer block, shared output head):
   DeepSeek-V3 technical report. Its wiring for hyper-connection streams here is guessed; `qe mtp-test`
   measures the readings.
+- Draft head over a subset of frequent tokens (the draft's output matrix cut to them; the verify
+  pass keeps the full head, so output is unchanged): FR-Spec (frequency-ranked speculative sampling, 2025).
 - Run GPU kernels on CPU threads with emulated simdgroups to test them without a GPU: general
   practice (GPU emulators); the shim here is written from scratch.
 - Byte-level BPE with a regex pre-tokenizer: GPT-2 tokenizer design; the split pattern is the

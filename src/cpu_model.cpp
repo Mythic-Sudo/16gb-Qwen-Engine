@@ -1330,7 +1330,8 @@ int32_t CpuModel::mtp_draft(const MtpVariant& v, int vi, int32_t next, int pos, 
     else gr_read(cfg_.gt("hc_out_norm"), cfg_.gt("hc_out_down"), cfg_.gt("hc_out_up"), H, a.data(), nullptr);
     std::swap(kv_[(size_t)il], mtp_kv_[(size_t)vi]);
     const GTensor* ow = cfg_.gt("output");
-    std::vector<float> lg((size_t)ow->ne[1]);
+    std::vector<float>& lg = mtp_logits;
+    lg.resize((size_t)ow->ne[1]);
     matvec(ow, 0, ow->ne[1], a.data(), lg.data());
     return (int32_t)(std::max_element(lg.begin(), lg.end()) - lg.begin());
 }

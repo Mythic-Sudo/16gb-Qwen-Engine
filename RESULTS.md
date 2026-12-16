@@ -637,6 +637,12 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 127 (round 47, unmeasured on Metal)
+
+- 127: `qe mtp-test --vocab-cuts N,...` also scores the draft's choice among the first N token ids
+  (draft head on a prefix of the output matrix; FR-Spec idea, NOTES). Toy model and shim: runs, same
+  output format. Round 47 script = round 46 + mtp-test with cuts 8k to 64k.
+
 ## Iteration 126 (round 46, unmeasured on Metal)
 
 - 126: kept-state verify (`--spec-keep 1`, default). Kernel tests: the state kept after token t

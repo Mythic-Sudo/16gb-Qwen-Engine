@@ -13,6 +13,9 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 47: round 46 plus `qe mtp-test` again (14 wiring readings of the draft block) with
+  `--vocab-cuts`: agreement when the draft picks among the first N token ids only (a cut draft head).
+  Decides whether a GPU MTP draft is worth building, and with which reading and head size.
 - Round 46: --spec-keep 1 (default): verify passes keep the delta-net conv and S state after each
   token in device slots (dn_conv_seq / dn_scan / dn_scan_reg write slot t when t < SeqArgs.pos0;
   GpuModel::verify_keep / verify_take). A rejected draft copies one slot back (copy_f32) and takes

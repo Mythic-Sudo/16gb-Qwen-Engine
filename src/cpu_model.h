@@ -111,6 +111,7 @@ public:
     // MTP KV slot `slot` (variant v keeps its own cache); returns the argmax
     int32_t mtp_draft(const MtpVariant& v, int vi, int32_t next, int pos, int slot);
     std::vector<float> last_H_;  // streams after the last layer of the last forward (gated residual)
+    std::vector<float> mtp_logits;  // logits of the last MTP draft (qe mtp-test scores vocabulary cuts on them)
     bool keep_streams = false;   // device path: copy them back after each token (MTP tests)
     double ngram_s() const { return host_eg_s; }
     // round 43: expert-cache guess counters (0 without the slot cache)

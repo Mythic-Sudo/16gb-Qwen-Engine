@@ -11,6 +11,7 @@
 #include "cpu_model.h"
 #include "gpu_model.h"
 #include <fstream>
+#include <sstream>
 #include <iostream>
 #include <iterator>
 #include <algorithm>
@@ -1096,6 +1097,15 @@ static int cmd_mtp_test(int argc, char** argv) {
     std::vector<CpuModel::MtpVariant> vs = CpuModel::mtp_variants();
     const std::string only = arg_after(argc, argv, "--variant", "");
     std::vector<int> agree(vs.size(), 0), text_hit(vs.size(), 0);
+    // vocabulary cuts: the draft's choice among the first N token ids only (a smaller draft head;
+    // low ids are early merges, so roughly the frequent tokens). Scored against the model's choice.
+    std::vector<int> cuts;
+    {
+        std::stringstream ss(arg_after(argc, argv, "--vocab-cuts", "16384,32768,65536"));
+        std::string t;
+        while (std::getline(ss, t, ',')) if (std::atoi(t.c_str()) > 0) cuts.push_back(std::atoi(t.c_str()));
+    }
+    std::vector<std::vector<int32_t>> cut_draft(vs.size() * cuts.size(), std::vector<int32_t>((size_t)n, -1));
     std::vector<std::vector<int32_t>> drafts(vs.size(), std::vector<int32_t>((size_t)n, -1));
     std::vector<int32_t> am((size_t)n, -1);  // model's greedy choice after position p
     const double t0 = now_sec();
@@ -1106,6 +1116,11 @@ static int cmd_mtp_test(int argc, char** argv) {
         for (size_t v = 0; v < vs.size(); ++v) {
             if (!only.empty() && CpuModel::mtp_name(vs[v]) != only) continue;
             drafts[v][(size_t)p] = M.mtp_draft(vs[v], (int)v, ids[(size_t)p + 1], p, p);
+            for (size_t ci = 0; ci < cuts.size(); ++ci) {
+                const size_t N = std::min(M.mtp_logits.size(), (size_t)cuts[ci]);
+                cut_draft[v * cuts.size() + ci][(size_t)p] =
+                    (int32_t)(std::max_element(M.mtp_logits.begin(), M.mtp_logits.begin() + (long)N) - M.mtp_logits.begin());
+            }
         }
         if (p + 2 < n) M.feed(ids[(size_t)p + 1]);
     }
@@ -1119,10 +1134,23 @@ static int cmd_mtp_test(int argc, char** argv) {
             text_hit[v] += drafts[v][(size_t)p] == ids[(size_t)p + 2];
         }
         if (best < 0 || agree[v] > agree[(size_t)best]) best = (int)v;
-        char b[160];
-        std::snprintf(b, sizeof b, "%s{\"variant\":\"%s\",\"agree\":%.4f,\"text_top1\":%.4f}", rows.empty() ? "" : ",",
+        std::string cs;
+        for (size_t ci = 0; ci < cuts.size(); ++ci) {
+            int a = 0, inm = 0;
+            for (int p = 0; p < scored; ++p) {
+                a += cut_draft[v * cuts.size() + ci][(size_t)p] == am[(size_t)p + 1];
+                inm += am[(size_t)p + 1] < cuts[ci];
+            }
+            char cb[96];
+            std::snprintf(cb, sizeof cb, "%s{\"n\":%d,\"agree\":%.4f,\"model_in_cut\":%.4f}", cs.empty() ? "" : ",", cuts[ci],
+                          (double)a / scored, (double)inm / scored);
+            cs += cb;
+        }
+        char b[200];
+        std::snprintf(b, sizeof b, "%s{\"variant\":\"%s\",\"agree\":%.4f,\"text_top1\":%.4f,\"cuts\":[", rows.empty() ? "" : ",",
                       CpuModel::mtp_name(vs[v]).c_str(), (double)agree[v] / scored, (double)text_hit[v] / scored);
         rows += b;
+        rows += cs + "]}";
         std::fprintf(stderr, "mtp %-28s agrees with the model %5.1f%%, with the text %5.1f%%\n", CpuModel::mtp_name(vs[v]).c_str(),
                      100.0 * agree[v] / scored, 100.0 * text_hit[v] / scored);
     }
