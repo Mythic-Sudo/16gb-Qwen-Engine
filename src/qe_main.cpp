@@ -531,6 +531,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.tail_merge = std::atoi(arg_after(argc, argv, "--tail-merge", "512").c_str());
         go.prefill_overlap = std::atoi(arg_after(argc, argv, "--prefill-overlap", "0").c_str());
         go.gr_upmix = std::atoi(arg_after(argc, argv, "--gr-upmix", "0").c_str());
+        go.pair_gemv = std::atoi(arg_after(argc, argv, "--pair-gemv", "0").c_str());
         go.prefill_bridge = std::atoi(arg_after(argc, argv, "--prefill-bridge", "0").c_str());
         go.gemv1_rows = std::atoi(arg_after(argc, argv, "--gemv1-rows", "4096").c_str());
         go.flash_attn = !has_flag(argc, argv, "--no-flash-attn");

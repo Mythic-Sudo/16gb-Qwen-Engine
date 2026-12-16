@@ -291,6 +291,31 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
     offs_tab_ = dev_->alloc(offs_host_.size() * 8);
     std::memcpy(offs_tab_.host, offs_host_.data(), offs_host_.size() * 8);
     if (ecache_) ecache_buf_ = dev_->wrap(ecache_mem_, ecache_bytes_);
+    if (g.pair_gemv > 0) {
+        // offsets for launches that run several same-shaped matrices on one input (grid z)
+        const auto same = [](const W& a, const W& b) { return a && b && a.type == b.type && a.cols == b.cols && a.rows == b.rows && a.row_bytes == b.row_bytes; };
+        pair_offs_ = dev_->alloc((size_t)c.n_layer * 5 * 8);
+        uint64_t* po = pair_offs_.as<uint64_t>();
+        pair_router_.assign((size_t)c.n_layer, 1);
+        pair_shared_.assign((size_t)c.n_layer, 0);
+        auto rw = [&](int il) -> const W& { return router16_ok_ && lw_[il].router16 ? lw_[il].router16 : lw_[il].router; };
+        for (int il = 0; il < c.n_layer; ++il) {
+            const LayerW& w = lw_[il];
+            uint64_t* e = po + (size_t)il * 5;
+            for (int k = 0; k < 5; ++k) e[k] = ~0ull;
+            if (c.layers[il].moe() && w.router) {
+                e[0] = rw(il).off;
+                const int nl = next_moe_layer(il), nl2 = nl >= 0 ? next_moe_layer(nl) : -1;
+                if (nl >= 0 && same(rw(il), rw(nl))) {
+                    e[1] = rw(nl).off;
+                    pair_router_[(size_t)il] = 2;
+                    if (nl2 >= 0 && same(rw(il), rw(nl2))) { e[2] = rw(nl2).off; pair_router_[(size_t)il] = 3; }
+                }
+            }
+            if (same(w.sh_gate, w.sh_up)) { e[3] = w.sh_gate.off; e[4] = w.sh_up.off; pair_shared_[(size_t)il] = 1; }
+        }
+        std::fprintf(stderr, "gpu: routers and shared gate/up run as shared-input launches in decode\n");
+    }
 
     // ---- state and activations
     const int d = c.n_embd, nh = c.n_head, nkv = c.n_head_kv, hd = c.hd_k, hdv = c.hd_v;
@@ -1561,25 +1586,38 @@ void GpuModel::ffn_layer(int il) {
         auto shared_expert = [&]() {
             const uint32_t sff = (uint32_t)w.sh_gate.rows;
             const uint64_t go = (uint64_t)topk * 2 * max_ff_ * 4, uo = (uint64_t)topk * max_ff_ * 4;
-            gemv(w.sh_gate, b_, 0, hg_, go);
-            ov(); gemv(w.sh_up, b_, 0, hu_, uo);
-            swiglu(hg_, go, hu_, uo, sff, sff, 1, uo);
+            if (gopt_.pair_gemv > 0 && pair_offs_.bytes && pair_shared_[(size_t)il]) {
+                // gate rows then up rows in hg_'s shared-expert row (2 * max_ff_ floats of room)
+                gemv_raw(w.sh_gate.type, arena_, pair_offs_, ((uint64_t)il * 5 + 3) * 8, 2, sff, (uint32_t)w.sh_gate.cols,
+                         w.sh_gate.row_bytes, 0, sff, b_, 0, hg_, go, sff);
+                swiglu(hg_, go, hg_, go + (uint64_t)sff * 4, sff, sff, 1, uo);
+            } else {
+                gemv(w.sh_gate, b_, 0, hg_, go);
+                ov(); gemv(w.sh_up, b_, 0, hu_, uo);
+                swiglu(hg_, go, hu_, uo, sff, sff, 1, uo);
+            }
             gemv(w.sh_down, hs_, uo, ys_, yo);
             if (w.sh_gate_inp) ov();  // reads b_, writes sgl_ only
             if (w.sh_gate_inp)
                 gemv_raw(T_F32, arena_, offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8, 1, 1, (uint32_t)d, (uint64_t)d * 4, 0, 0, b_, 0, sgl_, 0);
         };
-        gemv(router16_ok_ && w.router16 ? w.router16 : w.router, b_, 0, pred_logits_, 0);
         // next MoE layer's router on this input: a guess at its experts (prefetch, recall stats);
         // it writes the second half of pred_logits_, so it may run beside this layer's router
         int nl = -1;
         if ((ecache_ && opt_.prefetch) || trace_routing)
             for (int j = il + 1; j < c.n_layer; ++j)
                 if (c.layers[j].moe()) { nl = j; break; }
-        if (nl >= 0) { ov(); gemv(router16_ok_ && lw_[nl].router16 ? lw_[nl].router16 : lw_[nl].router, b_, 0, pred_logits_, (uint64_t)E * 4); }
-        // round 43: --prefetch2 N also guesses the MoE layer after nl from this input (more lead time)
-        if (nl >= 0 && ecache_ && opt_.prefetch && opt_.prefetch2 > 0) {
-            const int nl2 = next_moe_layer(nl);
+        const int nl2 = nl >= 0 && ecache_ && opt_.prefetch && opt_.prefetch2 > 0 ? next_moe_layer(nl) : -1;
+        const int want = nl < 0 ? 1 : nl2 < 0 ? 2 : 3;
+        const W& r0 = router16_ok_ && w.router16 ? w.router16 : w.router;
+        if (gopt_.pair_gemv > 0 && pair_offs_.bytes && want > 1 && pair_router_[(size_t)il] >= want) {
+            // round 61: this router and the guesses in one launch (grid z: rows of pred_logits_ by E)
+            gemv_raw(r0.type, arena_, pair_offs_, (uint64_t)il * 5 * 8, want, (uint32_t)E, (uint32_t)r0.cols, r0.row_bytes, 0,
+                     (uint32_t)E, b_, 0, pred_logits_, 0, (uint64_t)r0.rows);
+        } else {
+            gemv(r0, b_, 0, pred_logits_, 0);
+            if (nl >= 0) { ov(); gemv(router16_ok_ && lw_[nl].router16 ? lw_[nl].router16 : lw_[nl].router, b_, 0, pred_logits_, (uint64_t)E * 4); }
+            // round 43: --prefetch2 N also guesses the MoE layer after nl from this input (more lead time)
             if (nl2 >= 0) { ov(); gemv(router16_ok_ && lw_[nl2].router16 ? lw_[nl2].router16 : lw_[nl2].router, b_, 0, pred_logits_, (uint64_t)2 * E * 4); }
         }
         {

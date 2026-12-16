@@ -53,6 +53,9 @@ struct GpuOptions {
     int prefill_overlap = 0;
     // round 61: decode gated-residual reads run gate, Q8_0 up GEMV and mix as one launch (0: three launches)
     int gr_upmix = 0;
+    // round 61: decode GEMVs on the same input as one launch (this and the guessed routers; shared gate
+    // and up); each row is summed as before, only grid z picks the matrix (0: separate launches)
+    int pair_gemv = 0;
     int prefill_ahead = 1;    // prompts: read the next N MoE layers' missing experts ahead (round 52 Mac: 3 was slower)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
@@ -249,6 +252,8 @@ private:
     uint8_t* arena_host_ = nullptr;
     uint64_t arena_bytes_ = 0;
     DBuf arena_, offs_tab_, ecache_buf_;
+    DBuf pair_offs_;  // round 61 (--pair-gemv): per layer [router, next router, router after, shared gate, shared up]
+    std::vector<uint8_t> pair_router_, pair_shared_;  // per layer: matrices in the router launch (1..3); shared pair ok
     std::vector<uint64_t> offs_host_;
     bool experts_resident_ = false;
     // state and activations

@@ -624,7 +624,8 @@ less to compute. A request that arrives stops it at once. `--no-prefeed` turns i
 included, with the same checkpoints; `--tail-merge 0` runs it as three passes. `--prefill-bridge 1`
 (default off, Metal only): the GPU waits at an event between prompt buffers; measured slower. `--prefill-overlap 1`
 (default off): in short prompt chunks the shared expert runs while the host routes; unmeasured. `--gr-upmix 1`
-(default off): each decode gated-residual read runs its gate, up GEMV and mix as one launch; unmeasured.
+(default off): each decode gated-residual read runs its gate, up GEMV and mix as one launch; unmeasured. `--pair-gemv 1`
+(default off): decode routers and the shared gate/up run as one launch each; unmeasured.
 
 `-m` runs the Metal engine on the Mac (`--cpu` for the reference engine). Extra flags: `--threads N`, `--expert-cache-gb G`, `--ctx N`, `--f32-kv`, `--map file`.
 

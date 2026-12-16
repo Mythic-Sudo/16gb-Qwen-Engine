@@ -637,7 +637,7 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
-## Iteration 147 (round 60, code only): gated-residual reads in fewer decode launches
+## Iterations 147-148 (round 60, code only): fewer decode launches
 
 - Each of the 81 gated-residual reads in a decode token was five dependent launches (norm, down
   GEMV, gate, up GEMV, mix). Round 49 put the Q8_0 gated-residual GEMVs at 4.8 ms of 36.4 ms device
@@ -649,6 +649,12 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   (new test switch QE_TOY_HC_UP=q8), shim with the normal and the 1-slot cache: logits bit-identical
   to the three-launch path, same 24 ids. Off until measured; pending/round60.sh times it at 64k and
   compares the decode choices. Estimate, not measured: 0.5 to 1.5 ms a token.
+- 148: `--pair-gemv 1` (decode): this layer's router and the guessed next routers run as one launch
+  (grid z picks the matrix, rows of pred_logits_ by E), and the shared expert's gate and up run as
+  one launch into the shared row of hg_. Each row is summed by the same kernel as before. About 80
+  fewer launches a token at 40 MoE layers. Toy on the shim (normal cache, 1-slot cache, --prefetch2 2,
+  with and without --gr-upmix): logits bit-identical, same ids. Off until measured; round 60 times
+  both flags together at 64k.
 - Held round 60 also profiles a 20-token turn after a real 16k prompt by kernel.
 
 ## Iteration 146 (round 60, code only): the shared expert runs while the host routes

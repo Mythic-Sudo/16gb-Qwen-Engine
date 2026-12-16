@@ -7,7 +7,8 @@
 #     does), so the GPU is still busy when the routed experts arrive. Same kernels, same inputs.
 #   - OpenBot and 16k agent turns: defaults against --prefill-overlap 1; ids compared
 #   - 64k decode with --gr-upmix 1: gate, up GEMV and mix of each gated-residual read in one launch
-#     (162 fewer dependent launches a token; same sums on the shim); choices compared
+#     plus --pair-gemv 1: routers and the shared gate/up as one launch each (about 240 fewer
+#     dependent launches a token; same logits on the shim); choices compared
 #   - a kernel profile of a 20-token turn at 16k (where its 0.4 to 0.5 s of device time goes)
 #   - busy processes named in full, 64k decode first and last
 #
@@ -16,7 +17,7 @@
 # About 20 minutes, an estimate; every step has a hard limit and the run stops starting steps after
 # 35 minutes. Output: results/round60_<host>_<time>/summary.txt (paste that file back).
 cd "$(dirname "$0")"
-if [ $# -lt 1 ]; then sed -n 4,17p "$0"; exit 1; fi
+if [ $# -lt 1 ]; then sed -n 4,18p "$0"; exit 1; fi
 TS=$(date +%Y%m%d_%H%M%S)
 HOST=$(hostname -s 2>/dev/null || echo mac)
 OUT="results/round60_${HOST}_${TS}"
@@ -132,9 +133,10 @@ a16 a16_again
 outcmp a16_base a16_po "16k agent turns, defaults vs --prefill-overlap 1"
 outcmp a16_base a16_again "16k agent turns, defaults run twice"
 
-step "64k depth decode with --gr-upmix 1 (each gated-residual read in 3 launches instead of 5)"
-f64 f64_um --gr-upmix 1
-outcmp f64_a f64_um "64k decode choices, defaults vs --gr-upmix 1"
+FL="--gr-upmix 1 --pair-gemv 1"
+step "64k depth decode with $FL (about 240 fewer dependent launches a token)"
+f64 f64_um $FL
+outcmp f64_a f64_um "64k decode choices, defaults vs $FL"
 
 step "kernel profile of a 20-token agent turn after a real 16k prompt (one command buffer per kernel)"
 limit 400 "$M/prof_turn.txt" ./build/qe run "$MODEL" --ids-file "$OUT/ids16k.txt" -n 16 $G --follow-new 20 --profile-prefill --json "$M/prof_turn.json"
@@ -186,7 +188,7 @@ def dec(n):
 print("ROUND 60 (shared expert while the host routes a short chunk), defaults unless named")
 print("64k decode, first:            " + dec("f64_a"))
 print("64k decode, at the end:       " + dec("f64_z"))
-print("64k decode, --gr-upmix 1:     " + dec("f64_um"))
+print("64k decode, fewer launches:   " + dec("f64_um") + "  (--gr-upmix 1 --pair-gemv 1)")
 print("targets: 64k decode 30+ t/s (round 57: 21.0, round 58: 20.6)")
 for th in ("therm_start.txt", "therm_end.txt"):
     try: print("thermal %s: %s" % (th[6:-4], open(os.path.join(out, th)).read().strip().replace("\n", "; ") or "no warnings"))
