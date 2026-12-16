@@ -181,5 +181,36 @@ print(("ok   " if ok9 else "FAIL ") + "reasoning sent back inside the content go
 sys.exit(0 if ok and ok3 and ok5 and ok7 and ok9 else 1)
 PY2
 grep -q "restored the reasoning of 1 earlier reply" /tmp/qe_server_test2.log && echo "ok   restore is logged" || { echo "FAIL restore is not logged"; R=1; }
+# round 56: a client that sets preserve_thinking false drops earlier reasoning on a new user message;
+# the log names it, and --preserve-thinking always keeps the history reused
+for MODE in client always; do
+  kill $PID 2>/dev/null; wait $PID 2>/dev/null
+  QE_STUB_WORDS=1 ./build/qe-server --stub --port $PORT --preserve-thinking $MODE --no-request-log 2>/tmp/qe_server_test3.log &
+  PID=$!
+  for i in $(seq 50); do curl -s localhost:$PORT/health >/dev/null && break; sleep 0.1; done
+  python3 - "$PORT" "$MODE" <<'PY3' || R=1
+import json, sys, urllib.request
+port, mode = sys.argv[1], sys.argv[2]
+def post(body):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req).read())
+tools = [{"type": "function", "function": {"name": "read_file", "description": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
+kw = {"preserve_thinking": False}
+msgs = [{"role": "system", "content": "You are a helper."}, {"role": "user", "content": "CALL drop.txt"}]
+r1 = post({"model": "m", "messages": msgs, "tools": tools, "chat_template_kwargs": kw})
+m1 = r1["choices"][0]["message"]
+P1, G1 = r1["usage"]["prompt_tokens"], r1["usage"]["completion_tokens"]
+msgs += [{"role": "assistant", "content": m1.get("content") or "", "reasoning_content": m1.get("reasoning_content") or "", "tool_calls": m1.get("tool_calls")},
+         {"role": "tool", "tool_call_id": "x", "content": "line one"}, {"role": "user", "content": "thanks"}]
+r2 = post({"model": "m", "messages": msgs, "tools": tools, "chat_template_kwargs": kw})
+c2 = r2["usage"]["prompt_tokens_details"]["cached_tokens"]
+ok = (c2 >= P1 + G1) if mode == "always" else (c2 < P1 + G1)
+want = "kept and reused" if mode == "always" else "dropped as the client asked"
+print(("ok   " if ok else "FAIL ") + "preserve_thinking false, --preserve-thinking %s: earlier reasoning %s (%d cached of %d + %d)" % (mode, want, c2, P1, G1))
+sys.exit(0 if ok else 1)
+PY3
+  grep -q "client asked to drop earlier reasoning" /tmp/qe_server_test3.log && echo "ok   dropped reasoning is logged ($MODE)" || { echo "FAIL dropped reasoning is not logged ($MODE)"; R=1; }
+done
+kill $PID 2>/dev/null; wait $PID 2>/dev/null
 exit $R
 

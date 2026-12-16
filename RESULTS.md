@@ -644,7 +644,7 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   live tokens at the first earlier reply, and the whole history after the system prompt is computed
   again. The request log now names this case. `--preserve-thinking always` keeps the reasoning (the
   template's default) whatever the client asks; off by default, because it changes the prompt the
-  client chose. Built on Linux; not run (the user asked for code only).
+  client chose. Protocol test on the stub: with the client's false the history is dropped (689 of 744 cached), with `always` it is reused (744 of 744); both log the case.
 
 ## Iteration 138 (round 56, code only: the user is using the Mac): agents that drop the reasoning
 
