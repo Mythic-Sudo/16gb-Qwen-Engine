@@ -28,6 +28,7 @@ public:
         page_ = (size_t)getpagesize();
         ev_ = [m_.dev newSharedEvent];
         ev2_ = [m_.dev newSharedEvent];
+        ev3_ = [m_.dev newSharedEvent];
         return true;
     }
     ~MetalDevice() override {
@@ -109,6 +110,7 @@ public:
                 [enc_ endEncoding];
                 [cb_ commit];
                 sent_.push_back(cb_); sent_t_.push_back(host_media_time());
+                open_gate();
             }
             cb_ = nil;
             enc_ = nil;
@@ -139,6 +141,7 @@ public:
     void host_signal(uint64_t v) override { ev_.signaledValue = v; }
     void host_wait(uint64_t v) override {
         commit();
+        open_gate();
         const double t0 = now_sec();
         uint64_t spins = 0;
         while (ev_.signaledValue < v) {
@@ -161,10 +164,33 @@ public:
             marked_ = false;
             [cb_ commit];
             sent_.push_back(cb_); sent_t_.push_back(host_media_time());
+            open_gate();
         }
         cb_ = nil;
         enc_ = nil;
         queued_ = 0;
+    }
+
+    void flush_bridge() override {
+        if (per_kernel || ev2_ == nil || ev3_ == nil || spin_wait || !cb_) { flush(); return; }
+        @autoreleasepool {
+            end_encoder();
+            const uint64_t done = ++sv_;
+            [cb_ encodeSignalEvent:ev2_ value:done];
+            const uint64_t g = gate_ + 1;
+            [cb_ encodeWaitForEvent:ev3_ value:g];
+            marked_ = false;
+            [cb_ commit];
+            sent_.push_back(cb_); sent_t_.push_back(host_media_time());
+            cb_ = nil;
+            enc_ = nil;
+            queued_ = 0;
+            open_gate();  // the previous bridge sits before this buffer
+            gate_ = g;
+            gate_open_ = false;
+            spin_to(done);
+            harvest();
+        }
     }
 
     // spin_wait: signal here, so the host may go on while the rest of this buffer runs
@@ -186,17 +212,8 @@ public:
     void spin_until(uint64_t v) override {
         if (per_kernel || ev2_ == nil || v == 0) { flush(); return; }
         commit();
-        const double t0 = now_sec();
-        uint64_t spins = 0;
-        while (ev2_.signaledValue < v) {
-            if ((++spins & 1023) == 0) {
-                for (id<MTLCommandBuffer> b : sent_)
-                    if (b.status == MTLCommandBufferStatusError)
-                        QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
-                QE_CHECK(now_sec() - t0 < 60.0, "GPU did not reach mark %llu in 60 s", (unsigned long long)v);
-            }
-        }
-        wait_s += now_sec() - t0;
+        open_gate();
+        spin_to(v);
         harvest();
     }
     // GPU time of the handed-over buffers that have completed; the others stay for later
@@ -222,6 +239,7 @@ public:
     // signals and leaves the buffers' timing to flush()
     void wait_sent() override {
         if (sent_.empty() || per_kernel) return;
+        open_gate();
         const double t0 = now_sec();
         if (spin_wait && sent_v_ > 0) {
             uint64_t spins = 0;
@@ -252,6 +270,7 @@ public:
 
     void flush() override {
         if (!cb_ && sent_.empty()) return;
+        if (!cb_) open_gate();
         if (spin_flush && !per_kernel && ev2_ != nil && !spin_wait) {
             // round 37: an end-of-work event and a spin instead of waitUntilCompleted (wake-up latency)
             if (cb_) {
@@ -269,6 +288,7 @@ public:
                 [cb_ commit];
                 sent_.push_back(cb_); sent_t_.push_back(host_media_time());
             }
+            open_gate();
             for (id<MTLCommandBuffer> b : sent_) [b waitUntilCompleted];
             wait_s += now_sec() - t0;
             for (size_t i = 0; i < sent_.size(); ++i) {
@@ -304,6 +324,26 @@ private:
     MetalCtx m_;
     id<MTLSharedEvent> ev_ = nil;
     id<MTLSharedEvent> ev2_ = nil;  // pipelined decode: end of handed-over work (spin_wait)
+    id<MTLSharedEvent> ev3_ = nil;  // round 58 bridge: the device waits on it after a synced buffer
+    uint64_t gate_ = 0;             // last bridge value encoded
+    bool gate_open_ = true;         // the device has been let past gate_
+    // let the device past the last bridge: called after every hand-over and before every wait
+    void open_gate() {
+        if (!gate_open_) { ev3_.signaledValue = gate_; gate_open_ = true; }
+    }
+    void spin_to(uint64_t v) {
+        const double t0 = now_sec();
+        uint64_t spins = 0;
+        while (ev2_.signaledValue < v) {
+            if ((++spins & 1023) == 0) {
+                for (id<MTLCommandBuffer> b : sent_)
+                    if (b.status == MTLCommandBufferStatusError)
+                        QE_CHECK(false, "Metal command buffer failed: %s", b.error.localizedDescription.UTF8String);
+                QE_CHECK(now_sec() - t0 < 60.0, "GPU did not reach mark %llu in 60 s", (unsigned long long)v);
+            }
+        }
+        wait_s += now_sec() - t0;
+    }
     uint64_t sv_ = 0, sent_v_ = 0;  // last value encoded; value the last handed-over buffer reaches
     bool marked_ = false;            // the open buffer has a mark (commit adds no end signal)
     size_t page_ = 16384;

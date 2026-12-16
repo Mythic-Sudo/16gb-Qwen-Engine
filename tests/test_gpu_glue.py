@@ -56,7 +56,9 @@ def main():
         write_gguf(path, kv, T)
         prompt = ",".join(str(int(t)) for t in rng.integers(0, 256, 17))
         outs, logits = [], []
-        devs = [(QE_SHIM, ["--gpu-shim"])] + ([(QE, ["--gpu"])] if sys.platform == "darwin" else [])
+        # round 58: also the prompt tail in one pass (--ids2 resumes from its kept checkpoint)
+        devs = [(QE_SHIM, ["--gpu-shim"]), (QE_SHIM, ["--gpu-shim", "--tail-merge", "512"])] + \
+               ([(QE, ["--gpu"])] if sys.platform == "darwin" else [])
         for exe, extra in [(QE, [])] + devs:
             lp = os.path.join(tmp, "l.f32")
             cmd = [exe, "run", path, "--ids", prompt, "-n", "8", "--threads", "2", "--logits", lp, "--ids2", prompt + ",5,6,7"] + extra
@@ -72,7 +74,7 @@ def main():
             same = outs[0][1] == outs[i][1]
             ok = same and err < 2e-3
             print("test_gpu_glue: hc=%s ple=%s %s vs CPU logits rel err %.2e, greedy ids %s %s"
-                  % (hc, ple, "metal" if "--gpu" in outs[i][0] else "shim", err, "same" if same else "DIFFER", "OK" if ok else "FAIL"))
+                  % (hc, ple, ("metal" if "--gpu" in outs[i][0] else "shim") + (" one-pass tail" if "--tail-merge" in outs[i][0] else ""), err, "same" if same else "DIFFER", "OK" if ok else "FAIL"))
             fails += not ok
     return 1 if fails else 0
 

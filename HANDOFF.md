@@ -4,7 +4,15 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
-### Round 57 (measuring)
+### Round 58 (run_round58.sh)
+
+- Round 57 measured: short turns 0.9 to 1.7 s, of which 0.2 to 0.6 s is GPU start-up gaps over about
+  250 buffers and 126 syncs; 64k decode 21.0.
+- Round 58 adds `--tail-merge 512` (a turn's prompt tail in one pass) and `--prefill-bridge 1` (the GPU
+  waits at an event between prompt buffers). Both off until the script shows same ids and faster
+  turns; then make them default.
+
+### Round 57 (measured, see RESULTS iteration 143)
 
 - Round 56 measured: +300-token turns 2.72 s (was 3.69), short turns about 1 s, 64k decode 21.6.
 - Round 57 reports device start-up gaps, buffers and syncs per prompt and per decode token, runs 64k

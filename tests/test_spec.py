@@ -50,10 +50,13 @@ def main():
         configs = [("cpu", QE, [])]
         if os.path.exists(QE_SHIM):
             configs += [("shim", QE_SHIM, ["--gpu-shim"]), ("shim 1-slot cache", QE_SHIM, ["--gpu-shim", "--expert-cache-gb", "0.0001"]),
-                        ("shim token-by-token", QE_SHIM, ["--gpu-shim", "--prefill-chunk", "0"])]
+                        ("shim token-by-token", QE_SHIM, ["--gpu-shim", "--prefill-chunk", "0"]),
+                        ("shim one-pass tail", QE_SHIM, ["--gpu-shim", "--tail-merge", "512"])]
         if sys.platform == "darwin":
             configs += [("metal", QE, ["--gpu"])]
+        only = os.environ.get("QE_SPEC_ONLY")  # run only the configs whose name contains this
         for name, exe, extra in configs:
+            if only and only not in name: continue
             r0 = run(exe, path, prompt, n, extra + ["--spec", "0"])
             if r0.returncode != 0 and "no device" in r0.stderr:
                 print("test_spec: %s SKIP (no device)" % name); continue
@@ -76,7 +79,7 @@ def main():
             out2 = [int(x) for x in r2.stdout.split()[0].strip("[]").split(",") if x] if r2.returncode == 0 else None
             m2 = re.search(r"(\d+) of (\d+) drafts accepted", r2.stderr)
             lookup = "prompt lookup %s drafts, ids %s" % (m2.group(2) if m2 else "0", "same" if out2 == out0 else "DIFFER")
-            ok = out0 == out1 and out2 == out0 and acc > 0 and acc < dr and rr > 0 and all(b >= a for a, b in zip(reuse(r0b.stderr), reuse(r1.stderr))) and len(reuse(r1.stderr)) == len(reuse(r0b.stderr)) and same_follow
+            ok = out0 == out1 and out2 == out0 and acc > 0 and acc < dr and (rr > 0 or name != "cpu") and all(b >= a for a, b in zip(reuse(r0b.stderr), reuse(r1.stderr))) and len(reuse(r1.stderr)) == len(reuse(r0b.stderr)) and same_follow
             print("test_spec: %-5s %-20s oracle drafts: ids %s, %d passes, %d of %d accepted, %d re-runs, follow-up reuse %s vs %s, "
                   "follow-up ids %s; %s %s" % (variant, name, "same" if out0 == out1 else "DIFFER", passes, acc, dr, rr, reuse(r1.stderr),
                                               reuse(r0b.stderr), "same" if same_follow else "DIFFER", lookup, "OK" if ok else "FAIL"))

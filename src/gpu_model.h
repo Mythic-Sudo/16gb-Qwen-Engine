@@ -39,6 +39,15 @@ struct GpuOptions {
     // 1: each layer is handed to the GPU once encoded, and each sync spins on a device event instead of
     // a completion wait. Only when the host waits changes, not what runs: same results. 0: off
     int prefill_spin = 512;
+    // round 58: a short prompt's tail (the assistant header and the last token) runs in the same chunk
+    // as the rest, and the checkpoints inside it come from delta-net state kept by the chunk kernels;
+    // the prompt runs as one pass instead of three (each pass has a host round trip at every MoE
+    // router). Rows run with the per-token GEMMs, as speculative verify passes do. 0: off
+    int tail_merge = 0;
+    // round 58: at each MoE router sync of a short prompt chunk, the GPU waits at an event in the
+    // synced buffer until the host has handed over the next one, instead of running out of work
+    // while the host groups the experts (start-up gaps). Same work, same results. 0: off
+    int prefill_bridge = 0;
     int prefill_ahead = 1;    // prompts: read the next N MoE layers' missing experts ahead (round 52 Mac: 3 was slower)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
@@ -96,6 +105,8 @@ protected:
     void forward_multi(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) override;
     bool verify_keep(const int32_t* toks, int n, int pos0, std::vector<int32_t>* am) override;
     void verify_take(int j) override;
+    bool tail_pass(const int32_t* toks, int n, int pos0, int a, int b) override;
+    void capture_kept(Snapshot& s, int slot, int pos) override;
 
 private:
     struct W {  // a weight in the resident arena
@@ -240,6 +251,9 @@ private:
     std::vector<DBuf> Csave_, Ssave_;  // verify_keep: conv and S state after each token of a verify pass (slots)
     int keep_slots_ = 0, keep_n_ = 0;  // slots allocated; tokens in the last kept verify pass
     uint32_t dn_keep_ = 0;             // delta_seq: keep the state after each of the first dn_keep_ tokens
+    bool bridge_ = false;              // round 58: flush() leaves the GPU waiting at an event (prefill_bridge)
+    bool logits_last_ = false;         // prefill_chunk: logits of the last row only (round 58 tail pass)
+    DBuf GD1_;                         // dense group of one row
     bool dn_seq_ok() const;
     DBuf x_, a_, t_, b_, qf_, k_, v_, o_, po_, pml_, cs_;
     DBuf dproj_, dx_, dz_, dba_, dy_, do_, do2_;

@@ -27,6 +27,7 @@ struct PrefillStats {
     uint64_t disk_read = 0, disk_written = 0;
     int saves = 0;
     bool aborted = false;
+    bool merged_tail = false;  // round 58: the prompt ran as one pass, last token included (tail_merge)
     // round 53: expert reads during this prompt (loads started, bytes, host time blocked waiting)
     uint64_t expert_loads = 0, expert_bytes = 0;
     double io_wait_s = 0;

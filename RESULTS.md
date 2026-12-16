@@ -637,6 +637,39 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 144 (round 58, unmeasured on Metal): a short agent turn in one pass
+
+- A turn's prompt used to run as three passes: the tokens up to the assistant header (checkpoint for
+  a reply that changes), the header (checkpoint before the last token), then the last token on the
+  decode path. Each pass is about 42 host syncs at the MoE routers. `--tail-merge N` runs a tail of
+  up to N tokens as one pass, last token included: the delta-net kernels keep the conv and S state
+  after the two picked tokens in the verify slots (`keep_slot`, bit 31 of the keep word), the n-gram
+  ring is read from the host copy, and both checkpoints come from those slots. Logits are computed
+  for the last row only. If the header checkpoint would leave the n-gram ring's reach, the old path
+  runs instead. Toy "real" model on the shim: syncs 18 to 6 for a 21-token prompt, same greedy ids
+  as the CPU and the shim without it, logits rel diff 2.2e-6; follow-ups reuse through both
+  checkpoints with the same ids.
+- `--prefill-bridge 1` (Metal only): at each prompt sync the buffer ends with a wait on an event the
+  host opens only after it commits the next buffer, so the GPU sits waiting instead of idling
+  between buffers (decode does this already with its MoE events). Falls back to a plain flush on the
+  shim, so untested until the Mac runs it.
+- Both off by default until round 58 checks them: same ids, ppl, the agent test. Estimate, not
+  measured: a 20-token OpenBot turn should drop from about 126 syncs to about 42 and lose most of its
+  0.2 to 0.6 s of start-up gaps.
+- test_spec required re-runs on every engine, but the shim keeps the delta-net state for every draft
+  since iteration 120 and needs none, so it failed on the old code too. Re-runs are now required on
+  the CPU only.
+
+## Iteration 143 (round 57 measured)
+
+- 64k decode 20.9 to 21.1 t/s, first and last (47.5 ms: device busy about 36, reads about 10), 42
+  syncs and 92 buffers per token, start-up gaps 2.3 ms per token. No thermal warnings.
+- OpenBot turns of 17 to 24 new tokens 0.87 to 1.66 s. One 1.22 s turn: device busy 0.50 s, host
+  waits 1.12 s, start-up gaps 0.62 s over 249 buffers and 126 syncs. In prompt passes each gap is
+  1.5 to 2.5 ms against about 25 us in decode: the GPU runs dry at every router sync.
+- 16k turns: +30 new 1.39 s, +300 new 2.84 s. Cold 16k prompt 30.2 s. ppl 2.74, agent 13/13,
+  protocol 43/43, peak 9.50 GB.
+
 ## Iteration 142 (round 56 measured; round 57 is a measuring round)
 
 - Round 56 on the Mac, no failed steps. 64k decode 21.6 t/s (46.3 ms: device busy 35.6, reads 8.8),

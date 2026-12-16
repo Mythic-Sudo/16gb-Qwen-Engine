@@ -183,6 +183,13 @@ protected:
     virtual bool verify_keep(const int32_t*, int, int, std::vector<int32_t>*) { return false; }
     // after verify_keep: make the state and logits those after token j of that pass (j < n-1)
     virtual void verify_take(int) {}
+    // round 58: run n prompt tokens from pos0 in one pass with logits after the last, keeping the
+    // recurrent state after a tokens (slot 0) and after b tokens (slot 1) of the pass (0: none);
+    // false: not supported here (the caller runs the cuts one by one)
+    virtual bool tail_pass(const int32_t*, int, int, int, int) { return false; }
+    // after tail_pass: a snapshot at position pos from kept slot `slot`
+    virtual void capture_kept(Snapshot&, int, int) {}
+    void take_snapshot_kept(int slot, int pos);
     std::vector<int32_t> draft(int32_t next, int k) const;  // prompt lookup over cur_ + next
     void spec_rewind(size_t consumed);                      // drop unread accepted drafts
     virtual void reset_state();  // zero the recurrent state (no reusable prefix)

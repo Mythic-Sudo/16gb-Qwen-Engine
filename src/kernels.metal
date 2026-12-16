@@ -1211,6 +1211,15 @@ kernel void copy_f32(device const float* x [[buffer(0)]], device float* y [[buff
 
 struct SeqArgs { uint nt; uint x_stride; uint y_stride; uint pos0; };  // strides in floats per token
 
+// delta-net chunk passes: which slot keeps the state after token t (-1: none). k = SeqArgs.pos0:
+// plain, the first k tokens keep slots 0..k-1 (speculative verify); with bit 31 set (round 58,
+// prompt tail), token a-1 keeps slot 0 and token b-1 slot 1, where a = bits 0..14, b = bits 15..29
+inline int keep_slot(uint t, uint k) {
+    if ((k & 0x80000000u) == 0) return t < k ? int(t) : -1;
+    const uint a = k & 0x7fffu, b = (k >> 15) & 0x7fffu;
+    return t + 1 == a ? 0 : t + 1 == b ? 1 : -1;
+}
+
 // dn_unpack for nt tokens: src rows x_stride apart; x rows conv_dim apart, z rows nv*dv apart.
 kernel void dn_unpack_seq(device const float* src [[buffer(0)]], device float* xo [[buffer(1)]], device float* zo [[buffer(2)]],
                           constant DnArgs& a [[buffer(3)]], constant SeqArgs& s [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
@@ -1247,8 +1256,9 @@ kernel void dn_conv_seq(device const float* x [[buffer(0)]], device float* state
         for (uint j = 0; j + 2 < K; ++j) st[j] = st[j + 1];
         if (K > 1) st[K - 2] = xi;
         y[ulong(t) * s.y_stride + ch] = sum / (1.0f + exp(-sum));
-        if (t < s.pos0)  // speculative verify: keep the state after token t in slot t
-            for (uint j = 0; j + 1 < K; ++j) csave[(ulong(t) * (K - 1) + j) * conv_dim + ch] = st[j];
+        const int ks = keep_slot(t, s.pos0);  // keep the state after token t (speculative verify, prompt tail)
+        if (ks >= 0)
+            for (uint j = 0; j + 1 < K; ++j) csave[(ulong(ks) * (K - 1) + j) * conv_dim + ch] = st[j];
     }
     for (uint j = 0; j + 1 < K; ++j) state[ulong(j) * conv_dim + ch] = st[j];
 }
@@ -1320,9 +1330,10 @@ kernel void dn_scan(device const float* y [[buffer(0)]], device const float* ba 
                 acc += sv * qs[i];
             }
             o[ulong(t) * s.y_stride + ulong(h) * a.dv + j] = acc;
-            if (t < s.pos0)  // speculative verify: keep the state after token t in slot t
+            const int ks = keep_slot(t, s.pos0);  // keep the state after token t (speculative verify, prompt tail)
+            if (ks >= 0)
                 for (uint i = 0; i < a.dk; ++i)
-                    Ssave[(ulong(t) * a.nv + h) * a.dk * a.dv + ulong(i) * a.dv + j] = Ss[i * 32 + lane];
+                    Ssave[(ulong(ks) * a.nv + h) * a.dk * a.dv + ulong(i) * a.dv + j] = Ss[i * 32 + lane];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1388,9 +1399,10 @@ kernel void dn_scan_reg(device const float* y [[buffer(0)]], device const float*
         acc += simd_shuffle_xor(acc, 1);
         acc += simd_shuffle_xor(acc, 2);
         if (act && qd == 0) o[ulong(t) * s.y_stride + ulong(h) * a.dv + j] = acc;
-        if (act && t < s.pos0)  // speculative verify: keep the state after token t in slot t
+        const int ks = keep_slot(t, s.pos0);  // keep the state after token t (speculative verify, prompt tail)
+        if (act && ks >= 0)
             QE_UNROLL
-            for (uint r = 0; r < R; ++r) Ssave[(ulong(t) * a.nv + h) * DK * a.dv + ulong(i0 + r) * a.dv + j] = st[r];
+            for (uint r = 0; r < R; ++r) Ssave[(ulong(ks) * a.nv + h) * DK * a.dv + ulong(i0 + r) * a.dv + j] = st[r];
     }
     if (act)
         QE_UNROLL

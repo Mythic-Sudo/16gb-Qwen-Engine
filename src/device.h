@@ -58,6 +58,9 @@ public:
     // Defaults: no marks, wait for everything.
     virtual uint64_t signal_mark() { return 0; }
     virtual void spin_until(uint64_t v) { (void)v; flush(); }
+    // round 58: as flush(), but the device then waits at an event inside the synced buffer until the
+    // host hands over more work (or waits), so it never runs out of queued work while the host thinks
+    virtual void flush_bridge() { flush(); }
     // events: the device can stop at a point in the queue until the host lets it go on, so one step
     // can be handed over before the host knows everything it needs (values only ever grow)
     virtual bool has_events() const { return false; }

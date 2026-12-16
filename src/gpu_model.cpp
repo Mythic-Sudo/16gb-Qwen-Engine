@@ -411,7 +411,7 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         PHG_ = dev_->alloc(PK * 2 * max_ff * 4); PHU_ = dev_->alloc(PK * max_ff * 4); PHS_ = dev_->alloc(PK * max_ff * 4);
         PYS_ = dev_->alloc((PK + PM) * d * 4);
         if (qsa_dev_) PIK_ = dev_->alloc(P * (size_t)c.idx_dim * 4);
-        IDN_ = dev_->alloc(PK * 4); GD_ = dev_->alloc(16); XT_ = dev_->alloc(PK * 4); XP_ = dev_->alloc(PK * 4);
+        IDN_ = dev_->alloc(PK * 4); GD_ = dev_->alloc(16); GD1_ = dev_->alloc(16); GD1_.as<uint32_t>()[1] = 1; XT_ = dev_->alloc(PK * 4); XP_ = dev_->alloc(PK * 4);
         GRP_ = dev_->alloc((size_t)E * 8 + 8); GOFF_ = dev_->alloc((size_t)3 * E * 8 + 8);
         for (size_t i = 0; i < PK; ++i) IDN_.as<uint32_t>()[i] = (uint32_t)i;
         if (dev_gr_) {
@@ -456,8 +456,8 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
             ws += (double)b->bytes;
         std::fprintf(stderr, "gpu: layer-major prefill in chunks of %d tokens, workspace %.2f GB at most\n", pchunk_, ws / 1e9);
     }
-    if (pchunk_ > 1 && o.spec_k > 0) {
-        plg_rows_ = std::min(pchunk_, o.spec_k + 1);
+    if (pchunk_ > 1 && (o.spec_k > 0 || g.tail_merge > 0)) {  // round 58: the tail pass needs one row
+        plg_rows_ = std::min(pchunk_, std::max(1, o.spec_k + 1));
         PLG_ = dev_->alloc((size_t)plg_rows_ * output_.rows * 4);
     }
     std::fprintf(stderr, "gpu: %s, resident weights %.2f GB, state at n_ctx %d: %.2f GB\n", dev_->name().c_str(), arena_bytes_ / 1e9,
@@ -911,7 +911,8 @@ void GpuModel::flush() {
     gr_flush_post();
     moe_service_all();
     pipe_drain();
-    dev_->flush();
+    if (bridge_) dev_->flush_bridge();
+    else dev_->flush();
     ++syncs;
     if (ecache_)
         for (auto& h : held_) ecache_->release(h.first, h.second);
@@ -1280,7 +1281,8 @@ bool GpuModel::delta_seq(int il, int nt, uint32_t prow) {
     const ArchConfig& c = cfg_;
     const int nk = c.ssm_nk, nv = c.ssm_nv, dk = c.ssm_dk, dv = c.ssm_dv, K = c.ssm_conv;
     if (!dn_seq_ok()) return false;
-    const uint32_t keep = dn_keep_ && (int)dn_keep_ < nt ? dn_keep_ : 0;  // slots written by this pass
+    // slots written by this pass (bit 31: the round 58 tail pass's two picked tokens, see keep_slot)
+    const uint32_t keep = (dn_keep_ & 0x80000000u) ? dn_keep_ : dn_keep_ && (int)dn_keep_ < nt ? dn_keep_ : 0;
     const uint32_t conv_dim = (uint32_t)(2 * nk * dk + nv * dv), vd = (uint32_t)(nv * dv);
     DnArgsH da{(uint32_t)nk, (uint32_t)dk, (uint32_t)nv, (uint32_t)dv, (uint32_t)K, 0, c.ba_grouped ? 1u : 0u,
                c.vhead_interleave ? 1u : 0u, c.ssm_a_is_log ? 1u : 0u, w.conv_b ? 1u : 0u};
@@ -2118,6 +2120,52 @@ bool GpuModel::verify_keep(const int32_t* toks, int n, int pos0, std::vector<int
     return true;
 }
 
+// round 58: a short prompt's last pass in one chunk (see GpuOpts::tail_merge). a, b: keep the
+// delta-net state after the first a (slot 0) and b (slot 1) tokens of the pass, 0: none
+bool GpuModel::tail_pass(const int32_t* toks, int n, int pos0, int a, int b) {
+    if (gopt_.tail_merge <= 0 || n < 2 || n > pchunk_ || n > gopt_.tail_merge || !chunk_ok() || trace_routing || !dn_seq_ok() ||
+        !ipool_.empty() || a < 0 || b < 0 || a > n || b > n || n >= 0x7fff || plg_rows_ < 1) {
+        return false;
+    }
+    if (keep_slots_ < 2) {
+        const ArchConfig& c = cfg_;
+        const int slots = std::max(2, plg_rows_ - 1);
+        Csave_.assign(c.n_layer, DBuf());
+        Ssave_.assign(c.n_layer, DBuf());
+        for (int il = 0; il < c.n_layer; ++il)
+            if (S_[il].host) {
+                Csave_[il] = dev_->alloc((size_t)slots * conv_[il].bytes);
+                Ssave_[il] = dev_->alloc((size_t)slots * S_[il].bytes);
+                state_bytes_ += (size_t)slots * (conv_[il].bytes + S_[il].bytes);
+            }
+        keep_slots_ = slots;
+    }
+    dn_keep_ = (a || b) ? 0x80000000u | (uint32_t)a | ((uint32_t)b << 15) : 0u;
+    logits_last_ = true;
+    struct Off { GpuModel* m; ~Off() { m->dn_keep_ = 0; m->logits_last_ = false; } } off{this};
+    prefill_chunk(toks, n, pos0, nullptr, true);
+    keep_n_ = 0;  // the slots no longer hold a verify pass
+    static bool said = false;
+    if (!said) { said = true; std::fprintf(stderr, "gpu: prompt tail in one pass (%d tokens, checkpoints after %d and %d)\n", n, a, b); }
+    return true;
+}
+
+void GpuModel::capture_kept(Snapshot& s, int slot, int pos) {
+    QE_CHECK(slot >= 0 && slot < 2 && slot < keep_slots_, "capture_kept: no slot %d", slot);
+    s.pos = pos;
+    s.delta.resize(cfg_.n_layer);
+    for (int il = 0; il < cfg_.n_layer; ++il) {
+        if (!S_[il].host) { s.delta[il].conv.clear(); s.delta[il].S.clear(); continue; }
+        const float* cv = Csave_[il].as<float>() + (size_t)slot * (conv_[il].bytes / 4);
+        const float* sv = Ssave_[il].as<float>() + (size_t)slot * (S_[il].bytes / 4);
+        s.delta[il].conv.assign(cv, cv + conv_[il].bytes / 4);
+        s.delta[il].S.assign(sv, sv + S_[il].bytes / 4);
+    }
+    // the n-gram ring is indexed by position: rows past pos are written again before they are read
+    s.eg = eg_ring_;
+    s.qring.clear();
+}
+
 void GpuModel::verify_take(int j) {
     QE_CHECK(j >= 0 && j < keep_n_ - 1 && j < keep_slots_, "verify_take: no kept state for token %d", j);
     for (int il = 0; il < cfg_.n_layer; ++il) {
@@ -2181,30 +2229,37 @@ void GpuModel::prefill_chunk(const int32_t* toks, int nt, int pos0, std::vector<
     const bool spin = gopt_.prefill_spin > 0 && nt <= gopt_.prefill_spin && !dev_->per_kernel && !dev_->spin_flush &&
                       !dev_->hold && dev_->has_events();
     if (spin) dev_->spin_flush = true;
-    struct SpinOff { Device* d; bool on; ~SpinOff() { if (on) d->spin_flush = false; } } spin_off{dev_, spin};
+    // round 58: syncs inside the chunk leave the GPU waiting at an event until the host hands over more
+    bridge_ = spin && gopt_.prefill_bridge > 0;
+    struct SpinOff { GpuModel* m; bool on; ~SpinOff() { if (on) m->dev_->spin_flush = false; m->bridge_ = false; } } spin_off{this, spin};
     for (int il = 0; il < c.n_layer; ++il) {
         prefill_layer(il, toks, nt, pos0);
         if (spin) dev_->commit();  // the GPU starts on this layer while the host encodes the next
     }
+    bridge_ = false;  // the chunk's last sync leaves nothing waiting
     const uint32_t nvoc = (uint32_t)output_.rows;
     if (want_logits) {
         if (dev_gr_) gr_pre_dev(gr_out_, PA_, false, nt);
         else norm_rows(PX_, 0, out_norm_, PA_, 0, d, nt, d, c.norm_plus_one);
-        gemm(output_, PA_, d, PLG_, 0, nvoc, nt);
+        if (logits_last_)  // round 58 tail pass: the last row's logits only (row 0 of PLG_)
+            gemm_raw(output_.type, arena_, {&offs_tab_, (uint64_t)output_.slot * 8}, {&GD1_, 0}, {&IDN_, 0}, {&IDN_, 0}, 1, nvoc,
+                     (uint32_t)output_.cols, output_.row_bytes, d, nvoc, {&PA_, (uint64_t)(nt - 1) * d * 4}, {&PLG_, 0}, 1, 1);
+        else gemm(output_, PA_, d, PLG_, 0, nvoc, nt);
     }
     flush();
     tile_ok_ = false;
     stats.tokens += (uint64_t)nt;
     if (want_logits) {
         const float* lg = PLG_.as<float>();
-        if (am) {
+        if (am && !logits_last_) {
             am->clear();
             for (int t = 0; t < nt; ++t) {
                 const float* r = lg + (size_t)t * nvoc;
                 am->push_back((int32_t)(std::max_element(r, r + nvoc) - r));
             }
         }
-        logits_.assign(lg + (size_t)(nt - 1) * nvoc, lg + (size_t)nt * nvoc);
+        const size_t lr = logits_last_ ? 0 : (size_t)(nt - 1);
+        logits_.assign(lg + lr * nvoc, lg + (lr + 1) * nvoc);
     }
 }
 

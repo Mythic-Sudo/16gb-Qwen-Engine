@@ -1378,6 +1378,22 @@ void CpuModel::take_snapshot() {
     snaps_.push_back(std::move(s));
 }
 
+// round 58: as take_snapshot, for position pos from a slot kept by tail_pass (cur_ may be past pos)
+void CpuModel::take_snapshot_kept(int slot, int pos) {
+    for (auto& o : snaps_) if (o.pos == pos) return;
+    Snapshot s;
+    if ((int)snaps_.size() + 1 > opt_.max_snapshots && !snaps_.empty()) {
+        int drop = 0, first_rep = -1, nrep = 0;
+        for (int i = 0; i < (int)snaps_.size(); ++i)
+            if ((size_t)snaps_[i].pos > prompt_end_) { if (first_rep < 0) first_rep = i; ++nrep; }
+        if (nrep >= 2 && first_rep >= 0) drop = first_rep;
+        s = std::move(snaps_[(size_t)drop]);
+        snaps_.erase(snaps_.begin() + drop);
+    }
+    capture_kept(s, slot, pos);
+    snaps_.push_back(std::move(s));
+}
+
 void CpuModel::reset_state() {
     for (auto& s : ds_) { std::fill(s.conv.begin(), s.conv.end(), 0.f); std::fill(s.S.begin(), s.S.end(), 0.f); }
     std::fill(eg_ring_.begin(), eg_ring_.end(), 0.f);
@@ -1707,7 +1723,36 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
         if (abort_ && opt_.abort_every > 0)
             for (size_t p = i0 + (size_t)opt_.abort_every; p < last; p += (size_t)opt_.abort_every) cuts.push_back({p, 4});
         std::sort(cuts.begin(), cuts.end());
-        cuts.push_back({last, 0});
+        // round 58: a short prompt whose only stop is the checkpoint before the assistant header runs as
+        // one pass, last token included; both checkpoints come from state the pass keeps (one pass has
+        // one host round trip per MoE router instead of three)
+        if (!partition_noise_ && i0 < last) {
+            size_t cp = 0;
+            bool plain = true;
+            for (const auto& ct : cuts) {
+                if (ct.second != 1 || ct.first <= i0 || cp) plain = false;
+                else cp = ct.first;
+            }
+            // the n-gram ring keeps eg_ring_n_ positions: the checkpoint's conv window must still be in it
+            const size_t win = cfg_.engram() ? (size_t)std::max(1, (cfg_.ple_convk - 1) * cfg_.ple_dil + 1) : 0;
+            if (cp && win && last + 1 - cp + win > (size_t)eg_ring_n_ + 1) plain = false;  // keep that checkpoint: run the cuts
+            if (plain && last + 1 - i0 < 0x7fff) {
+                const double tb = now_sec();
+                if (tail_pass(tokens.data() + i0, (int)(last + 1 - i0), (int)i0, cp ? (int)(cp - i0) : 0, (int)(last - i0))) {
+                    ps.batch_s += now_sec() - tb;
+                    ps.merged_tail = true;
+                    const double ts = now_sec();
+                    cur_.insert(cur_.end(), tokens.begin() + (long)i0, tokens.begin() + (long)last);
+                    if (cp) take_snapshot_kept(0, (int)cp);
+                    take_snapshot_kept(1, (int)last);
+                    cur_.push_back(tokens[last]);
+                    ps.snap_s += now_sec() - ts;
+                    i0 = last + 1;
+                    cuts.clear();
+                }
+            }
+        }
+        if (i0 <= last) cuts.push_back({last, 0});
         for (size_t c = 0; c < cuts.size(); ++c) {
             const size_t at = cuts[c].first;
             int kind = cuts[c].second;
@@ -1742,6 +1787,14 @@ PrefillStats CpuModel::prefill(const std::vector<int32_t>& tokens) {
             ecache_->demote(0.25);
             if (tw) warm_from_tail();
         }
+    }
+    if (ps.merged_tail) {  // the tail pass ran the last token and kept its checkpoint
+        spec_valid_ = false;
+        spec_cur_k_ = opt_.spec_k;
+        prompt_end_ = tokens.size();
+        io_stats();
+        ps.seconds = now_sec() - t0;
+        return ps;
     }
     // checkpoint the recurrent state just before the last prompt token: a repeated prompt and
     // the next chat turn (which diverges at or after the end of this prompt) both resume here
