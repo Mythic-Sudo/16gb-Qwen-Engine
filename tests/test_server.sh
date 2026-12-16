@@ -58,6 +58,46 @@ conv = msgs + [{"role": "assistant", "content": "", "tool_calls": [{"id": "1", "
 r = post({"messages": conv, "tools": tools})
 check(r["choices"][0]["message"]["content"] == "You said: thanks", "tool-call conversation renders")
 check(r["usage"]["prompt_tokens_details"]["cached_tokens"] > 0, "prefix reuse visible in usage")
+# tool calls: the model's <tool_call><function=..> text comes back as OpenAI tool_calls
+tools2 = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object",
+           "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}}}}]
+ask = [{"role": "system", "content": "agent"}, {"role": "user", "content": "CALL a.txt"}]
+r = post({"messages": ask, "tools": tools2})
+m0 = r["choices"][0]["message"]
+tc = m0.get("tool_calls") or []
+check(r["choices"][0]["finish_reason"] == "tool_calls", "finish_reason tool_calls")
+check(len(tc) == 1 and tc[0]["function"]["name"] == "read_file" and tc[0]["type"] == "function" and tc[0]["id"].startswith("call_"),
+      "tool call parsed: " + json.dumps(tc))
+check(len(tc) == 1 and json.loads(tc[0]["function"]["arguments"]) == {"path": "a.txt", "limit": 5}, "arguments typed by schema")
+check(m0.get("content") == "Let me check.", "content beside the call: " + repr(m0.get("content")))
+check("step by step" in m0.get("reasoning_content", ""), "reasoning with tools")
+ev = post({"messages": ask, "tools": tools2, "stream": True}, stream=True)
+chunks = [json.loads(e) for e in ev[:-1]]
+check(chunks[0]["choices"][0]["delta"].get("role") == "assistant", "first chunk names the role")
+stc = [t for ch in chunks for t in ch["choices"][0]["delta"].get("tool_calls", [])]
+check(len(stc) == 1 and stc[0]["index"] == 0 and json.loads(stc[0]["function"]["arguments"])["path"] == "a.txt", "streamed tool call")
+check(chunks[-1]["choices"][0]["finish_reason"] == "tool_calls", "streamed finish_reason tool_calls")
+check("<tool_call>" not in "".join(ch["choices"][0]["delta"].get("content", "") for ch in chunks), "no call markup in streamed content")
+r = post({"messages": ask, "tools": tools2, "tool_choice": "none"})
+check("<tool_call>" in r["choices"][0]["message"]["content"] and not r["choices"][0]["message"].get("tool_calls"), "tool_choice none leaves text")
+first_prompt = r["usage"]["prompt_tokens"]
+turn2 = ask + [{"role": "assistant", "content": m0.get("content"), "reasoning_content": m0.get("reasoning_content"), "tool_calls": tc},
+               {"role": "tool", "tool_call_id": tc[0]["id"] if tc else "x", "content": "file body"}]
+r = post({"messages": turn2, "tools": tools2})
+check(r["choices"][0]["message"]["content"] == "Tool said: file body", "tool result turn: " + repr(r["choices"][0]["message"]["content"]))
+check(r["usage"]["prompt_tokens_details"]["cached_tokens"] >= first_prompt - 1, "agent turn reuses the earlier prompt (%d of %d)" %
+      (r["usage"]["prompt_tokens_details"]["cached_tokens"], first_prompt))
+r = post({"messages": msgs, "reasoning_effort": "none"})
+check("reasoning_content" not in r["choices"][0]["message"], "reasoning_effort none gives no reasoning")
+r = post({"messages": [{"role": "developer", "content": "d"}, {"role": "user", "content": [{"type": "text", "text": "parts"}]}]})
+check(r["choices"][0]["message"]["content"] == "You said: parts", "developer role and content parts")
+for bad, what in (({"messages": msgs, "reasoning_effort": "huge"}, "bad reasoning_effort"),
+                  ({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}, "image part"),
+                  ({"messages": [{"role": "wizard", "content": "x"}]}, "unknown role")):
+    try:
+        post(bad); check(False, what + " rejected")
+    except urllib.error.HTTPError as e:
+        check(e.code == 400, what + " gives 400")
 try:
     urllib.request.urlopen(urllib.request.Request(base + "/v1/chat/completions", data=b"{bad", headers={}))
     check(False, "bad JSON rejected")

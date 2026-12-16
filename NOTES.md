@@ -170,9 +170,15 @@ library. Python is used for tooling and tests only.
 - Sizing a cache from a measured peak instead of a sum of estimates: general capacity-planning
   practice; own code.
 
+- Rendering prompts exactly as the model's own chat template does, read from the GGUF metadata and
+  reimplemented in C++ (the template is model data, a format spec); jinja2 renders it only in a test.
+- Asking the OS scheduler for the interactive service class on latency-critical threads (--qos 1):
+  Apple's documented pthread QoS API; own code.
+- Typing tool-call arguments by the tool's JSON schema: general practice for function calling; own code.
+
 ## Assumptions (to be checked against the round 1 dump)
 
-- The chat template is ChatML with `<think>` blocks and Qwen3-style `<tool_call>` text.
+- The chat template is ChatML with `<think>` blocks and Qwen3-style `<tool_call>` text. (Round 51: replaced by the GGUF's own template, see src/chat.cpp.)
 - The pre-tokenizer is the Qwen2 pattern. If `tokenizer.ggml.pre` names a qwen3 variant, letters
   also absorb combining marks. Round 1's reference ids check this on the real vocabulary.
 - The architecture tables in LIMITS.md are assumptions until `dump.json` arrives.

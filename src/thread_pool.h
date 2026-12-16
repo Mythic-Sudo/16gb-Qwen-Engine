@@ -1,5 +1,6 @@
 // Minimal persistent thread pool with a blocking parallel_for. Original code.
 #pragma once
+#include "common.h"
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -13,7 +14,7 @@ class ThreadPool {
 public:
     explicit ThreadPool(int n) {
         if (n < 1) n = 1;
-        for (int i = 1; i < n; ++i) workers_.emplace_back([this, i] { loop(i); });
+        for (int i = 1; i < n; ++i) workers_.emplace_back([this, i] { apply_thread_qos(); loop(i); });
         n_ = n;
     }
     ~ThreadPool() {

@@ -1,9 +1,12 @@
-// Chat prompt rendering and streamed-output splitting (reasoning vs content). Original code.
-// ASSUMPTION (round 1): Qwen ChatML layout with <think> blocks and <tool_call> text. Round 2 checks
-// it against tokenizer.chat_template from the real GGUF and adjusts.
+// Chat prompt rendering, streamed-output splitting (reasoning vs content) and tool-call parsing.
+// Original code. The layout follows the model's own chat template (tokenizer.chat_template in the
+// GGUF, read in round 8): a system block that states the reasoning effort, optional tool schemas,
+// <tool_call><function=..><parameter=..> calls, a separate "tool" role, and a generation prompt that
+// opens the think block. The template is a format spec; this is a C++ reimplementation of it.
 #pragma once
 #include "json.h"
 #include <string>
+#include <vector>
 
 namespace qe {
 
@@ -12,9 +15,28 @@ struct ChatFormat {
     std::string think_open = "<think>", think_close = "</think>";
 };
 
-// messages: OpenAI array; tools: OpenAI "tools" array or null.
-// enable_thinking=false pre-fills an empty think block so the model answers directly.
-std::string render_chat(const ChatFormat& f, const JValue& messages, const JValue* tools, bool enable_thinking);
+struct ChatOptions {
+    std::string effort = "high";   // xhigh, high, low or off (off: empty think block, answer directly)
+    bool preserve_thinking = true; // keep earlier turns' reasoning in the prompt (template default)
+};
+
+// One piece of the rendered prompt. Template text (special=true) may hold control tokens such as
+// <|im_start|>; message data (special=false) is tokenized as plain text, so a message can never
+// smuggle in a control token.
+struct ChatSeg {
+    std::string text;
+    bool special;
+};
+
+// messages: OpenAI array; tools: OpenAI "tools" array or null. Returns false with *err on input
+// the template rejects (unknown role, unsupported content part).
+bool render_chat(const ChatFormat& f, const JValue& messages, const JValue* tools, const ChatOptions& o,
+                 std::vector<ChatSeg>* out, std::string* err);
+std::string join_segs(const std::vector<ChatSeg>& s);
+
+// JSON text as Python's json.dumps(ensure_ascii=False) writes it (", " and ": " separators), which
+// is what the template's tojson filter produces.
+std::string py_json(const JValue& v);
 
 // Incremental splitter: feed decoded text, get reasoning / content deltas. Tags split across
 // tokens are held back until they can be decided.
@@ -32,6 +54,30 @@ private:
     bool seen_close_ = false;
     bool strip_nl_ = false;
     std::string pending_;
+};
+
+struct ToolCall {
+    std::string id, name, arguments;  // arguments: compact JSON object text
+};
+
+// Pulls <tool_call>...</tool_call> blocks out of the content stream. Text outside the blocks passes
+// through; a tail that could start a block is held back. Both the model's own format
+// (<function=name><parameter=p>value</parameter></function>) and a JSON body {"name","arguments"}
+// are read. Parameter values become JSON by the tool's schema type (strings stay strings).
+class ToolCallParser {
+public:
+    explicit ToolCallParser(const JValue* tools) : tools_(tools) {}
+    void feed(const std::string& text, std::string* content, std::vector<ToolCall>* calls);
+    void flush(std::string* content, std::vector<ToolCall>* calls);  // an unfinished block comes back as text
+    int count() const { return n_calls_; }
+
+private:
+    bool parse_block(const std::string& body, ToolCall* c) const;
+    const JValue* param_schema(const std::string& fn, const std::string& param) const;
+    const JValue* tools_;
+    std::string pending_;
+    bool in_call_ = false;
+    int n_calls_ = 0;
 };
 
 }  // namespace qe

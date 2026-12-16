@@ -1165,6 +1165,8 @@ static int cmd_mtp_test(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc < 3) { usage(); return 1; }
+    thread_qos_level() = std::atoi(arg_after(argc, argv, "--qos", "0").c_str());
+    apply_thread_qos();
     std::string c = argv[1];
     if (c == "info") return cmd_info(argc, argv);
     if (c == "tensors") return cmd_tensors(argc, argv);

@@ -25,6 +25,8 @@ public:
     virtual std::string name() const = 0;
     virtual int context_size() const = 0;
     virtual std::vector<int32_t> tokenize(const std::string& text) = 0;  // special tokens parsed
+    // message data: control tokens are not parsed (a message cannot become <|im_end|>)
+    virtual std::vector<int32_t> tokenize_plain(const std::string& text) { return tokenize(text); }
     virtual std::string token_text(int32_t tok) = 0;                     // UTF-8 bytes (may be partial)
     virtual bool is_eog(int32_t tok) = 0;                                // end of generation
     // Make the engine state equal to `tokens` (reusing the longest cached prefix) and compute

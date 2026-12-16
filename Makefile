@@ -117,3 +117,6 @@ clean:
 
 build/cache_sim: tools/cache_sim.cpp src/expert_cache.cpp src/expert_cache.h src/io_pool.cpp | build
 	$(CXX) $(CXXFLAGS) -Isrc tools/cache_sim.cpp src/expert_cache.cpp src/io_pool.cpp -o $@ $(LDFLAGS)
+
+build/chat_render: tests/chat_render.cpp src/chat.cpp src/json.cpp src/chat.h src/json.h | build
+	$(CXX) $(CXXFLAGS) -Isrc tests/chat_render.cpp src/chat.cpp src/json.cpp -o $@

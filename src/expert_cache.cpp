@@ -133,7 +133,7 @@ ExpertCache::ExpertCache(const FileSet* files, std::vector<std::vector<std::vect
         }
         QE_CHECK(o <= class_bytes[(size_t)layer_cls_[l]], "expert of layer %zu (%llu bytes) does not fit its slot class", l, (unsigned long long)o);
     }
-    for (int i = 0; i < std::max(1, io_threads); ++i) io_.emplace_back([this] { io_loop(); });
+    for (int i = 0; i < std::max(1, io_threads); ++i) io_.emplace_back([this] { apply_thread_qos(); io_loop(); });
 }
 
 ExpertCache::~ExpertCache() {

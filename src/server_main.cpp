@@ -45,16 +45,24 @@ public:
         while (k < tokens.size() && k < state_.size() && tokens[k] == state_[k]) ++k;
         s.reused_tokens = (int)k;
         state_ = tokens;
-        // reply: think block unless the prompt pre-closed it, then echo the last user line
+        // reply: reasoning unless the prompt pre-closed the think block (the prompt opens it), then
+        // echo the last user line; "CALL ..." asks for a tool call; after a tool result, echo it
         std::string prompt;
         for (auto t : tokens) prompt += vocab_[(size_t)t];
-        size_t u = prompt.rfind("<|im_start|>user\n");
-        std::string last = u == std::string::npos ? "" : prompt.substr(u + 17);
+        size_t a = prompt.rfind("<|im_start|>assistant\n");
+        size_t b = a == std::string::npos ? std::string::npos : prompt.rfind("<|im_start|>", a == 0 ? 0 : a - 1);
+        std::string block = b == std::string::npos ? "" : prompt.substr(b + 12, a - b - 12);
+        size_t nl = block.find('\n');
+        std::string role = block.substr(0, nl), last = nl == std::string::npos ? "" : block.substr(nl + 1);
         size_t e = last.find("<|im_end|>");
         if (e != std::string::npos) last.resize(e);
-        bool prefilled_think = prompt.size() >= 19 && prompt.compare(prompt.size() - 19, 19, "<think>\n\n</think>\n\n") == 0;
-        reply_ = (prefilled_think ? "" : "<think>\nThe user said something. Let me think about it carefully step by step.\n</think>\n\n") +
-                 std::string("You said: ") + last;
+        while (!last.empty() && last.back() == '\n') last.pop_back();
+        bool closed = prompt.size() >= 8 && prompt.compare(prompt.size() - 8, 8, "</think>") == 0;
+        std::string answer = role == "tool" ? "Tool said: " + last : "You said: " + last;
+        if (role != "tool" && last.compare(0, 5, "CALL ") == 0)
+            answer = "Let me check.<tool_call>\n<function=read_file>\n<parameter=path>\n" + last.substr(5) +
+                     "\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>";
+        reply_ = (closed ? "" : "The user said something. Let me think about it carefully step by step.</think>") + answer;
         replay_ = tokenize(reply_);
         pos_ = 0;
         return s;
@@ -121,6 +129,36 @@ static size_t utf8_complete(const std::string& s) {
     return n;
 }
 
+// OpenAI reasoning_effort words to the template's efforts
+static bool map_effort(const std::string& e, std::string* out) {
+    if (e == "none" || e == "minimal" || e == "off") *out = "off";
+    else if (e == "low") *out = "low";
+    else if (e == "medium" || e == "high") *out = "high";
+    else if (e == "xhigh" || e == "max") *out = "xhigh";
+    else return false;
+    return true;
+}
+
+// Replace bytes that are not valid UTF-8 with U+FFFD (a stray byte token would break JSON clients).
+static std::string utf8_clean(const std::string& s) {
+    std::string r;
+    r.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        bool ok = n > 0 && i + n <= s.size();
+        for (size_t k = 1; ok && k < n; ++k) ok = ((unsigned char)s[i + k] & 0xC0) == 0x80;
+        if (ok && n > 1) {  // no overlong forms or surrogates
+            uint32_t cp = n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
+            for (size_t k = 1; k < n; ++k) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
+            ok = (n == 2 && cp >= 0x80) || (n == 3 && cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF)) || (n == 4 && cp >= 0x10000 && cp <= 0x10FFFF);
+        }
+        if (ok) { r.append(s, i, n); i += n; }
+        else { r += "\xEF\xBF\xBD"; ++i; }
+    }
+    return r;
+}
+
 static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, const HttpRequest& req, HttpWriter& w) {
     JValue body;
     std::string err;
@@ -129,34 +167,58 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     if (!msgs || msgs->kind != JValue::ARR || msgs->a.empty()) return send_error(w, 400, "messages must be a non-empty array");
     bool stream = body.get_bool("stream", false);
     int max_tokens = (int)body.get_num("max_tokens", body.get_num("max_completion_tokens", cfg.default_max_tokens));
+    if (max_tokens <= 0) max_tokens = cfg.default_max_tokens;
     SampleParams sp;
     sp.temperature = (float)body.get_num("temperature", 0.0);
     sp.top_p = (float)body.get_num("top_p", 1.0);
     sp.top_k = (int)body.get_num("top_k", 0);
     sp.seed = (uint64_t)body.get_num("seed", 0);
-    // thinking controls: thinking_budget_tokens (top level or inside chat_template_kwargs), enable_thinking
+    // thinking controls: reasoning_effort (OpenAI words or the template's), enable_thinking,
+    // thinking_budget_tokens (top level, in chat_template_kwargs, or thinking.budget_tokens)
+    ChatOptions co;
     int think_budget = (int)body.get_num("thinking_budget_tokens", -1);
     bool enable_thinking = true;
+    std::string effort_in = body.get_str("reasoning_effort");
+    if (const JValue* r = body.get("reasoning"))  // {"effort": "..."} (Responses-style)
+        if (r->kind == JValue::OBJ && effort_in.empty()) effort_in = r->get_str("effort");
     if (const JValue* kw = body.get("chat_template_kwargs")) {
         enable_thinking = kw->get_bool("enable_thinking", true);
         think_budget = (int)kw->get_num("thinking_budget_tokens", think_budget);
+        co.preserve_thinking = kw->get_bool("preserve_thinking", true);
+        if (!kw->get_str("reasoning_effort").empty()) effort_in = kw->get_str("reasoning_effort");
     }
     if (const JValue* th = body.get("thinking")) {  // {"type":"enabled","budget_tokens":N}
-        if (th->get_str("type") == "disabled") enable_thinking = false;
-        think_budget = (int)th->get_num("budget_tokens", think_budget);
+        if (th->kind == JValue::OBJ) {
+            if (th->get_str("type") == "disabled") enable_thinking = false;
+            think_budget = (int)th->get_num("budget_tokens", think_budget);
+        }
     }
-    if (think_budget == 0) enable_thinking = false;
+    if (!effort_in.empty() && !map_effort(effort_in, &co.effort))
+        return send_error(w, 400, "unknown reasoning_effort '" + effort_in + "' (none, low, medium, high, xhigh)");
+    if (think_budget == 0 || !enable_thinking) co.effort = "off";
     std::vector<std::string> stops;
     if (const JValue* st = body.get("stop")) {
         if (st->kind == JValue::STR) stops.push_back(st->s);
-        for (auto& x : st->a) if (x.kind == JValue::STR) stops.push_back(x.s);
+        for (auto& x : st->a) if (x.kind == JValue::STR && !x.s.empty()) stops.push_back(x.s);
     }
+    // tools: tool_choice "none" leaves calls as text; "auto", "required" and a named function all
+    // let the model call (decoding is not constrained)
+    const JValue* tools = body.get("tools");
+    if (tools && (tools->kind != JValue::ARR || tools->a.empty())) tools = nullptr;
+    bool parse_tools = tools != nullptr;
+    if (const JValue* tc = body.get("tool_choice"))
+        if (tc->kind == JValue::STR && tc->s == "none") parse_tools = false;
     ChatFormat fmt;
-    std::string prompt = render_chat(fmt, *msgs, body.get("tools"), enable_thinking);
+    std::vector<ChatSeg> segs;
+    if (!render_chat(fmt, *msgs, tools, co, &segs, &err)) return send_error(w, 400, err);
 
     std::lock_guard<std::mutex> lk(gen_mu);  // single user: serialize generations
     double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    std::vector<int32_t> toks = be.tokenize(prompt);
+    std::vector<int32_t> toks;
+    for (auto& sg : segs) {
+        std::vector<int32_t> t = sg.special ? be.tokenize(sg.text) : be.tokenize_plain(sg.text);
+        toks.insert(toks.end(), t.begin(), t.end());
+    }
     if ((int)toks.size() + 1 > be.context_size()) return send_error(w, 400, "prompt exceeds the context window");
     max_tokens = std::min(max_tokens, be.context_size() - (int)toks.size());
     PrefillStats ps = be.prefill(toks);
@@ -165,33 +227,81 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     long created = (long)std::time(nullptr);
     if (stream) w.start_sse();
 
-    auto chunk = [&](const std::string& reasoning, const std::string& content, const char* finish) {
+    auto base_chunk = [&]() {
         JValue c = JValue::obj();
         c.set("id", JValue::str(id));
         c.set("object", JValue::str("chat.completion.chunk"));
         c.set("created", JValue::num((double)created));
         c.set("model", JValue::str(cfg.model_name));
+        return c;
+    };
+    auto call_json = [](const ToolCall& tc, int index, bool with_index) {
+        JValue j = JValue::obj(), fn = JValue::obj();
+        if (with_index) j.set("index", JValue::num(index));
+        j.set("id", JValue::str(tc.id));
+        j.set("type", JValue::str("function"));
+        fn.set("name", JValue::str(tc.name));
+        fn.set("arguments", JValue::str(tc.arguments));
+        j.set("function", fn);
+        return j;
+    };
+    int n_calls_sent = 0;
+    auto chunk = [&](const std::string& reasoning, const std::string& content, const std::vector<ToolCall>& calls, bool role) {
+        JValue c = base_chunk();
         JValue choice = JValue::obj(), delta = JValue::obj();
         choice.set("index", JValue::num(0));
+        if (role) delta.set("role", JValue::str("assistant"));
         if (!reasoning.empty()) delta.set("reasoning_content", JValue::str(reasoning));
         if (!content.empty()) delta.set("content", JValue::str(content));
+        if (!calls.empty()) {
+            JValue arr = JValue::arr();
+            for (auto& tc : calls) arr.push(call_json(tc, n_calls_sent++, true));
+            delta.set("tool_calls", arr);
+        }
         choice.set("delta", delta);
-        choice.set("finish_reason", finish ? JValue::str(finish) : JValue());
+        choice.set("finish_reason", JValue());
         JValue arr = JValue::arr();
         arr.push(choice);
         c.set("choices", arr);
         w.send_event(c.dump());
     };
+    if (stream) chunk("", "", {}, true);  // first chunk names the role, as OpenAI's does
 
-    // the prompt ends inside a think block when thinking is on and the template opened it; here the
-    // model opens it itself, so start outside
-    ThinkSplitter split(fmt, false);
+    // the prompt ends inside the think block the template opened (or after an empty one when
+    // thinking is off)
+    ThinkSplitter split(fmt, co.effort != "off");
+    ToolCallParser tparse(tools);
     std::string all_reasoning, all_content, bytes_pending, held;
+    std::vector<ToolCall> all_calls;
     int n_gen = 0, n_think = 0;
     const char* finish = "length";
     std::vector<int32_t> forced;
-    if (think_budget > 0) forced = be.tokenize("\n" + fmt.think_close + "\n\n");
+    if (think_budget > 0) forced = be.tokenize(fmt.think_close);
     size_t forced_pos = SIZE_MAX;
+    // visible text after the reasoning: tool calls out first, then stop strings
+    auto visible = [&](std::string c, std::vector<ToolCall>* calls, bool* stopped, bool last) {
+        if (parse_tools) {
+            std::string out;
+            tparse.feed(c, &out, calls);
+            if (last) tparse.flush(&out, calls);
+            c.swap(out);
+        }
+        if (stops.empty()) return c;
+        held += c;
+        c.clear();
+        for (auto& s : stops) {
+            size_t p = held.find(s);
+            if (p != std::string::npos) { c = held.substr(0, p); held.clear(); *stopped = true; return c; }
+        }
+        size_t keep = 0;
+        if (!last)
+            for (auto& s : stops)
+                for (size_t k = std::min(held.size(), s.size() - 1); k > keep; --k)
+                    if (held.compare(held.size() - k, k, s, 0, k) == 0) { keep = k; break; }
+        c = held.substr(0, held.size() - keep);
+        held.erase(0, held.size() - keep);
+        return c;
+    };
     while (n_gen < max_tokens) {
         int32_t tok;
         if (forced_pos < forced.size()) tok = forced[forced_pos++];
@@ -203,52 +313,42 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         ++n_gen;
         bytes_pending += be.token_text(tok);
         size_t ok = utf8_complete(bytes_pending);
-        std::string piece = bytes_pending.substr(0, ok);
+        std::string piece = utf8_clean(bytes_pending.substr(0, ok));
         bytes_pending.erase(0, ok);
         std::string r, c;
         split.feed(piece, &r, &c);
         if (split.in_think()) ++n_think;
         if (think_budget > 0 && split.in_think() && n_think >= think_budget && forced_pos == SIZE_MAX) forced_pos = 0;
-        // stop strings apply to visible content; hold back any tail that could start a stop string
         bool stopped = false;
-        if (!stops.empty()) {
-            held += c;
-            c.clear();
-            for (auto& s : stops) {
-                size_t p = held.find(s);
-                if (p != std::string::npos) { c = held.substr(0, p); held.clear(); stopped = true; break; }
-            }
-            if (!stopped) {
-                size_t keep = 0;
-                for (auto& s : stops)
-                    for (size_t k = std::min(held.size(), s.size() - 1); k > keep; --k)
-                        if (held.compare(held.size() - k, k, s, 0, k) == 0) { keep = k; break; }
-                c = held.substr(0, held.size() - keep);
-                held.erase(0, held.size() - keep);
-            }
-        }
+        std::vector<ToolCall> calls;
+        c = visible(c, &calls, &stopped, false);
         all_reasoning += r;
         all_content += c;
-        if (stream && (!r.empty() || !c.empty())) chunk(r, c, nullptr);
+        all_calls.insert(all_calls.end(), calls.begin(), calls.end());
+        if (stream && (!r.empty() || !c.empty() || !calls.empty())) chunk(r, c, calls, false);
         if (stream && !w.alive()) return;  // client went away
         if (stopped) { finish = "stop"; break; }
     }
     {
         std::string r, c;
-        split.feed(bytes_pending, &r, &c);
+        split.feed(utf8_clean(bytes_pending), &r, &c);
         split.flush(&r, &c);
-        if (finish != std::string("stop") || held.empty()) c = held + c;
+        bool stopped = false;
+        std::vector<ToolCall> calls;
+        c = visible(c, &calls, &stopped, true);
         all_reasoning += r;
         all_content += c;
-        if (stream && (!r.empty() || !c.empty())) chunk(r, c, nullptr);
+        all_calls.insert(all_calls.end(), calls.begin(), calls.end());
+        if (stream && (!r.empty() || !c.empty() || !calls.empty())) chunk(r, c, calls, false);
     }
+    if (!all_calls.empty() && finish == std::string("stop")) finish = "tool_calls";
     double t_end = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     double ttft = (t_first > 0 ? t_first : t_end) - t0;
     double decode_s = t_first > 0 ? t_end - t_first : 0;
-    std::fprintf(stderr, "[qe-server] prompt %d (reused %d) ttft %.3fs prefill %.1f t/s | gen %d tok %.2f t/s | finish %s\n",
+    std::fprintf(stderr, "[qe-server] prompt %d (reused %d) ttft %.3fs prefill %.1f t/s | gen %d tok %.2f t/s | %d tool calls | finish %s\n",
                  ps.prompt_tokens, ps.reused_tokens, ttft,
                  ps.seconds > 0 ? (ps.prompt_tokens - ps.reused_tokens) / ps.seconds : 0.0, n_gen,
-                 decode_s > 0 && n_gen > 1 ? (n_gen - 1) / decode_s : 0.0, finish);
+                 decode_s > 0 && n_gen > 1 ? (n_gen - 1) / decode_s : 0.0, (int)all_calls.size(), finish);
     JValue usage = JValue::obj();
     usage.set("prompt_tokens", JValue::num(ps.prompt_tokens));
     usage.set("completion_tokens", JValue::num(n_gen));
@@ -256,15 +356,16 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     JValue details = JValue::obj();
     details.set("cached_tokens", JValue::num(ps.reused_tokens));
     usage.set("prompt_tokens_details", details);
+    JValue cdetails = JValue::obj();
+    cdetails.set("reasoning_tokens", JValue::num(n_think));
+    usage.set("completion_tokens_details", cdetails);
     JValue timings = JValue::obj();
     timings.set("ttft_s", JValue::num(ttft));
+    timings.set("prompt_n", JValue::num(ps.prompt_tokens - ps.reused_tokens));
+    timings.set("cached_n", JValue::num(ps.reused_tokens));
     timings.set("decode_tps", JValue::num(decode_s > 0 && n_gen > 1 ? (n_gen - 1) / decode_s : 0.0));
     if (stream) {
-        JValue c = JValue::obj();
-        c.set("id", JValue::str(id));
-        c.set("object", JValue::str("chat.completion.chunk"));
-        c.set("created", JValue::num((double)created));
-        c.set("model", JValue::str(cfg.model_name));
+        JValue c = base_chunk();
         JValue choice = JValue::obj();
         choice.set("index", JValue::num(0));
         choice.set("delta", JValue::obj());
@@ -285,8 +386,13 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     resp.set("model", JValue::str(cfg.model_name));
     JValue msg = JValue::obj();
     msg.set("role", JValue::str("assistant"));
-    msg.set("content", JValue::str(all_content));
+    msg.set("content", all_content.empty() && !all_calls.empty() ? JValue() : JValue::str(all_content));
     if (!all_reasoning.empty()) msg.set("reasoning_content", JValue::str(all_reasoning));
+    if (!all_calls.empty()) {
+        JValue arr = JValue::arr();
+        for (size_t i = 0; i < all_calls.size(); ++i) arr.push(call_json(all_calls[i], (int)i, false));
+        msg.set("tool_calls", arr);
+    }
     JValue choice = JValue::obj();
     choice.set("index", JValue::num(0));
     choice.set("message", msg);
@@ -390,8 +496,10 @@ int main(int argc, char** argv) {
         else if (a == "--sync-mode") gopt.sync_mode = std::atoi(next().c_str());
         else if (a == "--release-ws") gopt.release_ws = true;
         else if (a == "--prompt-stream") copt.prompt_stream = std::atoi(next().c_str());
-        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm -1|0|N] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N]\n", a.c_str()); return 1; }
+        else if (a == "--qos") thread_qos_level() = std::atoi(next().c_str());
+        else { std::fprintf(stderr, "unknown flag %s\nusage: qe-server [--stub] [-m model.gguf] [--port 8095] [--host 127.0.0.1] [--model-name mac-mini-local] [--threads N] [--ctx N] [--map f] [--allow-unmapped] [--f32-kv] [--expert-cache-gb G|auto] [--mem-budget-gb 10] [--gpu|--cpu] [--attn-chunk N] [--gemv-sg N] [--prefill-chunk 1024] [--no-seq-kernels] [--no-tile-gemm] [--no-tensor-gemm] [--tensor-gemm-min 32] [--no-tensor-attn] [--attn-tgs 256] [--host-gr] [--commit-every 48] [--concurrent] [--no-fast-q6k] [--no-fast-q8] [--no-fuse-gr] [--event-moe] [--pipe-moe 0|1|2] [--super-chunk 8192] [--moe-span 4096] [--no-mma-decode] [--dec-splits 256|0] [--dec-kernel 1..13] [--no-few-gemm] [--no-wide-norm] [--gemv1-rows 4096] [--no-flash-attn] [--flash-chunk 2048] [--mma-attn 8|4|0] [--no-dn-reg] [--tile-shape 1|2|0] [--no-overlap-io] [--spec 0] [--spec-keep 1|0] [--no-prefetch] [--no-page-cache] [--io-threads 8] [--io-piece-kb 512] [--prefetch-k 4] [--prefetch2 0] [--prefetch-p 0] [--cache-classes 3] [--prefetch-queue 2] [--no-prefill-demote] [--tail-warm -1|0|N] [--prompt-stream 0|1] [--tensor-gemm2 0|N] [--eg-parallel 1|0] [--eg-readers 32|0] [--attm 0..4] [--sync-mode 2|1|0] [--qos 0|1] [--release-ws] [--qsa 0|1] [--qsa-var 0..31] [--qsa-topk N]\n", a.c_str()); return 1; }
     }
+    apply_thread_qos();
     std::unique_ptr<Device> dev;  // declared before the backend: destroyed after it
     std::unique_ptr<Backend> be;
     if (stub || model.empty()) {

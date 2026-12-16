@@ -68,6 +68,7 @@ public:
     std::string name() const override { return "cpu-reference"; }
     int context_size() const override { return opt_.n_ctx; }
     std::vector<int32_t> tokenize(const std::string& text) override { return tok_.encode(text, true); }
+    std::vector<int32_t> tokenize_plain(const std::string& text) override { return tok_.encode(text, false); }
     std::string token_text(int32_t t) override { return tok_.token_bytes(t); }
     bool is_eog(int32_t t) override { return tok_.is_eog(t); }
     PrefillStats prefill(const std::vector<int32_t>& tokens) override;

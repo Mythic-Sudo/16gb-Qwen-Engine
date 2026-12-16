@@ -637,6 +637,30 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 131 (round 51, the final round; unmeasured on Metal when written)
+
+- Round 50 measured (true defaults): 64k depth, 384 real tokens 21.4 / 21.7 t/s (46.7 ms: busy 33.9,
+  reads 11.1); kernel 13 21.8, F32 routers 21.9; after a real 60k prompt 20.4 (round 49: 18.9);
+  after a real 16k prompt 26.1; prompt 60k 405, 16k 567, 2.5k 458 t/s; agent turns +300 3.04 s,
+  +2000 7.76 s; peak 9.43 GB; ppl 2.74 (nll 1.0082, same); kernel 13 and bf16 routers logits
+  bit-identical at 64k. Server: cold 3.6k prompt 559 / 585 t/s, decode 28.5 / 33.4 t/s, but the warm
+  follow-up reused 0 tokens.
+- Reading: rounds 44 to 48 gave 24.3 to 24.9 t/s at 64k depth with 8 guesses; round 50 used 4
+  (reads 11.1 ms against 6.6 to 8.0). After a real 60k prompt 4 and 8 tie (round 49). Round 51 times
+  both on the same 512 tokens as round 44.
+- Server findings: the prompt did not follow the model's template (no reasoning-effort line, JSON
+  tool format instead of <function=..><parameter=..>, tool results as user turns, the think block
+  not opened by the prompt), tool calls came back as text, and the warm follow-up diverged inside
+  the assistant header where no checkpoint sat. Fixed: the renderer now follows the GGUF template
+  (10 of 10 cases identical to jinja2), message text is tokenized without control tokens, tool calls
+  are parsed into tool_calls (streamed and plain, schema-typed arguments), stray non-UTF-8 bytes
+  become U+FFFD. Toy model through qe-server (CPU): turn 2 reused 1291 of 1292 prompt tokens,
+  turn 3 1346 of 1347.
+- M6 (Apple: 12-core CPU with 2 super, 4 performance, 6 efficiency cores; 12-core GPU with neural
+  accelerators; 153.6 GB/s at 16 GB): `--qos 1` (interactive class for decode, IO and worker
+  threads); `--io-threads 16` timed after a real 16k prompt. Decode attention reads 655 MB at 64k at
+  about 79 GB/s, half the memory bandwidth; no new attention kernel in this round.
+
 ## Iteration 130 (round 50, the final round, unmeasured on Metal when written)
 
 - Round 49 measured: real 60k prompt, 6.5 GB cache and 8 guesses: prompt 405 t/s, decode after it

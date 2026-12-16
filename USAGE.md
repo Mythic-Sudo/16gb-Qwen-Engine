@@ -39,6 +39,15 @@ Metal run compared with the CPU engine, reference ids on Metal, decode t/s at de
 peak RSS, an expert cache sweep, a real 2k-token prompt and a server TTFT test. Prints a summary
 table and packs `results/round2_<host>_<time>.tar.gz`. `QUICK=1` for about 15 minutes.
 
+## Round 51 run (the final round: M6 options, agent-ready server)
+
+    ./run_round51.sh /path/to/model-00001-of-00002.gguf
+
+About 16 minutes (estimate). Builds, runs the kernel, server and chat-template tests, times 4 vs 8
+next-layer guesses, `--qos 1` and kernel 13 at 64k depth, 16 IO threads after a real 16k prompt,
+the real 60k prompt with agent turns, a coding-agent loop through qe-server
+(`tests/test_agent.py`) and the server benchmark. Paste `results/round51_*/summary.txt` back.
+
 ## Daily use (defaults after round 50)
 
     ./build/qe-server -m /path/to/model-00001-of-00002.gguf      # port 8095, model mac-mini-local
@@ -538,11 +547,24 @@ prompt (cold, then warm). Packs `results/round3_<host>_<time>.tar.gz`. `QUICK=1`
     build/qe-server --stub [--port 8095]     protocol-only backend for client testing
 
 Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE or not).
-Request fields: `messages`, `stream`, `max_tokens` / `max_completion_tokens`, `temperature`,
-`top_p`, `top_k`, `seed`, `stop`, `tools` (rendered into the prompt; tool calls come back as text),
-`thinking_budget_tokens` (top level, in `chat_template_kwargs`, or `thinking.budget_tokens`),
-`chat_template_kwargs.enable_thinking`. Reasoning streams as `reasoning_content`. The last chunk
-carries `usage` (with `prompt_tokens_details.cached_tokens`) and `timings`.
+Request fields: `messages` (roles system, developer, user, assistant, tool; content as a string or
+text parts), `stream`, `stream_options`, `max_tokens` / `max_completion_tokens`, `temperature`,
+`top_p`, `top_k`, `seed`, `stop`, `tools`, `tool_choice` (`none` leaves calls as text; other values
+let the model call, decoding is not constrained), `reasoning_effort` (`none`/`minimal` = off, `low`,
+`medium`/`high` = high, `xhigh`), `thinking_budget_tokens` (top level, in `chat_template_kwargs`,
+or `thinking.budget_tokens`), `chat_template_kwargs.enable_thinking` and `.preserve_thinking`.
+
+Round 51: the prompt follows the model's own chat template (system line "Reasoning effort is set
+to ...", tool schemas, `<tool_call><function=..><parameter=..>` calls, a `tool` role, a generation
+prompt that opens the think block); `tests/test_chat_template.py` checks it against the template
+rendered by jinja2. Message text is tokenized without control tokens. Reasoning streams as
+`reasoning_content`; tool calls come back as OpenAI `tool_calls` (one delta per finished call when
+streaming) with `finish_reason` `tool_calls`; arguments are typed by each tool's JSON schema. Send
+the assistant turn back with its `reasoning_content` and `tool_calls` and the next request reuses
+the whole earlier prompt (`usage.prompt_tokens_details.cached_tokens`); without the reasoning it
+reuses everything up to that turn. The last chunk carries `usage` and `timings`.
+Agent setup (Pi or any OpenAI-compatible agent): base URL `http://127.0.0.1:8095/v1`, model
+`mac-mini-local`, any API key.
 
 `-m` runs the Metal engine on the Mac (`--cpu` for the reference engine). Extra flags: `--threads N`, `--expert-cache-gb G`, `--ctx N`, `--f32-kv`, `--map file`.
 

@@ -7,6 +7,9 @@
 #include <cstring>
 #include <string>
 #include <chrono>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 #define QE_CHECK(cond, ...)                                                    \
     do {                                                                       \
@@ -20,6 +23,16 @@
     } while (0)
 
 namespace qe {
+
+// round 51 (M6: 2 super, 4 performance and 6 efficiency CPU cores): threads that sit on the decode
+// path ask macOS for the interactive service class, which keeps them off the efficiency cores.
+// Scheduling only; the arithmetic is unchanged. Set from --qos (0 off, 1 on).
+inline int& thread_qos_level() { static int v = 0; return v; }
+inline void apply_thread_qos() {
+#ifdef __APPLE__
+    if (thread_qos_level() > 0) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
 
 // IEEE half -> float, written from the bit layout (1 sign, 5 exponent, 10 mantissa).
 static inline float half_to_float(uint16_t h) {
