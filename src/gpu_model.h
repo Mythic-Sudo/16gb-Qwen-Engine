@@ -21,6 +21,7 @@ struct GpuOptions {
     int tile_shape = 0;       // 0: 32x32 tiles (default: round 13 Mac, 222 t/s at 3.2k vs 72 for 2; round 12: 161 for 1); 1: 64 rows x 32 tokens; 2: 64x64 when a group averages 48+ tokens
     bool seq_kernels = true;  // chunk-wide delta-net / attention / router kernels in prefill (false: per-token launches)
     bool dev_gr = true;       // gated-residual (hyper-connection) math on the device (false: on the CPU between device steps)
+    bool router_bf16 = true;  // round 50: decode reads a bf16 copy of each F32 router when every value is bf16-exact (same sums)
     bool gemv1_split = false; // round 42: float/half few-row GEMVs split over simdgroups, same sums (--gemv1-split)
     bool fast_q8 = true;      // Q8_0-specific GEMV (8 lanes per block, split-K over simdgroups for short wide matrices)
     bool fast_q6k = true;     // Q6_K-specific GEMV (16 lanes per block, 32-bit loads) where shapes allow
@@ -102,6 +103,7 @@ private:
         W qkv, qkvz, z, ba, beta, alpha, conv, conv_b, dt, a, ssm_norm, ssm_out;
         bool qkvz_flat = false;  // qkv holds [q|k|v|z] (z rows after the conv channels)
         W router, sh_gate, sh_up, sh_down, sh_gate_inp, ffn_gate, ffn_up, ffn_down;
+        W router16;  // round 50: bf16 copy of an F32 router for decode GEMVs (empty when not exact)
         // routed experts: types and row sizes (data lives in the cache or the arena)
         uint32_t eg_type = 0, eu_type = 0, ed_type = 0;
         uint64_t eg_rb = 0, ed_rb = 0;
@@ -114,7 +116,8 @@ private:
         float iq_add = 0, ik_add = 0;  // picker norms: weight + add
     };
 
-    W add_weight(const GTensor* t, bool as_vec);
+    W add_weight(const GTensor* t, bool as_vec, int as_type = -1);
+    bool router16_ok_ = false;
     GrW add_gr(const GTensor* norm, const GTensor* down, const GTensor* up);
     // nt == 0: one decode token (H_, XN_, ...); nt > 0: the first nt rows of a prompt chunk (PH_, PXN_, ...)
     void gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt = 0);

@@ -84,13 +84,13 @@ std::string GpuModel::gemv_name(uint32_t type, uint32_t ncols, uint64_t rows) co
     return "gemv_" + tn;
 }
 
-GpuModel::W GpuModel::add_weight(const GTensor* t, bool as_vec) {
+GpuModel::W GpuModel::add_weight(const GTensor* t, bool as_vec, int as_type) {
     W w;
     if (!t) return w;
     w.t = t;
     w.cols = t->ne[0];
     w.rows = t->nelements() / t->ne[0];
-    w.type = as_vec ? (uint32_t)T_F32 : t->type;
+    w.type = as_type >= 0 ? (uint32_t)as_type : as_vec ? (uint32_t)T_F32 : t->type;
     w.row_bytes = qrow_bytes(w.type, w.cols);
     w.off = arena_bytes_;  // during the sizing pass: running total
     arena_bytes_ = align_up(arena_bytes_ + w.row_bytes * (uint64_t)w.rows, 256);
@@ -138,6 +138,12 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
         w.conv = vecw(L, "ssm_conv"); w.conv_b = vecw(L, "ssm_conv_b"); w.dt = vecw(L, "ssm_dt"); w.a = vecw(L, "ssm_a");
         w.ssm_norm = vecw(L, "ssm_norm"); w.ssm_out = matw(L, "ssm_out");
         w.router = matw(L, "router");
+        // round 50: the routers are stored as F32 but hold bf16 values in this model; a bf16 copy halves
+        // the decode router reads (this layer's router and the next layer's guess, about 170 MB a token).
+        // The bf16 and f32 GEMV kernels add the same products in the same order and bf16 -> float is
+        // exact, so the logits are bit-identical; the copy is dropped at load if any value is not exact.
+        if (g.router_bf16 && w.router && w.router.t->type == T_F32 && w.router.cols % 32 == 0)
+            w.router16 = add_weight(w.router.t, false, (int)T_BF16);
         w.sh_gate = matw(L, "sh_gate"); w.sh_up = matw(L, "sh_up"); w.sh_down = matw(L, "sh_down");
         w.sh_gate_inp = vecw(L, "sh_gate_inp");
         w.ffn_gate = matw(L, "ffn_gate"); w.ffn_up = matw(L, "ffn_up"); w.ffn_down = matw(L, "ffn_down");
@@ -241,6 +247,30 @@ bool GpuModel::load_gpu(const std::string& path, const CpuOptions& o, const GpuO
                             QE_CHECK(fs.pread(arena_host_ + lw_[L.il].exp_arena_off[p], t->nbytes, t->file_offset), "read %s",
                                      t->name.c_str());
                         }
+        // bf16 decode copies of the F32 routers (round 50), kept only if every value converts exactly
+        router16_ok_ = false;
+        bool any16 = false, exact = true;
+        uint64_t b16 = 0;
+        for (const LayerW& w : lw_) {
+            if (!w.router16) continue;
+            any16 = true;
+            const GTensor* t = w.router16.t;
+            tmp.resize(t->nbytes);
+            QE_CHECK(fs.pread(tmp.data(), t->nbytes, t->file_offset), "read %s", t->name.c_str());
+            const uint32_t* src = (const uint32_t*)tmp.data();
+            uint16_t* dst = (uint16_t*)(arena_host_ + w.router16.off);
+            const size_t n = (size_t)t->nelements();
+            for (size_t i = 0; i < n; ++i) {
+                if (src[i] & 0xffffu) exact = false;
+                dst[i] = (uint16_t)(src[i] >> 16);
+            }
+            b16 += (uint64_t)n * 2;
+        }
+        if (any16) {
+            router16_ok_ = exact;
+            if (exact) std::fprintf(stderr, "gpu: decode routers read as bf16 (exact copies of the F32 routers, %.0f MB)\n", b16 / 1e6);
+            else std::fprintf(stderr, "gpu: routers are not bf16-exact; decode keeps the F32 routers\n");
+        }
         fill(out_norm_);
         fill(output_);
         // token embeddings are read one row per token (see forward); keep a file handle for that
@@ -1509,18 +1539,18 @@ void GpuModel::ffn_layer(int il) {
             if (w.sh_gate_inp)
                 gemv_raw(T_F32, arena_, offs_tab_, (uint64_t)w.sh_gate_inp.slot * 8, 1, 1, (uint32_t)d, (uint64_t)d * 4, 0, 0, b_, 0, sgl_, 0);
         };
-        gemv(w.router, b_, 0, pred_logits_, 0);
+        gemv(router16_ok_ && w.router16 ? w.router16 : w.router, b_, 0, pred_logits_, 0);
         // next MoE layer's router on this input: a guess at its experts (prefetch, recall stats);
         // it writes the second half of pred_logits_, so it may run beside this layer's router
         int nl = -1;
         if ((ecache_ && opt_.prefetch) || trace_routing)
             for (int j = il + 1; j < c.n_layer; ++j)
                 if (c.layers[j].moe()) { nl = j; break; }
-        if (nl >= 0) { ov(); gemv(lw_[nl].router, b_, 0, pred_logits_, (uint64_t)E * 4); }
+        if (nl >= 0) { ov(); gemv(router16_ok_ && lw_[nl].router16 ? lw_[nl].router16 : lw_[nl].router, b_, 0, pred_logits_, (uint64_t)E * 4); }
         // round 43: --prefetch2 N also guesses the MoE layer after nl from this input (more lead time)
         if (nl >= 0 && ecache_ && opt_.prefetch && opt_.prefetch2 > 0) {
             const int nl2 = next_moe_layer(nl);
-            if (nl2 >= 0) { ov(); gemv(lw_[nl2].router, b_, 0, pred_logits_, (uint64_t)2 * E * 4); }
+            if (nl2 >= 0) { ov(); gemv(router16_ok_ && lw_[nl2].router16 ? lw_[nl2].router16 : lw_[nl2].router, b_, 0, pred_logits_, (uint64_t)2 * E * 4); }
         }
         {
             Launch l;

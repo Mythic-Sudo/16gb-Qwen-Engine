@@ -540,6 +540,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.moe_span = std::atoi(arg_after(argc, argv, "--moe-span", "4096").c_str());
         go.fast_q8 = !has_flag(argc, argv, "--no-fast-q8");
         go.gemv1_split = has_flag(argc, argv, "--gemv1-split");
+        go.router_bf16 = !has_flag(argc, argv, "--no-router-bf16");
         go.tile_shape = std::atoi(arg_after(argc, argv, "--tile-shape", "0").c_str());
         go.dn_reg = !has_flag(argc, argv, "--no-dn-reg");
         go.mma_attn = std::atoi(arg_after(argc, argv, "--mma-attn", "8").c_str());
