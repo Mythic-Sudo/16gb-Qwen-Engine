@@ -6,6 +6,7 @@
 #     start the next buffer. --prefill-overlap 1 queues the shared expert before the sync (as decode
 #     does), so the GPU is still busy when the routed experts arrive. Same kernels, same inputs.
 #   - OpenBot and 16k agent turns: defaults against --prefill-overlap 1; ids compared
+#   - a kernel profile of a 20-token turn at 16k (where its 0.4 to 0.5 s of device time goes)
 #   - busy processes named in full, 64k decode first and last
 #
 #   ./run_round60.sh /path/to/model-00001-of-00002.gguf
@@ -129,6 +130,10 @@ a16 a16_again
 outcmp a16_base a16_po "16k agent turns, defaults vs --prefill-overlap 1"
 outcmp a16_base a16_again "16k agent turns, defaults run twice"
 
+step "kernel profile of a 20-token agent turn after a real 16k prompt (one command buffer per kernel)"
+limit 400 "$M/prof_turn.txt" ./build/qe run "$MODEL" --ids-file "$OUT/ids16k.txt" -n 16 $G --follow-new 20 --profile-prefill --json "$M/prof_turn.json"
+grep -E "^follow-up turn" "$M/prof_turn.txt.err" | tail -1 | tee -a "$LOG"
+
 step "quality: perplexity on the eval text, --prefill-overlap 1 (round 58: ppl 2.74)"
 limit 300 "$M/ppl.txt" ./build/qe ppl "$MODEL" --file "$TEXT" -n 100000 $G $PO
 grep "^{" "$M/ppl.txt" | tee -a "$LOG"
@@ -201,6 +206,12 @@ for name in ("a16_base", "a16_po", "a16_again"):
     print("16k turns %-8s " % name[4:] + ("; ".join("+%d new: %.2f s, then %.1f t/s" % (x["new"], x["ttft_s"], x["decode_tps"]) for x in f) if f else "no result"))
     for x in lines(name + ".txt.err"):
         if x.startswith(("prefill device start-up", "gpu: prompt tail")): print("  " + x[:200])
+try:
+    t = lines("prof_turn.txt.err")
+    i = max(j for j, l in enumerate(t) if l.startswith("device time by kernel during prefill"))
+    print("device time by kernel, 20-token turn at 16k (ms per 1000 prompt tokens, share, launches; profile mode):")
+    for l in [l for l in t[i + 1:] if l.startswith("  ")][:16]: print("  " + " ".join(l.split()))
+except Exception as e: print("turn kernel profile: no result (%s)" % e)
 try:
     q = json.loads(next(l for l in open(os.path.join(m, "ppl.txt")) if l.startswith("{")))
     print("quality (overlap on): mean nll %.4f, ppl %.2f (round 58: 1.0082, 2.74)" % (q["mean_nll"], q["ppl"]))
