@@ -50,7 +50,7 @@ struct GpuOptions {
     int prefill_bridge = 0;
     // round 59: in a short chunk (spin on), queue the shared expert before the router sync, so the GPU
     // runs it while the host routes (same kernels and inputs; 0: after the routed experts, as before)
-    int prefill_overlap = 0;
+    int prefill_overlap = 1;  // round 60: same ids and ppl, 16k follow-up turns 0.66-0.68 s vs 0.70-0.77 s
     // round 61: decode gated-residual reads run gate, Q8_0 up GEMV and mix as one launch (0: three launches)
     int gr_upmix = 0;
     // round 61: decode GEMVs on the same input as one launch (this and the guessed routers; shared gate

@@ -666,6 +666,17 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   times it with the other two flags at 64k.
 - Round 60 also profiles a 20-token turn after a real 16k prompt by kernel.
 
+## Iteration 150 (round 60 measured, round 61 final)
+
+- Round 60 on the Mac: 64k decode 22.9 / 22.4 t/s (busy 32.2 ms, reads 9.5 ms a token). With
+  `--gr-upmix 1 --pair-gemv 1`: 1049 launches instead of 1328, same choices, 22.4 t/s: no gain, kept
+  off. `--prefill-overlap 1`: same ids at 16k, ppl 2.74 (nll 1.0082), 16k +20-token turns 0.66 to 0.68 s
+  against 0.70 to 0.77 s; OpenBot turns mostly 0.02 to 0.2 s faster, one 92-token turn slower
+  (2.54 s against 1.53 s, device wait 1.80 s: likely noise, rechecked in round 61). Made default.
+- 20-token turn at 16k by kernel (profile mode): prompt matmuls take most of the device time
+  (Q8_0 gated-residual 23%, IQ3_S 18%, Q5_K 14%, IQ4_XS 9%).
+- Peak RSS 9.60 GB (OpenBot server), test_agent 13 of 13, protocol 43 of 43.
+
 ## Iteration 146 (round 60, code only): the shared expert runs while the host routes
 
 - Round 59 was stopped after about 6 minutes at the user's word (Mac in use), with no summary.

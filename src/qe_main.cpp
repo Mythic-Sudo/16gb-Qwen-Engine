@@ -529,7 +529,7 @@ static bool load_cli_model(int argc, char** argv, std::unique_ptr<Device>& dev, 
         go.prefill_guess = std::atoi(arg_after(argc, argv, "--prefill-guess", "1").c_str());
         go.prefill_spin = std::atoi(arg_after(argc, argv, "--prefill-spin", "512").c_str());
         go.tail_merge = std::atoi(arg_after(argc, argv, "--tail-merge", "512").c_str());
-        go.prefill_overlap = std::atoi(arg_after(argc, argv, "--prefill-overlap", "0").c_str());
+        go.prefill_overlap = std::atoi(arg_after(argc, argv, "--prefill-overlap", "1").c_str());
         go.gr_upmix = std::atoi(arg_after(argc, argv, "--gr-upmix", "0").c_str());
         go.pair_gemv = std::atoi(arg_after(argc, argv, "--pair-gemv", "0").c_str());
         go.dn_fuse = std::atoi(arg_after(argc, argv, "--dn-fuse", "0").c_str());

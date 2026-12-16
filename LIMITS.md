@@ -1,6 +1,23 @@
 # LIMITS
 
-## Final state (round 51, measured on the Mac unless marked)
+## Final state (round 60 defaults plus `--prefill-overlap 1`, measured on the Mac; round 61 confirms)
+
+| Target | Goal | Measured (round 60) |
+|---|---|---|
+| Decode, warm, 64k depth | > 30 t/s | 22.4 to 22.9 t/s (round 59: 22.8) |
+| OpenBot turns, 20k system prompt, warm | near instant | 0.75 to 1.5 s for 17 to 92 new tokens; 3.1 s for 640 |
+| Agent follow-up, +20 tokens at 16k | near instant | 0.66 to 0.68 s with `--prefill-overlap 1` (0.70 to 0.77 without) |
+| First 16k prompt, cold | > 600 t/s | 30.6 s for 16410 tokens (about 540 t/s, server) |
+| Peak memory | < 10 GB | 9.60 GB (OpenBot server), 8.85 GB (64k decode) |
+| Quality | no loss | ppl 2.74, nll 1.0082, unchanged since round 43 |
+
+- Round 60 also timed 280 fewer decode launches a token (`--gr-upmix 1 --pair-gemv 1`, same ids):
+  no gain (22.4 t/s), because device time (32 ms) is memory traffic, not launch overhead. They stay
+  optional, with `--dn-fuse 1`.
+- 64k decode a token: about 32 ms on the device and 9.5 ms waiting for SSD expert reads. 30 t/s
+  needs both cut.
+
+### Round 51 table (kept for the 60k numbers)
 
 | Target | Goal | Measured (true defaults) | Best seen |
 |---|---|---|---|
