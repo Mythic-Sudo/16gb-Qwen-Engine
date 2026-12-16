@@ -10,7 +10,8 @@
 #   Guess counters always on: next-layer recall, two-ahead recall, guessed reads issued and used.
 #   --prefetch2 N: also guess N experts of the MoE layer after next (more time for the read).
 #   Variants on real text: guess queue 6, 12 guesses, two-ahead guesses, cache 7.0 and 7.5 GB,
-#   OS file cache on. One real 60k prompt then 512 tokens, to check the forced runs against it.
+#   OS file cache on. One real 60k prompt then 512 tokens, to check the forced runs against it, then agent turns of
+#   +300 and +2000 (round 41's +300 turn took 5.79 s against 3.02 in round 40).
 #
 #   ./run_round43.sh /path/to/model-00001-of-00002.gguf
 #
@@ -109,8 +110,8 @@ if [ "${SKIP64:-0}" != 1 ]; then
   python3 -c "import sys; t=open(sys.argv[1], errors='replace').read(); open(sys.argv[2], 'w').write((t * 3)[:400000])" "$OUT/long_prompt.txt" "$OUT/prompt64.txt"
   ./build/qe tokenize "$MODEL" - <"$OUT/prompt64.txt" >"$OUT/prompt64_ids_all.txt" 2>"$OUT/prompt64_tok.err"
   python3 -c "import json, sys; ids = json.load(open(sys.argv[1])); n = min(len(ids), 60000); open(sys.argv[2], 'w').write(','.join(map(str, ids[:n]))); print('  64k prompt: %d tokens' % n)" "$OUT/prompt64_ids_all.txt" "$OUT/prompt64_ids.txt" | tee -a "$LOG"
-  limit 3000 "$M/prefill_64k.txt" ./build/qe run "$MODEL" --ids-file "$OUT/prompt64_ids.txt" -n 512 --spec 0 $G $EC65 --json "$M/prefill_64k.json" --live "$LIVE" --live-title prefill_64k
-  grep -E "^prefill|^decode time|^decode windows|recall" "$M/prefill_64k.txt.err" | tail -6 | tee -a "$LOG"
+  limit 3000 "$M/prefill_64k.txt" ./build/qe run "$MODEL" --ids-file "$OUT/prompt64_ids.txt" -n 512 --spec 0 $G $EC65 --follow-new 300,2000 --json "$M/prefill_64k.json" --live "$LIVE" --live-title prefill_64k
+  grep -E "^prefill|^decode time|^decode windows|recall|^follow-up turn" "$M/prefill_64k.txt.err" | tail -10 | tee -a "$LOG"
 fi
 vm_stat >"$OUT/vm_stat_end.txt" 2>&1
 
@@ -145,6 +146,8 @@ print("TARGETS (at 64k context)")
 print("  decode at 64k over 30 t/s: real text (forced) best %.1f t/s (%s); after a real 60k prompt %.1f t/s; fake greedy %.1f t/s" % (
       best[0], best[1], (jget("prefill_64k") or {}).get("decode_tps", 0), (jget("decode_64k") or {}).get("decode_tps", 0)))
 print("  prompt at 64k: %.0f t/s" % (jget("prefill_64k") or {}).get("prefill_tps", 0))
+print("  agent turn first token (bar: MoEShift about 3 s; round 40: 3.02 / 7.87 s, round 41: 5.79 / 7.67 s): %s" % ("; ".join(
+      "+%d new: %.2f s, then %.1f t/s" % (f["new"], f["ttft_s"], f["decode_tps"]) for f in (jget("prefill_64k") or {}).get("follow", [])) or "no result"))
 print("  peak RSS: worst %.2f GB" % (max(rs) if rs else 0))
 print("round 43: 64k depth, 512 tokens of real text fed in order (windows of 32: ms/busy/reads/misses/guess hits per token; first 3, middle, last 2)")
 for n, lab in (("f64_base", "6.5 GB, queue 2, 8 guesses"), ("f64_pq6", "guess queue 6"), ("f64_pk12", "12 guesses, queue 6"),
