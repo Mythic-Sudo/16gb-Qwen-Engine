@@ -12,6 +12,7 @@
 #   hands the prompt workspace pages back to the OS after each prompt (madvise free-reusable, the
 #   pages come back zero-cost on the next prompt). Same arithmetic, so same ids.
 #   The real 60k prompt runs twice: as before (with agent turns +300 and +2000), and with --release-ws.
+#   --no-prefetch timed at 64k (the guess router is a second float GEMV per layer).
 #   A 7.0 GB expert cache is timed at 64k (6.5 GB now; round 33 peak was 9.43 GB at 7.5).
 #   If round 40's sparse picker passed its gate on this Mac (results/round40_*/qsa.txt), the 60k
 #   prompt runs decode with that reading.
@@ -101,6 +102,8 @@ step "64k context decode, 256 tokens, new defaults (6.5 and 7.0 GB expert cache)
 dec decode_64k 1200 256 "$P0" --fake-past 64000 $EC65
 dec decode_64k_ec7 1200 256 "$P0" --fake-past 64000 --no-page-cache --expert-cache-gb 7.0; same decode_64k decode_64k_ec7 "64k decode, 7.0 vs 6.5 GB expert cache"
 dec decode_64k_rws 1200 256 "$P0" --fake-past 64000 $EC65 --release-ws; same decode_64k decode_64k_rws "64k decode, --release-ws vs off"
+# the next layer's router run as a guess costs a second 256 x 2048 float GEMV per layer (about 80 MB a token)
+dec decode_64k_npf 1200 256 "$P0" --fake-past 64000 $EC65 --no-prefetch; same decode_64k decode_64k_npf "64k decode, --no-prefetch vs default"
 step "short decode and a real 2.5k prompt"
 dec decode_0 600 $GEN "$P0"
 cat src/cpu_model.cpp HANDOFF.md NOTES.md 2>/dev/null | head -c 200000 >"$OUT/long_prompt.txt"
@@ -169,9 +172,11 @@ for n in ("prefill_64k", "prefill_64k_rws"):
     print("    windows %s" % wins(n))
     print("    " + errline(n, "machine paging"))
     print("    peak %.2f GB" % (rss(os.path.join(m, n + ".txt")) or 0))
-for n in ("decode_64k", "decode_64k_ec7", "decode_64k_rws"):
+for n in ("decode_64k", "decode_64k_ec7", "decode_64k_rws", "decode_64k_npf"):
     print("  %-16s %s, windows %s, peak %.2f GB" % (n, io(n), wins(n), rss(os.path.join(m, n + ".txt")) or 0))
 print("  " + errline("decode_64k", "machine paging"))
+for n in ("decode_64k", "decode_64k_npf", "prefill_64k"):
+    print("  %s: %s | %s" % (n, errline(n, "prefill "), errline(n, "next-layer expert prediction")))
 print("short decode %s; 2.5k prompt %.0f t/s; turns %s" % (io("decode_0"), tps("prefill_real", "prefill_tps"),
       "; ".join("+%d: %.2f s" % (f["new"], f["ttft_s"]) for f in (jget("prefill_real") or {}).get("follow", [])) or "none"))
 d = first_json(os.path.join(m, "ppl_gpu.txt"))
