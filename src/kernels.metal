@@ -1149,6 +1149,64 @@ kernel void gr_post(device float* H [[buffer(0)]], device const float* wg [[buff
     H[ulong(gid.y) * a.n * a.d + idx] += wg[ulong(gid.y) * a.n + idx / a.d] * t[ulong(gid.y) * a.d + idx % a.d];
 }
 
+// ---------------------------------------------------------------- gated-residual read tail (decode)
+// round 61: gr_gate + the Q8_0 up GEMV + gr_mix in one launch. Threadgroup k computes the n up rows
+// k, d + k, ..., (n-1) d + k (the n stream gates of output column k) and mixes them at once, so the
+// gate and mix launches and the G round trip go away (2 of the 5 dependent launches of each of the
+// 81 gated-residual reads per token). Each row's sum is formed exactly as gemv_q8_0_fast forms it
+// (same lanes, same block order, same split-K reduction), and the silu input and the mix are the
+// expressions of gr_gate and gr_mix, so the result matches the three-launch path. Threadgroup 0 also
+// writes the n write gates. Threadgroup memory: sgs * 8 floats. n <= 8.
+kernel void gr_upmix_q8(device const uchar* w [[buffer(0)]], device const float* dw [[buffer(1)]],
+                        device const float* xn [[buffer(2)]], device float* in [[buffer(3)]],
+                        device float* wg [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
+                        constant GemvArgs& ga [[buffer(6)]], device const ulong* offs [[buffer(7)]],
+                        uint3 tg [[threadgroup_position_in_grid]], uint sg_id [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]],
+                        threadgroup float* part [[threadgroup(0)]]) {
+    const uint k = tg.x;
+    if (k >= a.d) return;
+    if (k == 0 && sg_id == 0 && lane < a.n)
+        wg[lane] = a.has_w ? 2.0f / (1.0f + exp(-dw[a.woff + lane] * a.dinv)) : 1.0f;
+    device const uchar* wz = w + offs[0];
+    const uint nblk = ga.ncols / 32, bs = lane / 8, l4 = (lane % 8) * 4;
+    float acc[8];
+    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    for (uint blk = sg_id * 4 + bs; blk < nblk; blk += sgs * 4) {
+        device const float* db = dw + a.roff + blk * 32 + l4;
+        const float v0 = db[0] * a.dinv, v1 = db[1] * a.dinv, v2 = db[2] * a.dinv, v3 = db[3] * a.dinv;
+        const float x0 = v0 / (1.0f + exp(-v0)), x1 = v1 / (1.0f + exp(-v1)), x2 = v2 / (1.0f + exp(-v2)),
+                    x3 = v3 / (1.0f + exp(-v3));
+        QE_UNROLL for (uint r = 0; r < 8; ++r) {  // fixed bound keeps acc in registers
+            if (r >= a.n) break;
+            device const uchar* b = wz + ulong(r * a.d + k) * ga.row_bytes + ulong(blk) * 34;
+            const uint q = ld32h(b + 2 + l4);
+            acc[r] += rdh(b) * (float(sb8(q, 0)) * x0 + float(sb8(q, 1)) * x1 + float(sb8(q, 2)) * x2 + float(sb8(q, 3)) * x3);
+        }
+    }
+    QE_UNROLL for (uint r = 0; r < 8; ++r) if (r < a.n) acc[r] = simd_sum(acc[r]);
+    if (sgs > 1) {
+        if (lane == 0)
+            QE_UNROLL for (uint r = 0; r < 8; ++r) if (r < a.n) part[sg_id * 8 + r] = acc[r];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id != 0) return;
+        QE_UNROLL for (uint r = 0; r < 8; ++r) {
+            if (r >= a.n) break;
+            float v = 0.0f;
+            for (uint s2 = 0; s2 < sgs; ++s2) v += part[s2 * 8 + r];
+            acc[r] = v;
+        }
+    }
+    if (sg_id != 0 || lane != 0) return;
+    float m = 0;
+    QE_UNROLL for (uint i = 0; i < 8; ++i) {
+        if (i >= a.n) break;
+        const ulong o = ulong(i) * a.d + k;
+        m += xn[o] / (1.0f + exp(-acc[i]));
+    }
+    in[k] = m * a.rinv;
+}
+
 kernel void add_scaled(device float* x [[buffer(0)]], device const float* y [[buffer(1)]],
                        constant float& s [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     x[i] += y[i] * s;

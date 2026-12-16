@@ -244,6 +244,15 @@ static std::map<std::string, Fn>& table() {
     t["gr_gate"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) { gr_gate(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), uint2{g.x, g.y}); }, true);
     };
+    t["gr_upmix_q8"] = [](const Launch& l) {
+        const uint sgs = l.tg[0] / 32, ng = l.grid[0] * l.grid[1] * l.grid[2];
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));
+        run(l, [&](uint3 g, uint, uint lane, uint sg, uint3) {
+            float* tgm = &sm[(size_t)((g.z * l.grid[1] + g.y) * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];
+            gr_upmix_q8(P<uchar>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4), *P<GrArgs>(l, 5),
+                        *P<GemvArgs>(l, 6), P<ulong>(l, 7), g, sg, lane, sgs, tgm);
+        });
+    };
     t["gr_mix"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint, uint, uint3 g) { gr_mix(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), *P<GrArgs>(l, 3), uint2{g.x, g.y}); }, true);
     };

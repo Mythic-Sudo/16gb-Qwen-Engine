@@ -637,6 +637,20 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 147 (round 60, code only): gated-residual reads in fewer decode launches
+
+- Each of the 81 gated-residual reads in a decode token was five dependent launches (norm, down
+  GEMV, gate, up GEMV, mix). Round 49 put the Q8_0 gated-residual GEMVs at 4.8 ms of 36.4 ms device
+  time, about 60% of what their 365 MB a token would take at full bandwidth (estimate).
+- 147: `--gr-upmix 1` (decode only, Q8_0 up matrix): one kernel, gr_upmix_q8, computes the silu
+  gate inputs, the n up rows of one output column and the stream mix, and writes the write gates.
+  Each row's sum is formed in the same lane and block order as gemv_q8_0_fast, so the sums match.
+  162 fewer dependent launches and no G round trip a token. Toy "real" model with a Q8_0 up matrix
+  (new test switch QE_TOY_HC_UP=q8), shim with the normal and the 1-slot cache: logits bit-identical
+  to the three-launch path, same 24 ids. Off until measured; pending/round60.sh times it at 64k and
+  compares the decode choices. Estimate, not measured: 0.5 to 1.5 ms a token.
+- Held round 60 also profiles a 20-token turn after a real 16k prompt by kernel.
+
 ## Iteration 146 (round 60, code only): the shared expert runs while the host routes
 
 - Round 59 was stopped after about 6 minutes at the user's word (Mac in use), with no summary.

@@ -91,7 +91,7 @@ def build(np, quants, rng, variant):
             for sub in ("attn", "ffn"):
                 add(p + "hc_%s_norm.weight" % sub, r(HN * D, sc=0.1))
                 add(p + "hc_%s_down_inject.weight" % sub, r(HR + HN, HN * D, sc=0.2), "q8")
-                add(p + "hc_%s_up.weight" % sub, r(HN * D, HR, sc=0.5), "f16")
+                add(p + "hc_%s_up.weight" % sub, r(HN * D, HR, sc=0.5), os.environ.get("QE_TOY_HC_UP", "f16"))  # q8: as the real model
             if il in PLE_LAYERS:
                 add(p + "ple_key.weight", r(HN * D, len(PVOC) * PD, sc=0.2))
                 add(p + "ple_value.weight", r(D, len(PVOC) * PD, sc=0.2))

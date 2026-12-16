@@ -651,6 +651,22 @@ void GpuModel::gr_pre_dev(const GrW& g, const DBuf& in, bool write_gates, int nt
     }
     if (ch) gemm(g.down, XN, (uint32_t)(n * d), DW, 0, (uint32_t)rows, nt);
     else gemv(g.down, XN, 0, DW, 0);
+    // round 61: decode reads finish in one launch (silu gate, Q8_0 up GEMV and stream mix together)
+    if (!ch && gopt_.gr_upmix > 0 && g.up.type == T_Q8_0 && gopt_.fast_q8 && n <= 8 && R % 32 == 0 &&
+        (uint32_t)g.up.rows == (uint32_t)(n * d) && dev_->has_kernel("gr_upmix_q8")) {
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "gpu: gated-residual gate, up GEMV and mix run as one launch\n"); }
+        const uint32_t nblk = (uint32_t)R / 32, sgs = std::max(1u, std::min(8u, nblk / 16));
+        GemvArgsH gv{(uint32_t)g.up.rows, (uint32_t)R, g.up.row_bytes, 0, 0, 0};
+        Launch l;
+        l.fn = "gr_upmix_q8";
+        l.args = {B(arena_), B(DW), B(XN), B(in), B(WG), V(ga), V(gv), B(offs_tab_, (uint64_t)g.up.slot * 8)};
+        l.grid[0] = (uint32_t)d;
+        l.tg[0] = 32 * sgs;
+        l.tg_mem = 4 * sgs * 8;
+        dev_->launch(l);
+        return;
+    }
     {
         Launch l;
         l.fn = "gr_gate";

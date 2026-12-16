@@ -51,6 +51,8 @@ struct GpuOptions {
     // round 59: in a short chunk (spin on), queue the shared expert before the router sync, so the GPU
     // runs it while the host routes (same kernels and inputs; 0: after the routed experts, as before)
     int prefill_overlap = 0;
+    // round 61: decode gated-residual reads run gate, Q8_0 up GEMV and mix as one launch (0: three launches)
+    int gr_upmix = 0;
     int prefill_ahead = 1;    // prompts: read the next N MoE layers' missing experts ahead (round 52 Mac: 3 was slower)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)

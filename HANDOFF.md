@@ -7,8 +7,10 @@ code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` an
 ### Round 60 (pending/round60.sh, held: the user said no testing at 21:26 Kyiv)
 
 - Round 59 was stopped early with no summary. Round 60 adds `--prefill-overlap 1` (the GPU runs the
-  shared expert while the host routes a short chunk) and compares it with the defaults. When the
-  user says the Mac is free, move it to run_round60.sh and push.
+  shared expert while the host routes a short chunk) and compares it with the defaults. It also
+  times `--gr-upmix 1` at 64k (each decode gated-residual read in 2 launches instead of 5; same sums
+  on the shim) and profiles a 20-token turn by kernel. When the user says the Mac is free, move it to
+  run_round60.sh and push.
 
 ### Round 59 (run_round59.sh, stopped early)
 
