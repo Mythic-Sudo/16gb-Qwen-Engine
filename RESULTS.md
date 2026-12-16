@@ -637,6 +637,20 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 145 (round 58 measured; one-pass tail on by default in round 59)
+
+- OpenBot short turns (17 to 38 new tokens): one pass 0.77 to 1.42 s against 0.89 to 1.74 s with three
+  passes; syncs 126 to 42 and command buffers about 250 to 82 a turn; start-up gaps 0.28 to 0.19 s.
+  Device busy unchanged (0.4 to 0.5 s). 16k agent turns: same ids with and without it (4 replies);
+  +30 new 1.26 against 1.29 s, +300 new 2.65 against 2.75 s; one +20 turn took 1.57 s with 1.1 s of
+  gaps (0.67 s without), unexplained, round 59 repeats the run. ppl 2.74 (nll 1.0082, unchanged).
+  Passes the quality gate, so `--tail-merge 512` is the default from round 59 (`--tail-merge 0` is
+  round 57).
+- `--prefill-bridge 1` gave no gain on short turns and made a cold 16k prompt 62 s against 34 s
+  (gaps 25 s): the event wait at the end of a big buffer stalls the queue. It stays off.
+- 64k decode 20.7 and 20.5 t/s (busy about 37 ms). A system process ran at 46% CPU at the start and
+  end of the run; round 59 names it in full.
+
 ## Iteration 144 (round 58, unmeasured on Metal): a short agent turn in one pass
 
 - A turn's prompt used to run as three passes: the tokens up to the assistant header (checkpoint for

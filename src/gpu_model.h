@@ -43,7 +43,7 @@ struct GpuOptions {
     // as the rest, and the checkpoints inside it come from delta-net state kept by the chunk kernels;
     // the prompt runs as one pass instead of three (each pass has a host round trip at every MoE
     // router). Rows run with the per-token GEMMs, as speculative verify passes do. 0: off
-    int tail_merge = 0;
+    int tail_merge = 512;
     // round 58: at each MoE router sync of a short prompt chunk, the GPU waits at an event in the
     // synced buffer until the host has handed over the next one, instead of running out of work
     // while the host groups the experts (start-up gaps). Same work, same results. 0: off

@@ -620,9 +620,9 @@ After each reply the server feeds the tokens every next turn starts with (the en
 the next role's header) while the agent runs its tool or you type, so the next turn has a little
 less to compute. A request that arrives stops it at once. `--no-prefeed` turns it off.
 
-`--tail-merge N` (default 0, off): a prompt tail of up to N new tokens runs as one pass, the last token
-included, with the same checkpoints. `--prefill-bridge 1` (default off, Metal only): the GPU waits at
-an event between prompt buffers instead of idling. Both are being measured in round 58.
+`--tail-merge N` (default 512): a prompt tail of up to N new tokens runs as one pass, the last token
+included, with the same checkpoints; `--tail-merge 0` runs it as three passes. `--prefill-bridge 1`
+(default off, Metal only): the GPU waits at an event between prompt buffers; measured slower.
 
 `-m` runs the Metal engine on the Mac (`--cpu` for the reference engine). Extra flags: `--threads N`, `--expert-cache-gb G`, `--ctx N`, `--f32-kv`, `--map file`.
 

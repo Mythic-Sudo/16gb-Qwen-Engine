@@ -4,7 +4,14 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
-### Round 58 (run_round58.sh)
+### Round 59 (run_round59.sh)
+
+- Round 58 measured: one-pass tail makes short turns 0.1 to 0.3 s faster with the same ids and ppl,
+  so it is the default now. The bridge stays off (no gain, cold prompts slower).
+- Round 59 checks the default against `--tail-merge 0`, repeats the 16k turns, and names the busy
+  system process.
+
+### Round 58 (measured, see RESULTS iteration 145)
 
 - Round 57 measured: short turns 0.9 to 1.7 s, of which 0.2 to 0.6 s is GPU start-up gaps over about
   250 buffers and 126 syncs; 64k decode 21.0.
