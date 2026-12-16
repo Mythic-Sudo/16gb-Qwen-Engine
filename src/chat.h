@@ -60,6 +60,15 @@ struct ToolCall {
     std::string id, name, arguments;  // arguments: compact JSON object text
 };
 
+// A streamed piece of a tool call, as OpenAI streams them: the first piece of a call carries its id
+// and name (with_head), later pieces add text to its arguments. The pieces of one call, joined, give
+// the finished call's arguments.
+struct ToolDelta {
+    int index = 0;
+    bool with_head = false;
+    std::string id, name, args;
+};
+
 // Pulls <tool_call>...</tool_call> blocks out of the content stream. Text outside the blocks passes
 // through; a tail that could start a block is held back. Both the model's own format
 // (<function=name><parameter=p>value</parameter></function>) and a JSON body {"name","arguments"}
@@ -67,12 +76,21 @@ struct ToolCall {
 class ToolCallParser {
 public:
     explicit ToolCallParser(const JValue* tools) : tools_(tools) {}
-    void feed(const std::string& text, std::string* content, std::vector<ToolCall>* calls);
-    void flush(std::string* content, std::vector<ToolCall>* calls);  // an unfinished block comes back as text
+    // deltas (optional): the calls as they form, named as soon as <function=name> is read and each
+    // parameter added once its </parameter> is read (round 56: an agent sees the call start right after
+    // the prompt, not after the whole call is generated)
+    void feed(const std::string& text, std::string* content, std::vector<ToolCall>* calls,
+              std::vector<ToolDelta>* deltas = nullptr);
+    void flush(std::string* content, std::vector<ToolCall>* calls,
+               std::vector<ToolDelta>* deltas = nullptr);  // an unfinished block comes back as text
     int count() const { return n_calls_; }
 
 private:
     bool parse_block(const std::string& body, ToolCall* c) const;
+    void stream_part(std::vector<ToolDelta>* deltas);
+    // the call being read: named and partly streamed (head_sent), its id, and its arguments text so far
+    bool head_sent_ = false;
+    std::string cur_id_, cur_name_, streamed_;
     const JValue* param_schema(const std::string& fn, const std::string& param) const;
     const JValue* tools_;
     std::string pending_;

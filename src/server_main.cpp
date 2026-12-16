@@ -395,15 +395,34 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         j.set("function", fn);
         return j;
     };
+    auto delta_json = [](const ToolDelta& d) {
+        JValue j = JValue::obj(), fn = JValue::obj();
+        j.set("index", JValue::num(d.index));
+        if (d.with_head) {
+            j.set("id", JValue::str(d.id));
+            j.set("type", JValue::str("function"));
+            fn.set("name", JValue::str(d.name));
+        }
+        fn.set("arguments", JValue::str(d.args));
+        j.set("function", fn);
+        return j;
+    };
     int n_calls_sent = 0;
-    auto chunk = [&](const std::string& reasoning, const std::string& content, const std::vector<ToolCall>& calls, bool role) {
+    // round 56: a stream carries each call as it forms (deltas); the finished calls are for the reply
+    // that is not streamed
+    auto chunk = [&](const std::string& reasoning, const std::string& content, const std::vector<ToolCall>& calls,
+                     const std::vector<ToolDelta>& deltas, bool role) {
         JValue c = base_chunk();
         JValue choice = JValue::obj(), delta = JValue::obj();
         choice.set("index", JValue::num(0));
         if (role) delta.set("role", JValue::str("assistant"));
         if (!reasoning.empty()) delta.set("reasoning_content", JValue::str(reasoning));
         if (!content.empty()) delta.set("content", JValue::str(content));
-        if (!calls.empty()) {
+        if (!deltas.empty()) {
+            JValue arr = JValue::arr();
+            for (auto& d : deltas) arr.push(delta_json(d));
+            delta.set("tool_calls", arr);
+        } else if (!calls.empty()) {
             JValue arr = JValue::arr();
             for (auto& tc : calls) arr.push(call_json(tc, n_calls_sent++, true));
             delta.set("tool_calls", arr);
@@ -415,7 +434,7 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         c.set("choices", arr);
         w.send_event(c.dump());
     };
-    if (stream) chunk("", "", {}, true);  // first chunk names the role, as OpenAI's does
+    if (stream) chunk("", "", {}, {}, true);  // first chunk names the role, as OpenAI's does
 
     // the prompt ends inside the think block the template opened (or after an empty one when
     // thinking is off)
@@ -429,11 +448,11 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
     if (think_budget > 0) forced = be.tokenize(fmt.think_close);
     size_t forced_pos = SIZE_MAX;
     // visible text after the reasoning: tool calls out first, then stop strings
-    auto visible = [&](std::string c, std::vector<ToolCall>* calls, bool* stopped, bool last) {
+    auto visible = [&](std::string c, std::vector<ToolCall>* calls, std::vector<ToolDelta>* deltas, bool* stopped, bool last) {
         if (parse_tools) {
             std::string out;
-            tparse.feed(c, &out, calls);
-            if (last) tparse.flush(&out, calls);
+            tparse.feed(c, &out, calls, stream ? deltas : nullptr);
+            if (last) tparse.flush(&out, calls, stream ? deltas : nullptr);
             c.swap(out);
         }
         if (stops.empty()) return c;
@@ -475,11 +494,12 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         if (think_budget > 0 && split.in_think() && n_think >= think_budget && forced_pos == SIZE_MAX) forced_pos = 0;
         bool stopped = false;
         std::vector<ToolCall> calls;
-        c = visible(c, &calls, &stopped, false);
+        std::vector<ToolDelta> deltas;
+        c = visible(c, &calls, &deltas, &stopped, false);
         all_reasoning += r;
         all_content += c;
         all_calls.insert(all_calls.end(), calls.begin(), calls.end());
-        if (stream && (!r.empty() || !c.empty() || !calls.empty())) chunk(r, c, calls, false);
+        if (stream && (!r.empty() || !c.empty() || !calls.empty() || !deltas.empty())) chunk(r, c, calls, deltas, false);
         if (stream && !w.alive()) return;  // client went away
         if (stopped) { finish = "stop"; break; }
     }
@@ -489,11 +509,12 @@ static void handle_chat(Backend& be, std::mutex& gen_mu, const ServerCfg& cfg, c
         split.flush(&r, &c);
         bool stopped = false;
         std::vector<ToolCall> calls;
-        c = visible(c, &calls, &stopped, true);
+        std::vector<ToolDelta> deltas;
+        c = visible(c, &calls, &deltas, &stopped, true);
         all_reasoning += r;
         all_content += c;
         all_calls.insert(all_calls.end(), calls.begin(), calls.end());
-        if (stream && (!r.empty() || !c.empty() || !calls.empty())) chunk(r, c, calls, false);
+        if (stream && (!r.empty() || !c.empty() || !calls.empty() || !deltas.empty())) chunk(r, c, calls, deltas, false);
     }
     if (!all_calls.empty() && finish == std::string("stop")) finish = "tool_calls";
     double t_end = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();

@@ -75,7 +75,15 @@ ev = post({"messages": ask, "tools": tools2, "stream": True}, stream=True)
 chunks = [json.loads(e) for e in ev[:-1]]
 check(chunks[0]["choices"][0]["delta"].get("role") == "assistant", "first chunk names the role")
 stc = [t for ch in chunks for t in ch["choices"][0]["delta"].get("tool_calls", [])]
-check(len(stc) == 1 and stc[0]["index"] == 0 and json.loads(stc[0]["function"]["arguments"])["path"] == "a.txt", "streamed tool call")
+# pieces join by index, as OpenAI clients merge them: the first names the call, the rest add arguments
+merged = {}
+for t in stc:
+    m = merged.setdefault(t["index"], {"id": None, "name": None, "arguments": ""})
+    if t.get("id"): m["id"] = t["id"]
+    if t.get("function", {}).get("name"): m["name"] = t["function"]["name"]
+    m["arguments"] += t.get("function", {}).get("arguments", "")
+check(len(merged) == 1 and 0 in merged and merged[0]["id"] and merged[0]["name"] == "read_file" and json.loads(merged[0]["arguments"])["path"] == "a.txt", "streamed tool call: " + json.dumps(stc))
+check(stc and stc[0].get("id") and stc[0].get("type") == "function", "first streamed piece names the call")
 check(chunks[-1]["choices"][0]["finish_reason"] == "tool_calls", "streamed finish_reason tool_calls")
 check("<tool_call>" not in "".join(ch["choices"][0]["delta"].get("content", "") for ch in chunks), "no call markup in streamed content")
 r = post({"messages": ask, "tools": tools2, "tool_choice": "none"})

@@ -383,7 +383,48 @@ bool ToolCallParser::parse_block(const std::string& body0, ToolCall* c) const {
     return !c->name.empty();
 }
 
-void ToolCallParser::feed(const std::string& text, std::string* content, std::vector<ToolCall>* calls) {
+// the open call's part that can be streamed now: its name once <function=name> is complete, then its
+// arguments up to the last complete parameter (the object's closing brace waits for the end of the call)
+void ToolCallParser::stream_part(std::vector<ToolDelta>* deltas) {
+    if (!deltas || !in_call_) return;
+    const std::string fo = "<function=", pc = "</parameter>";
+    size_t b = pending_.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos || pending_.compare(b, std::min(fo.size(), pending_.size() - b), fo, 0,
+                                                   std::min(fo.size(), pending_.size() - b)) != 0)
+        return;  // a JSON body, or not yet known: sent whole when the call ends
+    if (pending_.size() - b < fo.size()) return;
+    size_t gt = pending_.find('>', b + fo.size());
+    if (gt == std::string::npos) return;
+    if (!head_sent_) {
+        std::string name = strip(pending_.substr(b + fo.size(), gt - b - fo.size()));
+        if (name.empty() || name.find_first_of("<\n") != std::string::npos) return;
+        head_sent_ = true;
+        cur_id_ = new_call_id();
+        cur_name_ = name;
+        ToolDelta d;
+        d.index = n_calls_;
+        d.with_head = true;
+        d.id = cur_id_;
+        d.name = cur_name_;
+        deltas->push_back(d);
+    }
+    size_t lp = pending_.rfind(pc);
+    if (lp == std::string::npos || lp < gt) return;
+    ToolCall part;
+    if (!parse_block(pending_.substr(0, lp + pc.size()), &part) || part.name != cur_name_) return;
+    std::string a = part.arguments;
+    if (a.size() < 2 || a.back() != '}') return;
+    a.pop_back();  // open object: more parameters may follow
+    if (a.size() <= streamed_.size() || a.compare(0, streamed_.size(), streamed_) != 0) return;
+    ToolDelta d;
+    d.index = n_calls_;
+    d.args = a.substr(streamed_.size());
+    streamed_ = a;
+    deltas->push_back(d);
+}
+
+void ToolCallParser::feed(const std::string& text, std::string* content, std::vector<ToolCall>* calls,
+                          std::vector<ToolDelta>* deltas) {
     pending_ += text;
     for (;;) {
         if (!in_call_) {
@@ -394,6 +435,10 @@ void ToolCallParser::feed(const std::string& text, std::string* content, std::ve
                 if (n_calls_ == 0 || !strip(before).empty()) *content += n_calls_ ? strip(before) : before;
                 pending_.erase(0, p + std::string(kOpen).size());
                 in_call_ = true;
+                head_sent_ = false;
+                cur_id_.clear();
+                cur_name_.clear();
+                streamed_.clear();
                 continue;
             }
             size_t keep = partial_tag(pending_, kOpen);
@@ -407,10 +452,29 @@ void ToolCallParser::feed(const std::string& text, std::string* content, std::ve
             return;
         }
         size_t q = pending_.find(kClose);
-        if (q == std::string::npos) return;
+        if (q == std::string::npos) { stream_part(deltas); return; }
         ToolCall c;
-        if (parse_block(pending_.substr(0, q), &c)) {
+        bool ok = parse_block(pending_.substr(0, q), &c);
+        if (head_sent_) {
+            // the call is already announced: it stays a call with that id and name; its arguments end
+            // as streamed when the rest cannot be read the same way
+            c.id = cur_id_;
+            c.name = cur_name_;
+            const std::string open = streamed_.empty() ? "{" : streamed_;
+            if (!ok || c.arguments.size() < open.size() || c.arguments.compare(0, open.size(), open) != 0)
+                c.arguments = open + "}";
+            ok = true;
+        } else if (ok) {
             c.id = new_call_id();
+        }
+        if (ok) {
+            if (deltas) {
+                ToolDelta d;
+                d.index = n_calls_;
+                if (!head_sent_) { d.with_head = true; d.id = c.id; d.name = c.name; d.args = c.arguments; }
+                else d.args = c.arguments.substr(streamed_.size());
+                if (d.with_head || !d.args.empty()) deltas->push_back(d);
+            }
             calls->push_back(c);
             ++n_calls_;
         } else {
@@ -418,15 +482,35 @@ void ToolCallParser::feed(const std::string& text, std::string* content, std::ve
         }
         pending_.erase(0, q + std::string(kClose).size());
         in_call_ = false;
+        head_sent_ = false;
+        streamed_.clear();
     }
 }
 
-void ToolCallParser::flush(std::string* content, std::vector<ToolCall>* calls) {
-    (void)calls;
-    if (in_call_) *content += std::string(kOpen) + pending_;
-    else if (n_calls_ == 0 || !strip(pending_).empty()) *content += n_calls_ ? strip(pending_) : pending_;
+void ToolCallParser::flush(std::string* content, std::vector<ToolCall>* calls, std::vector<ToolDelta>* deltas) {
+    if (in_call_ && head_sent_) {
+        // the reply ended inside an announced call: close it with the parameters read so far
+        ToolCall c;
+        c.id = cur_id_;
+        c.name = cur_name_;
+        c.arguments = (streamed_.empty() ? std::string("{") : streamed_) + "}";
+        if (deltas) {
+            ToolDelta d;
+            d.index = n_calls_;
+            d.args = streamed_.empty() ? std::string("{}") : std::string("}");
+            deltas->push_back(d);
+        }
+        calls->push_back(c);
+        ++n_calls_;
+    } else if (in_call_) {
+        *content += std::string(kOpen) + pending_;
+    } else if (n_calls_ == 0 || !strip(pending_).empty()) {
+        *content += n_calls_ ? strip(pending_) : pending_;
+    }
     pending_.clear();
     in_call_ = false;
+    head_sent_ = false;
+    streamed_.clear();
 }
 
 }  // namespace qe

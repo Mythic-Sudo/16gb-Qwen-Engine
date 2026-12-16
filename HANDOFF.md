@@ -4,17 +4,20 @@ Final state after round 51 (2026-12-16, iterations 0 to 132). Code lives in the 
 repo Mythic-Sudo/16gb-Qwen-Engine, branch main, one commit per round. The cloud thread writes the
 code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and reports.
 
-### Round 55 (unmeasured on Metal until its summary)
+### Round 56 (not run yet: the Mac is kept free from 17:00 Kyiv on 2026-12-16)
 
-- `--idle-advise-mb N`: between requests, missing experts most used by recent prompts are asked
-  into the OS file cache (no process memory, no slot, outputs unchanged). Off by default.
-- Run `./run_round55.sh`. Make it default (with the best N) only if OpenBot turns and the 16k/60k
-  follow-up turns are faster with 2 s pauses, server peak stays under 10 GB and vm_stat shows no
-  swapping. The "after decode" line says how much of a decode miss already comes from memory.
-- Read the "parse / tok / batch / last / ckpt / dev / devwait / first" parts of each OpenBot row:
-  round 54's 24-token turns took 0.75 to 2.42 s with only 0.1 s of read waits, so the next cut
-  comes from whichever part is large. 6.5 GB cache decode tells whether a smaller slot cache (more
-  OS file cache) is faster.
+- Streamed tool calls arrive as OpenAI streams them: the name once `<function=name>` is read, then
+  each parameter as it is completed. Round 55 showed the server's own first-token time for a
+  24-token turn at 16k was about 0.8 s, but a reply that opens with a call showed nothing until the
+  whole call was generated (2.1 to 3.1 s). No run script is pushed while the Mac must stay free.
+  The next run should rerun OpenBot (first piece times) and test_agent with streamed calls.
+- Next cuts from round 55's parts: in a 24-token turn the device is busy 0.34 s of 0.8 s, and the
+  host waits on it 0.66 s with only 0.1 s of read waits. About 0.2 s is per-layer round trips, and
+  the device time is the many experts a small batch touches.
+
+### Round 55 (measured, see RESULTS iteration 137)
+
+- Idle read-ahead: no gain, stays off. The 6.5 GB cache was slower, so the default stays at 7.0 GB.
 
 ### Round 54 (measured, see RESULTS iteration 136)
 

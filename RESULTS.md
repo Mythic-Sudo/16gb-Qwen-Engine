@@ -637,7 +637,44 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
-## Iteration 136 (round 55, unmeasured on Metal): idle read-ahead between requests
+## Iteration 137 (round 55 measured; round 56 change unmeasured on Metal): tool calls stream as they form
+
+- Round 55 measured: idle read-ahead gave no gain. With it on, OpenBot turns took 0.97 to 3.49 s,
+  against 0.85 to 3.00 s with it off. The 16k agent turns took 1.27/2.74 s with it on and
+  1.32/2.82 s with it off. The ids were the same. The OS file cache kept only 333 to 576 MB of the
+  2 GB asked for, and decode left only 0 to 2% of the experts not in a slot in the file cache. The
+  option stays off.
+- The 6.5 GB expert cache was slower: 19.2 t/s (reads 14.2 ms). The default stays at 7.0 GB.
+- 64k decode was 23.1 t/s (43.3 ms: device 32.0, reads 9.3). Prompt speed was 405 t/s at 60k and
+  562 t/s at 16k. ppl 2.74, restores bitwise, agent 13/13, server peak 9.59 GB (9.63 with
+  read-ahead).
+- Decode after the 60k prompt was 18.0 t/s, against 20.7 in round 54. That run had the 2 s pauses
+  and read-ahead on, and this number has moved between 18 and 21 across rounds. It is not
+  established as a regression.
+- Where the first token's time goes, server side, in a 24-token OpenBot turn at 16k: the prompt's
+  batched part 0.74 to 0.82 s (device busy 0.34, host waits on the device 0.66, of which expert
+  reads 0.10 to 0.14), the last token 0.04, checkpoints 0.01 to 0.02. Parsing, tokenizing and
+  store were 0.00 to 0.02, except store restores from the SSD (0.04 to 0.16).
+- The client saw 1.1 to 1.9 s more than that on turns that start with a tool call (A1.2 2.11 s,
+  server 0.86; A2.1 2.74 s, server 0.80; A3.1 3.06 s, server 1.52). The gap matched the time to
+  generate the call. The server sent a call only once `</tool_call>` was read, so a reply that
+  opens with a call showed nothing until the call was complete.
+- 137: streamed tool calls arrive as OpenAI streams them. The first piece (index, id, type, name,
+  empty arguments) is sent once `<function=name>` is read. Each parameter's text is added to
+  `arguments` once its `</parameter>` is read, and `}` comes when the call ends. The joined pieces
+  equal the finished call. A JSON-body call is still sent whole at its end. A reply that ends inside
+  a call that was already named closes it with the parameters read so far. A repeated parameter
+  keeps its first value in a stream (the reply that is not streamed keeps the last). Replies that
+  are not streamed are unchanged. Estimate, not measured: the first visible piece of a tool-call
+  turn arrives at the server's prompt time plus about 5 tokens of decode (about 0.2 s), so about
+  1.0 s for a 24-token turn at 16k, against 2.1 to 2.7 s. The call itself is complete no sooner, so
+  the agent runs its tool at the same moment as before.
+- Checks: `build/test_toolstream` (new, in `make check`) feeds calls one character at a time:
+  1 and 2 calls, no parameters, a JSON body, a repeated parameter, a reply ending inside a call, an
+  untyped unknown tool, and text that is not a call. Each call's joined pieces equal it, and the
+  name comes before the call ends. test_server.sh merges the streamed pieces as clients do: ok.
+
+## Iteration 136 (round 55, measured in iteration 137): idle read-ahead between requests
 
 - Round 54 measured: going back to chat A 3.06 s (5.05 before; check passes, its reply tokens kept);
   OpenBot turns of 22 to 97 new tokens 0.75 to 2.42 s; side request 1.28 s; restart 3.46 s; repeat

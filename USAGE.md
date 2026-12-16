@@ -599,8 +599,9 @@ Round 51: the prompt follows the model's own chat template (system line "Reasoni
 to ...", tool schemas, `<tool_call><function=..><parameter=..>` calls, a `tool` role, a generation
 prompt that opens the think block); `tests/test_chat_template.py` checks it against the template
 rendered by jinja2. Message text is tokenized without control tokens. Reasoning streams as
-`reasoning_content`; tool calls come back as OpenAI `tool_calls` (one delta per finished call when
-streaming) with `finish_reason` `tool_calls`; arguments are typed by each tool's JSON schema. Send
+`reasoning_content`; tool calls come back as OpenAI `tool_calls` (when streaming, as OpenAI streams them:
+the first piece names the call as soon as `<function=name>` is generated, then each parameter is
+added to `arguments` once it is complete) with `finish_reason` `tool_calls`; arguments are typed by each tool's JSON schema. Send
 the assistant turn back with its `reasoning_content` and `tool_calls` and the next request reuses
 the whole earlier prompt (`usage.prompt_tokens_details.cached_tokens`); without the reasoning it
 reuses everything up to that turn. The last chunk carries `usage` and `timings`.

@@ -20,7 +20,7 @@ CORE_OBJ = $(CORE:src/%.cpp=build/%.o)
 SERVER_SRC = src/json.cpp src/http.cpp src/chat.cpp
 SERVER_OBJ = $(SERVER_SRC:src/%.cpp=build/%.o)
 
-PORTABLE = build/qe build/qe-server build/ssdbench build/cpubw build/test_quant build/qe-shim
+PORTABLE = build/qe build/qe-server build/ssdbench build/cpubw build/test_quant build/test_toolstream build/qe-shim
 MAC_ONLY = build/metalbench build/qe-gpu
 
 ifeq ($(UNAME),Darwin)
@@ -68,6 +68,9 @@ build/qe-server-shim: build/server_main.o $(SERVER_OBJ) $(CORE_OBJ) build/shim_d
 build/test_quant: tests/test_quant.cpp $(CORE_OBJ)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 
+build/test_toolstream: tests/test_toolstream.cpp build/chat.o build/json.o | build
+	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
+
 build/ssdbench: hwbench/ssdbench.cpp src/io_pool.cpp src/common.h | build
 	$(CXX) $(CXXFLAGS) -Isrc hwbench/ssdbench.cpp src/io_pool.cpp -o $@ $(LDFLAGS)
 
@@ -105,6 +108,7 @@ build/test_msl_exec: tests/test_msl_exec.cpp src/kernels.metal src/iq_tables.inc
 check: all build/test_msl_logic build/test_msl_exec
 	$(PYTHON) tests/test_kernel_names.py
 	./build/test_quant
+	./build/test_toolstream
 	./build/test_msl_logic
 	./build/test_msl_exec
 	$(PYTHON) tests/test_gguf.py

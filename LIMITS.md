@@ -24,6 +24,10 @@
 - Reply reuse (round 53): the next turn keeps the reply's own tokens only where the client's copy
   spells the same bytes; a client that edits the reply (trims thinking, rewrites a tool call)
   recomputes from the edit on.
+- Short agent turns (round 55): a 24-token turn at 16k takes about 0.8 s before its first token
+  (device 0.34 s, the rest per-layer round trips and 0.1 s of expert reads). A tool call streams from
+  its name on (round 56), but the agent can run the tool only when the whole call is generated, at
+  decode speed (about 25 t/s at 16k).
 - Speculative decoding (prompt lookup or the model's MTP block) loses at 64k even with every draft
   right (round 48), so it is off by default. The sparse attention picker fails the quality gate.
 - The automatic cache size is calibrated on this model (peak = cache + about 2.3 GB at 64k context);
