@@ -13,6 +13,8 @@ the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` and repo
   (max_snapshots 4); round 28 measures a 60k prompt then +2000 new tokens (--follow-new).
 - Quality rule (user, 2026-12-15): no quality loss. A speed change becomes default only if real-text
   perplexity stays within noise and differing greedy choices are near-ties (top-2 gap under 0.1).
+- Round 48: rounds 46/47 cut to about 13 minutes; each step under `limit` with a 25-minute run
+  deadline. Future scripts keep that shape (round 45 spent hours in one cache_sim sweep).
 - Round 47: round 46 plus `qe mtp-test` again (14 wiring readings of the draft block) with
   `--vocab-cuts`: agreement when the draft picks among the first N token ids only (a cut draft head).
   Decides whether a GPU MTP draft is worth building, and with which reading and head size.

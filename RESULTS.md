@@ -637,6 +637,13 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - Short decode 22.1 t/s; prompt 3.2k 373 t/s; peak 7.59 GB; ppl 2.74.
 - Kernel test at 64k: attn_dec 22.1 ms per 10 layers, attn_dec2 24.4.
 
+## Iteration 128 (round 48, unmeasured on Metal)
+
+- Round 45 on the Mac spent over 3 hours in `cache_sim --sweep` on its 16k-token trace (the trace
+  held the prompt, read token by token). Fixes: decode-only traces (round 46), pending reads found
+  by map in cache_sim (2x faster on a synthetic 2000-token trace, same output), 60 s cap per sim,
+  and run scripts with a limit on every step and a 25-minute deadline (round 48).
+
 ## Iteration 127 (round 47, unmeasured on Metal)
 
 - 127: `qe mtp-test --vocab-cuts N,...` also scores the draft's choice among the first N token ids
