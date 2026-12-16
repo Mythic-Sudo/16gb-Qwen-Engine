@@ -1,6 +1,6 @@
 # LIMITS
 
-## Final state (round 60 defaults plus `--prefill-overlap 1`, measured on the Mac; round 61 confirms)
+## Final state (round 60 defaults plus `--prefill-overlap 1`; round 61 on the same defaults: 64k decode 21.6 to 22.2 t/s, turns 0.65 to 1.5 s, ppl 2.74, 9.59 GB)
 
 | Target | Goal | Measured (round 60) |
 |---|---|---|

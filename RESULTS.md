@@ -676,6 +676,9 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
 - 20-token turn at 16k by kernel (profile mode): prompt matmuls take most of the device time
   (Q8_0 gated-residual 23%, IQ3_S 18%, Q5_K 14%, IQ4_XS 9%).
 - Peak RSS 9.60 GB (OpenBot server), test_agent 13 of 13, protocol 43 of 43.
+- Round 61 (final defaults): 64k decode 22.2 / 21.6 t/s, with the optional launch flags 22.3 (989
+  launches, same choices); OpenBot turns 0.78 to 1.5 s, 640 new tokens 3.17 s; 16k +20-token turns 0.65
+  to 0.74 s, same ids on a rerun; ppl 2.74; peak 9.59 GB; test_agent 13/13; protocol 43/43.
 
 ## Iteration 146 (round 60, code only): the shared expert runs while the host routes
 

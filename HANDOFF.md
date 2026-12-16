@@ -11,8 +11,9 @@ code; the Claude Code session on the Mac mini pulls, runs `./run_round<N>.sh` an
 - Round 60 measured: `--prefill-overlap 1` keeps ids and ppl and makes 16k follow-up turns 0.66-0.68 s
   (0.70-0.77 without), so it is on by default now. `--gr-upmix 1 --pair-gemv 1` cut decode launches
   from 1328 to 1049 a token with the same ids but no speed gain (22.4 t/s): they stay off.
-- Round 61 confirms the final defaults: 64k decode, OpenBot turns, 16k turns twice, ppl, memory,
-  agent test, and times the optional launch flags with `--dn-fuse 1` once more.
+- Round 61 measured the final defaults: 64k decode 21.6 to 22.2 t/s (optional launch flags 22.3,
+  same ids), OpenBot turns 0.78 to 1.5 s (640 new tokens 3.2 s), 16k +20-token turns 0.65 to 0.74 s,
+  16k ids same on a rerun, ppl 2.74, peak 9.59 GB, test_agent 13 of 13, protocol 43 of 43.
 
 ### Round 60 (measured, see LIMITS)
 
