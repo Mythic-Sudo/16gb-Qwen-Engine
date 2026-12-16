@@ -132,11 +132,14 @@ struct Ssd {
     std::deque<Req> dq, pq;
     std::unordered_map<uint64_t, double> ready;  // key -> time its data is usable
     double busy = 0, bytes = 0;
-    void submit(uint64_t k, double b, double at, bool demand) { (demand ? dq : pq).push_back({k, b, at, demand}); }
-    bool pending(uint64_t k) const { return std::any_of(pq.begin(), pq.end(), [&](const Req& r) { return r.key == k; }); }
+    std::unordered_map<uint64_t, int> inpq;  // keys queued in pq (round 47: pending() was a scan, hours on long traces)
+    void submit(uint64_t k, double b, double at, bool demand) { (demand ? dq : pq).push_back({k, b, at, demand}); if (!demand) ++inpq[k]; }
+    bool pending(uint64_t k) const { auto it = inpq.find(k); return it != inpq.end() && it->second > 0; }
+    void unq(uint64_t k) { auto it = inpq.find(k); if (it != inpq.end() && --it->second <= 0) inpq.erase(it); }
     void promote(uint64_t k, double at) {
+        if (!pending(k)) return;
         for (auto it = pq.begin(); it != pq.end(); ++it)
-            if (it->key == k) { Req r = *it; pq.erase(it); r.demand = true; r.issue = std::max(r.issue, at); dq.push_back(r); return; }
+            if (it->key == k) { Req r = *it; pq.erase(it); unq(k); r.demand = true; r.issue = std::max(r.issue, at); dq.push_back(r); return; }
     }
     bool step(double until) {  // serve one request that can start before `until`
         std::deque<Req>* q = nullptr;
@@ -151,6 +154,7 @@ struct Ssd {
         double start = std::max(t, r.issue);
         if (start >= until) return false;
         q->pop_front();
+        if (q == &pq) unq(r.key);
         double dur = r.bytes / (gbps * 1e9) + lat / qd;
         t = start + dur;
         busy += dur;

@@ -142,7 +142,7 @@ grep -E "^mtp " "$M/mtp_test.txt.err" | head -20 | tee -a "$LOG"
 step "cache policy simulation on the recorded decode routing (simulated numbers, SSD 3 GB/s model)"
 make -s build/cache_sim >>"$LOG" 2>&1
 if [ -x build/cache_sim ] && [ -s "$M/trace_r16.txt" ]; then
-  for gb in 6.5 7.3; do ./build/cache_sim --trace "$M/trace_r16.txt" --expert-mb 1.2 --budget-gb $gb --acc 0.45 --sweep; done >"$OUT/sim.txt" 2>&1
+  for gb in 6.5 7.3; do perl -e 'alarm shift; exec @ARGV' 240 ./build/cache_sim --trace "$M/trace_r16.txt" --expert-mb 1.2 --budget-gb $gb --acc 0.45 --sweep; done >"$OUT/sim.txt" 2>&1
   cat "$OUT/sim.txt" >>"$LOG"
 fi
 
