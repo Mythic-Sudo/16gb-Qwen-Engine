@@ -355,6 +355,21 @@ static std::map<std::string, Fn>& table() {
                     *P<DnArgs>(l, 6), uint2{g.x, g.y});
         }, true);
     };
+    t["dn_conv_qk"] = [](const Launch& l) {
+        run(l, [&](uint3 g, uint, uint lane, uint, uint3) {
+            dn_conv_qk(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4), *P<DnArgs>(l, 5), g.x, lane);
+        });
+    };
+    t["dn_step_gate"] = [](const Launch& l) {
+        const uint ng = l.grid[0] * l.grid[1];
+        std::vector<float> sm((size_t)ng * (l.tg_mem / 4 + 1));
+        run(l, [&](uint3 g, uint, uint lane, uint sg, uint3 gid) {
+            float* tgm = &sm[(size_t)(g.y * l.grid[0] + g.x) * (l.tg_mem / 4 + 1)];
+            dn_step_gate(P<float>(l, 0), P<float>(l, 1), P<float>(l, 2), P<float>(l, 3), P<float>(l, 4), P<float>(l, 5),
+                         P<float>(l, 6), P<float>(l, 7), *P<DnArgs>(l, 8), *P<DnGateArgs>(l, 9), uint2{gid.x, gid.y},
+                         lane, sg, tgm);
+        });
+    };
     t["router_topk"] = [](const Launch& l) {
         run(l, [&](uint3, uint, uint lane, uint, uint3) { router_topk(P<float>(l, 0), P<int>(l, 1), P<float>(l, 2), *P<TopkArgs>(l, 3), lane); });
     };

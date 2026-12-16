@@ -656,7 +656,15 @@ All numbers from `results/round7_*` on the M6 Mac mini, Heretic v3 GSQ-RCO IQ3_X
   kernel as before. About 120 fewer launches a token at 40 MoE layers. Toy on the shim (normal cache, 1-slot cache, --prefetch2 2,
   with and without --gr-upmix): logits bit-identical, same ids. Off until measured; round 60 times
   both flags together at 64k.
-- Held round 60 also profiles a 20-token turn after a real 16k prompt by kernel.
+- 149: `--dn-fuse 1` (decode): each delta-net step ran unpack, conv, q/k norm, step and gated norm
+  as five launches. dn_conv_qk does unpack + conv + q/k norm (one simdgroup per q/k head reads the
+  projection through the unpack mapping, convolves its channels and normalizes them with the same
+  lane-strided sum), dn_step_gate does the step and the gated norm (one threadgroup per v head, its
+  outputs in threadgroup memory, the norm sum in the same lane order). About 90 to 120 fewer
+  launches a token at 30 delta-net layers. Five toy models (flat, grouped z, flat qkvz, Q8 and F16
+  hyper-connection up) on the shim: logits bit-identical, same ids. Off until measured; round 60
+  times it with the other two flags at 64k.
+- Round 60 also profiles a 20-token turn after a real 16k prompt by kernel.
 
 ## Iteration 146 (round 60, code only): the shared expert runs while the host routes
 

@@ -1255,6 +1255,36 @@ void GpuModel::delta_mid(int il, View proj, View z, View ba, View out) {
                c.vhead_interleave ? 1u : 0u, c.ssm_a_is_log ? 1u : 0u, w.conv_b ? 1u : 0u};
     if (!w.ba) da.ba_grouped = 0;
     View xsrc = proj, zsrc = z;
+    const uint32_t lay = w.qkvz ? 2u : (c.qkv_grouped ? 1u : 0u);
+    if (gopt_.dn_fuse > 0 && dv <= 1024 && dev_->has_kernel("dn_conv_qk") && dev_->has_kernel("dn_step_gate")) {
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "gpu: delta-net decode step runs as two launches (conv + q/k norm, step + gated norm)\n"); }
+        DnArgsH u = da;
+        u.layout = lay;
+        {
+            Launch l;
+            l.fn = "dn_conv_qk";
+            l.args = {B(*proj.b, proj.off), B(conv_[il]), B(arena_, w.conv.off),
+                      w.conv_b ? B(arena_, w.conv_b.off) : B(arena_, w.conv.off), B(dy_), V(u)};
+            l.grid[0] = (uint32_t)(2 * nk + (nv * dv + 31) / 32);
+            l.tg[0] = 32;
+            dev_->launch(l);
+        }
+        {
+            struct DnGateArgsH { float eps; uint32_t sigmoid_gate, z_mapped; } ga{c.rms_eps, c.dn_gate_sigmoid ? 1u : 0u,
+                                                                                 lay == 2 ? 1u : 0u};
+            View zz = lay == 2 ? proj : z;
+            Launch l;
+            l.fn = "dn_step_gate";
+            l.args = {B(dy_), B(*ba.b, ba.off), B(arena_, w.a.off), B(arena_, w.dt.off), B(S_[il]),
+                      B(arena_, w.ssm_norm.off), B(*zz.b, zz.off), B(*out.b, out.off), V(u), V(ga)};
+            l.grid[1] = (uint32_t)nv;  // threadgroups: one per v head, dv threads rounded up to a simdgroup
+            l.tg[0] = (uint32_t)((dv + 31) / 32 * 32);
+            l.tg_mem = (uint32_t)((4 * (dv + 1) + 15) / 16 * 16);
+            dev_->launch(l);
+        }
+        return;
+    }
     auto unpack = [&](uint32_t layout, uint32_t n) {
         Launch l;
         l.fn = "dn_unpack";

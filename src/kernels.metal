@@ -957,6 +957,123 @@ kernel void dn_step(device const float* y [[buffer(0)]], device const float* ba 
     o[ulong(h) * a.dv + j] = acc;
 }
 
+// Source index in the input projection of conv channel (or gate channel, i >= conv_dim) i: the
+// same mapping dn_unpack applies (layout 0: identity).
+static inline uint dn_src_index(uint i, constant DnArgs& a) {
+    if (a.layout == 0) return i;
+    const uint ratio = a.nv / a.nk, qk = a.nk * a.dk, vd = a.nv * a.dv, conv_dim = 2 * qk + vd;
+    const uint grp = 2 * a.dk + ratio * a.dv * (a.layout == 2 ? 2 : 1);
+    uint g, off;
+    if (i < qk) { g = i / a.dk; off = i % a.dk; }
+    else if (i < 2 * qk) { g = (i - qk) / a.dk; off = a.dk + (i - qk) % a.dk; }
+    else if (i < conv_dim) { g = (i - 2 * qk) / (ratio * a.dv); off = 2 * a.dk + (i - 2 * qk) % (ratio * a.dv); }
+    else { g = (i - conv_dim) / (ratio * a.dv); off = 2 * a.dk + ratio * a.dv + (i - conv_dim) % (ratio * a.dv); }
+    return g * grp + off;
+}
+
+// dn_conv for one channel (same arithmetic, same order): returns silu(conv) and shifts the state.
+static inline float dn_conv_ch(float xi, uint ch, device float* state, device const float* cw,
+                               device const float* cb, constant DnArgs& a) {
+    const uint conv_dim = 2 * a.nk * a.dk + a.nv * a.dv, K = a.kconv;
+    float s = a.has_conv_bias ? cb[ch] : 0.0f;
+    for (uint j = 0; j + 1 < K; ++j) s += cw[ulong(ch) * K + j] * state[ulong(j) * conv_dim + ch];
+    s += cw[ulong(ch) * K + K - 1] * xi;
+    for (uint j = 0; j + 2 < K; ++j) state[ulong(j) * conv_dim + ch] = state[ulong(j + 1) * conv_dim + ch];
+    if (K > 1) state[ulong(K - 2) * conv_dim + ch] = xi;
+    return s / (1.0f + exp(-s));
+}
+
+// dn_unpack + dn_conv + dn_qk_norm of one decode token in one launch. 32 threads per threadgroup.
+// Threadgroups 0..2nk-1 each own one q or k head: lane i convolves channels lane, lane+32, ..
+// of that head (as dn_conv does), then L2-normalizes them with the same lane-strided sum and
+// simd_sum as dn_qk_norm. The rest convolve the v channels, 32 per threadgroup. The input is read
+// through dn_src_index, so no unpack launch is needed. Results match the three launches bit for bit.
+kernel void dn_conv_qk(device const float* x [[buffer(0)]], device float* state [[buffer(1)]],
+                       device const float* cw [[buffer(2)]], device const float* cb [[buffer(3)]],
+                       device float* y [[buffer(4)]], constant DnArgs& a [[buffer(5)]],
+                       uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint conv_dim = 2 * a.nk * a.dk + a.nv * a.dv;
+    if (t < 2 * a.nk) {
+        device float* r = y + ulong(t) * a.dk;
+        for (uint i = lane; i < a.dk; i += 32) {
+            const uint ch = t * a.dk + i;
+            r[i] = dn_conv_ch(x[dn_src_index(ch, a)], ch, state, cw, cb, a);
+        }
+        float s = 0;
+        for (uint i = lane; i < a.dk; i += 32) s += r[i] * r[i];
+        s = simd_sum(s);
+        float sc = 1.0f / sqrt(s + 1e-6f);
+        if (t < a.nk) sc *= 1.0f / sqrt(float(a.dk));
+        for (uint i = lane; i < a.dk; i += 32) r[i] *= sc;
+        return;
+    }
+    const uint ch = 2 * a.nk * a.dk + (t - 2 * a.nk) * 32 + lane;
+    if (ch >= conv_dim) return;
+    y[ch] = dn_conv_ch(x[dn_src_index(ch, a)], ch, state, cw, cb, a);
+}
+
+struct DnGateArgs { float eps; uint sigmoid_gate; uint z_mapped; };
+// dn_step + rms_norm_gate of one decode token in one launch. One threadgroup of dv threads per
+// v head h (grid dv x nv). Thread j runs dn_step's column j unchanged; the head's outputs go to
+// threadgroup memory, simdgroup 0 forms the same lane-strided sum of squares as rms_norm_gate,
+// and every thread writes its gated, normed output. z: the gate rows, or the raw projection when
+// z_mapped (layout 2), read through dn_src_index. Results match the two launches bit for bit.
+kernel void dn_step_gate(device const float* y [[buffer(0)]], device const float* ba [[buffer(1)]],
+                         device const float* A [[buffer(2)]], device const float* dt [[buffer(3)]],
+                         device float* S [[buffer(4)]], device const float* nw [[buffer(5)]],
+                         device const float* z [[buffer(6)]], device float* out [[buffer(7)]],
+                         constant DnArgs& a [[buffer(8)]], constant DnGateArgs& g [[buffer(9)]],
+                         uint2 gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                         uint sg_id [[simdgroup_index_in_threadgroup]], threadgroup float* ho [[threadgroup(0)]]) {
+    const uint j = gid.x, h = gid.y;
+    const bool live = j < a.dv && h < a.nv;
+    float acc = 0;
+    if (live) {
+        const uint ratio = a.nv / a.nk;
+        const uint kh = a.vhead_interleave ? h / ratio : h % a.nk;
+        float braw, araw;
+        if (a.ba_grouped) {
+            const uint gg = h / ratio, r = h % ratio;
+            braw = ba[gg * 2 * ratio + r];
+            araw = ba[gg * 2 * ratio + ratio + r];
+        } else {
+            braw = ba[h];
+            araw = ba[a.nv + h];
+        }
+        const float Ah = a.a_is_log ? -exp(A[h]) : A[h];
+        const float xa = araw + dt[h];
+        const float sp = xa > 20.0f ? xa : log(1.0f + exp(xa));
+        const float eg = exp(Ah * sp), beta = 1.0f / (1.0f + exp(-braw));
+        device const float* q = y + ulong(kh) * a.dk;
+        device const float* k = y + ulong(a.nk + kh) * a.dk;
+        const float v = y[2 * a.nk * a.dk + ulong(h) * a.dv + j];
+        device float* Sh = S + ulong(h) * a.dk * a.dv;
+        float kv = 0;
+        for (uint i = 0; i < a.dk; ++i) kv += Sh[ulong(i) * a.dv + j] * k[i];
+        const float delta = beta * (v - eg * kv);
+        for (uint i = 0; i < a.dk; ++i) {
+            const float s = Sh[ulong(i) * a.dv + j] * eg + k[i] * delta;
+            Sh[ulong(i) * a.dv + j] = s;
+            acc += s * q[i];
+        }
+        ho[j] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0) {
+        float s = 0;
+        for (uint i = lane; i < a.dv; i += 32) s += ho[i] * ho[i];
+        s = simd_sum(s);
+        if (lane == 0) ho[a.dv] = rsqrt(s / float(a.dv) + g.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!live) return;
+    const float sc = ho[a.dv];
+    const uint conv_dim = 2 * a.nk * a.dk + a.nv * a.dv;
+    const float zz = g.z_mapped ? z[dn_src_index(conv_dim + h * a.dv + j, a)] : z[ulong(h) * a.dv + j];
+    const float sg = 1.0f / (1.0f + exp(-zz));
+    out[ulong(h) * a.dv + j] = acc * sc * (nw[j] + 0.0f) * (g.sigmoid_gate ? sg : zz * sg);
+}
+
 struct TopkArgs { uint n; uint k; uint mode; };  // mode 0: softmax + renorm, 1: softmax, 2: sigmoid + renorm
 // Router: probabilities over n experts (n <= 512), top-k (ties to the lower index), weights.
 // One simdgroup.

@@ -56,6 +56,8 @@ struct GpuOptions {
     // round 61: decode GEMVs on the same input as one launch (this and the guessed routers; shared gate
     // and up); each row is summed as before, only grid z picks the matrix (0: separate launches)
     int pair_gemv = 0;
+    // round 61: delta-net decode step as two launches: unpack+conv+q/k norm, step+gated norm (0: five)
+    int dn_fuse = 0;
     int prefill_ahead = 1;    // prompts: read the next N MoE layers' missing experts ahead (round 52 Mac: 3 was slower)
     bool overlap_io = true;   // decode: start the cached experts and the shared expert while missing experts load
     bool wide_norm = true;    // decode gated-residual norms with 256 threads a row (gr_norm_w)
